@@ -15,10 +15,14 @@ use crate::image::ImageViewer;
 use crate::library::{MediaItem, MediaKind, MediaLibrary};
 
 #[cfg(feature = "playback")]
-use crate::playback::PlaybackSession;
+use crate::playback::PlayerView;
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
+#[cfg(feature = "playback")]
+const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
+#[cfg(feature = "playback")]
+const KEYBOARD_VOLUME_STEP: f64 = 0.05;
 
 /// Starts the GTK application.
 ///
@@ -99,19 +103,7 @@ struct AppController {
     next_button: Button,
     toolbar: ToolbarButtons,
     #[cfg(feature = "playback")]
-    media_stack: gtk::Stack,
-    #[cfg(feature = "playback")]
-    player_picture: gtk::Picture,
-    #[cfg(feature = "playback")]
-    playback_status: Label,
-    #[cfg(feature = "playback")]
-    playback_controls: gtk::Box,
-    #[cfg(feature = "playback")]
-    play_pause_button: Button,
-    #[cfg(feature = "playback")]
-    stop_button: Button,
-    #[cfg(feature = "playback")]
-    playback_session: RefCell<Option<PlaybackSession>>,
+    player: PlayerView,
 }
 
 impl AppController {
@@ -122,8 +114,8 @@ impl AppController {
         header_bar.set_show_title_buttons(true);
 
         let open_button = toolbar_button("Open", "Open a media file (Ctrl+O)");
-        let previous_button = toolbar_button("Previous", "Previous media (Left)");
-        let next_button = toolbar_button("Next", "Next media (Right)");
+        let previous_button = toolbar_button("Previous", "Previous media (Alt+Left / Page Up)");
+        let next_button = toolbar_button("Next", "Next media (Alt+Right / Page Down)");
         let fit_button = toolbar_button("Fit", "Fit image to the view (0)");
         let zoom_out_button = toolbar_button("−", "Zoom out (−)");
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
@@ -147,49 +139,12 @@ impl AppController {
             .build();
 
         #[cfg(feature = "playback")]
-        let (media_stack, player_picture, playback_status) = {
-            let stack = gtk::Stack::new();
-            stack.set_hexpand(true);
-            stack.set_vexpand(true);
-            stack.add_named(&viewer.widget(), Some("image"));
-
-            let playback_page = gtk::Box::builder()
-                .orientation(Orientation::Vertical)
-                .hexpand(true)
-                .vexpand(true)
-                .spacing(8)
-                .build();
-            let player_picture = gtk::Picture::new();
-            player_picture.set_can_shrink(true);
-            player_picture.set_hexpand(true);
-            player_picture.set_vexpand(true);
-            let playback_status = Label::new(Some("Open an audio or video file to test playback."));
-            playback_status.set_halign(gtk::Align::Center);
-            playback_status.set_wrap(true);
-            playback_page.append(&player_picture);
-            playback_page.append(&playback_status);
-            stack.add_named(&playback_page, Some("playback"));
-            (stack, player_picture, playback_status)
-        };
-
-        #[cfg(feature = "playback")]
-        let playback_controls = gtk::Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(6)
-            .halign(gtk::Align::Center)
-            .build();
-        #[cfg(feature = "playback")]
-        let play_pause_button = toolbar_button("Pause", "Pause or resume playback");
-        #[cfg(feature = "playback")]
-        let stop_button = toolbar_button("Stop", "Stop playback and release its pipeline");
+        let player = PlayerView::new(&viewer.widget());
 
         #[cfg(feature = "playback")]
         {
-            playback_controls.append(&play_pause_button);
-            playback_controls.append(&stop_button);
-            playback_controls.set_visible(false);
-            content.append(&media_stack);
-            content.append(&playback_controls);
+            content.append(player.stack_widget());
+            content.append(player.controls_widget());
         }
 
         #[cfg(not(feature = "playback"))]
@@ -219,19 +174,7 @@ impl AppController {
                 rotate: rotate_button,
             },
             #[cfg(feature = "playback")]
-            media_stack,
-            #[cfg(feature = "playback")]
-            player_picture,
-            #[cfg(feature = "playback")]
-            playback_status,
-            #[cfg(feature = "playback")]
-            playback_controls,
-            #[cfg(feature = "playback")]
-            play_pause_button,
-            #[cfg(feature = "playback")]
-            stop_button,
-            #[cfg(feature = "playback")]
-            playback_session: RefCell::new(None),
+            player,
         };
         controller.update_navigation_buttons();
         controller
@@ -287,24 +230,6 @@ impl AppController {
             }
         });
 
-        #[cfg(feature = "playback")]
-        {
-            let weak = Rc::downgrade(self);
-            self.play_pause_button.connect_clicked(move |_| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.toggle_play_pause();
-                }
-            });
-
-            let weak = Rc::downgrade(self);
-            self.stop_button.connect_clicked(move |_| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.stop_playback();
-                    controller.playback_status.set_text("Stopped");
-                }
-            });
-        }
-
         let weak = Rc::downgrade(self);
         let key_controller = gtk::EventControllerKey::new();
         key_controller.connect_key_pressed(move |_controller, key, _keycode, modifiers| {
@@ -334,15 +259,59 @@ impl AppController {
                 return gtk::glib::Propagation::Proceed;
             }
 
-            match key {
-                gdk::Key::Left => controller.navigate_previous(),
-                gdk::Key::Right => controller.navigate_next(),
-                gdk::Key::space => {
-                    #[cfg(feature = "playback")]
-                    controller.toggle_play_pause();
-                    #[cfg(not(feature = "playback"))]
-                    return gtk::glib::Propagation::Proceed;
+            let alt_pressed = modifiers.contains(gdk::ModifierType::ALT_MASK);
+            if alt_pressed {
+                match key {
+                    gdk::Key::Left => {
+                        controller.navigate_previous();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right => {
+                        controller.navigate_next();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    _ => return gtk::glib::Propagation::Proceed,
                 }
+            }
+
+            #[cfg(feature = "playback")]
+            if controller.player.is_active() {
+                match key {
+                    gdk::Key::Left => {
+                        controller.player.seek_relative(-KEYBOARD_SEEK_SECONDS);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right => {
+                        controller.player.seek_relative(KEYBOARD_SEEK_SECONDS);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Up => {
+                        controller.player.adjust_volume(KEYBOARD_VOLUME_STEP);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Down => {
+                        controller.player.adjust_volume(-KEYBOARD_VOLUME_STEP);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::space => {
+                        controller.player.toggle_play_pause();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    _ => {
+                        if key
+                            .to_unicode()
+                            .is_some_and(|character| character.eq_ignore_ascii_case(&'m'))
+                        {
+                            controller.player.toggle_mute();
+                            return gtk::glib::Propagation::Stop;
+                        }
+                    }
+                }
+            }
+
+            match key {
+                gdk::Key::Left | gdk::Key::Page_Up => controller.navigate_previous(),
+                gdk::Key::Right | gdk::Key::Page_Down => controller.navigate_next(),
                 _ => match key.to_unicode() {
                     Some('+') | Some('=') => controller.viewer.zoom_in(),
                     Some('-') => controller.viewer.zoom_out(),
@@ -438,37 +407,7 @@ impl AppController {
 
     #[cfg(feature = "playback")]
     fn open_playback_item(&self, item: &MediaItem) {
-        self.stop_playback();
-        self.media_stack.set_visible_child_name("playback");
-        self.playback_controls.set_visible(true);
-        self.play_pause_button.set_label("Pause");
-        self.play_pause_button.set_sensitive(true);
-        self.stop_button.set_sensitive(true);
-
-        self.player_picture.set_visible(item.kind == MediaKind::Video);
-        self.playback_status.set_text(match item.kind {
-            MediaKind::Audio => "Starting audio playback…",
-            MediaKind::Video => "Starting video playback…",
-            MediaKind::Image => "",
-        });
-
-        let play_button = self.play_pause_button.clone();
-        match PlaybackSession::open(
-            &item.path,
-            item.kind,
-            &self.player_picture,
-            &self.playback_status,
-            move || play_button.set_label("Play"),
-        ) {
-            Ok(session) => *self.playback_session.borrow_mut() = Some(session),
-            Err(error) => {
-                warn!(path = %item.path.display(), %error, "Could not start media playback");
-                self.player_picture.set_paintable(None::<&gtk::gdk::Paintable>);
-                self.playback_status.set_text(&error);
-                self.play_pause_button.set_sensitive(false);
-                self.stop_button.set_sensitive(false);
-            }
-        }
+        self.player.open(item);
     }
 
     #[cfg(not(feature = "playback"))]
@@ -537,43 +476,15 @@ impl AppController {
 
     #[cfg(feature = "playback")]
     fn show_image_page(&self) {
-        self.media_stack.set_visible_child_name("image");
-        self.playback_controls.set_visible(false);
+        self.player.show_image();
     }
 
     #[cfg(not(feature = "playback"))]
     fn show_image_page(&self) {}
 
     #[cfg(feature = "playback")]
-    fn toggle_play_pause(&self) {
-        let result = self
-            .playback_session
-            .borrow_mut()
-            .as_mut()
-            .map(PlaybackSession::toggle_play_pause);
-
-        match result {
-            Some(Ok(playing)) => self
-                .play_pause_button
-                .set_label(if playing { "Pause" } else { "Play" }),
-            Some(Err(error)) => {
-                warn!(%error, "Could not toggle playback");
-                self.playback_status.set_text(&error);
-            }
-            None => {}
-        }
-    }
-
-    #[cfg(feature = "playback")]
     fn stop_playback(&self) {
-        let was_active = self.playback_session.borrow_mut().take().is_some();
-        self.player_picture.set_paintable(None::<&gtk::gdk::Paintable>);
-        self.play_pause_button.set_label("Play");
-        self.play_pause_button.set_sensitive(true);
-        self.stop_button.set_sensitive(was_active);
-        if was_active {
-            self.playback_status.set_text("Stopped");
-        }
+        self.player.stop();
     }
 
     #[cfg(not(feature = "playback"))]
