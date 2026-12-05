@@ -1,12 +1,14 @@
 //! GTK application shell, active media state and image/player integration.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk::gdk;
 use gtk::gio;
 use gtk::gio::prelude::*;
+use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Button, CssProvider, HeaderBar, Label, Orientation};
 use tracing::{info, warn};
@@ -19,6 +21,7 @@ use crate::playback::PlayerView;
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
+const FULLSCREEN_CHROME_HIDE_DELAY: Duration = Duration::from_millis(2500);
 #[cfg(feature = "playback")]
 const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
 #[cfg(feature = "playback")]
@@ -97,11 +100,15 @@ fn load_application_css() {
 
 struct AppController {
     window: ApplicationWindow,
+    header_bar: HeaderBar,
+    content: gtk::Box,
     viewer: ImageViewer,
     library: RefCell<Option<MediaLibrary>>,
     previous_button: Button,
     next_button: Button,
     toolbar: ToolbarButtons,
+    fullscreen_hide_source: RefCell<Option<SourceId>>,
+    last_pointer_pos: Cell<Option<(f64, f64)>>,
     #[cfg(feature = "playback")]
     player: PlayerView,
 }
@@ -116,6 +123,7 @@ impl AppController {
         let open_button = toolbar_button("Open", "Open a media file (Ctrl+O)");
         let previous_button = toolbar_button("Previous", "Previous media (Alt+Left / Page Up)");
         let next_button = toolbar_button("Next", "Next media (Alt+Right / Page Down)");
+        let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen (F / F11)");
         let fit_button = toolbar_button("Fit", "Fit image to the view (0)");
         let zoom_out_button = toolbar_button("−", "Zoom out (−)");
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
@@ -127,6 +135,7 @@ impl AppController {
         header_bar.pack_start(&previous_button);
         header_bar.pack_start(&next_button);
         header_bar.pack_end(&edit_button);
+        header_bar.pack_end(&fullscreen_button);
         header_bar.pack_end(&rotate_button);
         header_bar.pack_end(&fit_button);
         header_bar.pack_end(&zoom_out_button);
@@ -162,17 +171,22 @@ impl AppController {
 
         let controller = Self {
             window,
+            header_bar,
+            content,
             viewer,
             library: RefCell::new(None),
             previous_button,
             next_button,
             toolbar: ToolbarButtons {
                 open: open_button,
+                fullscreen: fullscreen_button,
                 fit: fit_button,
                 zoom_out: zoom_out_button,
                 zoom_in: zoom_in_button,
                 rotate: rotate_button,
             },
+            fullscreen_hide_source: RefCell::new(None),
+            last_pointer_pos: Cell::new(None),
             #[cfg(feature = "playback")]
             player,
         };
@@ -203,6 +217,13 @@ impl AppController {
         });
 
         let weak = Rc::downgrade(self);
+        self.toolbar.fullscreen.connect_clicked(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                controller.toggle_fullscreen();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
         self.toolbar.fit.connect_clicked(move |_| {
             if let Some(controller) = weak.upgrade() {
                 controller.viewer.fit();
@@ -229,6 +250,37 @@ impl AppController {
                 controller.viewer.rotate_clockwise();
             }
         });
+
+        let weak = Rc::downgrade(self);
+        self.window.connect_fullscreened_notify(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                controller.on_fullscreen_changed();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_motion(move |_controller, x, y| {
+            if let Some(controller) = weak.upgrade() {
+                controller.on_pointer_motion(x, y);
+            }
+        });
+        self.content.add_controller(motion);
+
+        let weak = Rc::downgrade(self);
+        let double_click = gtk::GestureClick::new();
+        double_click.set_button(gdk::BUTTON_PRIMARY);
+        double_click.connect_released(move |_gesture, n_press, _x, _y| {
+            if n_press == 2 {
+                if let Some(controller) = weak.upgrade() {
+                    controller.toggle_fullscreen();
+                }
+            }
+        });
+        #[cfg(feature = "playback")]
+        self.player.stack_widget().add_controller(double_click);
+        #[cfg(not(feature = "playback"))]
+        self.viewer.widget().add_controller(double_click);
 
         let weak = Rc::downgrade(self);
         let key_controller = gtk::EventControllerKey::new();
@@ -272,6 +324,20 @@ impl AppController {
                     }
                     _ => return gtk::glib::Propagation::Proceed,
                 }
+            }
+
+            if key == gdk::Key::F11
+                || key
+                    .to_unicode()
+                    .is_some_and(|character| character.eq_ignore_ascii_case(&'f'))
+            {
+                controller.toggle_fullscreen();
+                return gtk::glib::Propagation::Stop;
+            }
+
+            if key == gdk::Key::Escape && controller.is_fullscreen() {
+                controller.exit_fullscreen();
+                return gtk::glib::Propagation::Stop;
             }
 
             #[cfg(feature = "playback")]
@@ -322,6 +388,93 @@ impl AppController {
             gtk::glib::Propagation::Stop
         });
         self.window.add_controller(key_controller);
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        gtk::prelude::GtkWindowExt::is_fullscreen(&self.window)
+    }
+
+    fn toggle_fullscreen(&self) {
+        if self.is_fullscreen() {
+            self.window.unfullscreen();
+        } else {
+            self.window.fullscreen();
+        }
+    }
+
+    fn exit_fullscreen(&self) {
+        if self.is_fullscreen() {
+            self.window.unfullscreen();
+        }
+    }
+
+    fn on_fullscreen_changed(self: &Rc<Self>) {
+        if self.is_fullscreen() {
+            self.toolbar.fullscreen.set_label("Exit Fullscreen");
+            self.toolbar
+                .fullscreen
+                .set_tooltip_text(Some("Exit fullscreen (Esc / F / F11)"));
+            self.set_fullscreen_chrome_visible(false);
+        } else {
+            self.cancel_fullscreen_hide_timer();
+            self.toolbar.fullscreen.set_label("Fullscreen");
+            self.toolbar
+                .fullscreen
+                .set_tooltip_text(Some("Toggle fullscreen (F / F11)"));
+            self.set_fullscreen_chrome_visible(true);
+        }
+    }
+
+    fn on_pointer_motion(self: &Rc<Self>, x: f64, y: f64) {
+        let moved = match self.last_pointer_pos.get() {
+            Some((prev_x, prev_y)) => (x - prev_x).hypot(y - prev_y) > 2.0,
+            None => true,
+        };
+        self.last_pointer_pos.set(Some((x, y)));
+
+        if !moved || !self.is_fullscreen() {
+            return;
+        }
+
+        self.set_fullscreen_chrome_visible(true);
+        self.schedule_fullscreen_hide();
+    }
+
+    fn set_fullscreen_chrome_visible(&self, visible: bool) {
+        self.header_bar.set_visible(visible);
+        self.set_player_chrome_visible(visible);
+        if visible || !self.is_fullscreen() {
+            self.content.set_cursor(None);
+        } else {
+            self.content.set_cursor_from_name(Some("none"));
+        }
+    }
+
+    fn schedule_fullscreen_hide(self: &Rc<Self>) {
+        self.cancel_fullscreen_hide_timer();
+        let weak = Rc::downgrade(self);
+        let source_id = gtk::glib::timeout_add_local(FULLSCREEN_CHROME_HIDE_DELAY, move || {
+            let Some(controller) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            if !controller.is_fullscreen() {
+                *controller.fullscreen_hide_source.borrow_mut() = None;
+                return gtk::glib::ControlFlow::Break;
+            }
+            if controller.is_tracks_popover_open() {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            controller.set_fullscreen_chrome_visible(false);
+            *controller.fullscreen_hide_source.borrow_mut() = None;
+            gtk::glib::ControlFlow::Break
+        });
+        *self.fullscreen_hide_source.borrow_mut() = Some(source_id);
+    }
+
+    fn cancel_fullscreen_hide_timer(&self) {
+        if let Some(source_id) = self.fullscreen_hide_source.borrow_mut().take() {
+            source_id.remove();
+        }
     }
 
     fn open_dialog(self: &Rc<Self>) {
@@ -489,10 +642,35 @@ impl AppController {
 
     #[cfg(not(feature = "playback"))]
     fn stop_playback(&self) {}
+
+    #[cfg(feature = "playback")]
+    fn set_player_chrome_visible(&self, visible: bool) {
+        self.player.set_chrome_visible(visible);
+    }
+
+    #[cfg(not(feature = "playback"))]
+    fn set_player_chrome_visible(&self, _visible: bool) {}
+
+    #[cfg(feature = "playback")]
+    fn is_tracks_popover_open(&self) -> bool {
+        self.player.is_popover_open()
+    }
+
+    #[cfg(not(feature = "playback"))]
+    fn is_tracks_popover_open(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for AppController {
+    fn drop(&mut self) {
+        self.cancel_fullscreen_hide_timer();
+    }
 }
 
 struct ToolbarButtons {
     open: Button,
+    fullscreen: Button,
     fit: Button,
     zoom_out: Button,
     zoom_in: Button,

@@ -30,12 +30,14 @@ struct PlayerViewInner {
     seek_scale: Scale,
     time_label: Label,
     tracks_button: MenuButton,
+    tracks_popover: Popover,
     tracks_box: gtk::Box,
     mute_button: Button,
     volume_scale: Scale,
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
     desired_playing: Cell<bool>,
+    chrome_allowed: Cell<bool>,
     known_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
     volume: Cell<f64>,
@@ -133,12 +135,14 @@ impl PlayerView {
             seek_scale,
             time_label,
             tracks_button,
+            tracks_popover: tracks_popover.clone(),
             tracks_box,
             mute_button,
             volume_scale,
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
             desired_playing: Cell::new(false),
+            chrome_allowed: Cell::new(true),
             known_duration: Cell::new(None),
             last_known_position: Cell::new(None),
             volume: Cell::new(1.0),
@@ -197,6 +201,15 @@ impl PlayerView {
         self.inner.session.borrow().is_some()
     }
 
+    pub fn is_popover_open(&self) -> bool {
+        self.inner.tracks_popover.is_visible()
+    }
+
+    pub fn set_chrome_visible(&self, visible: bool) {
+        self.inner.chrome_allowed.set(visible);
+        self.inner.controls.set_visible(visible && self.is_active());
+    }
+
     pub fn show_image(&self) {
         self.inner.stack.set_visible_child_name("image");
         self.inner.controls.set_visible(false);
@@ -231,7 +244,7 @@ impl PlayerViewInner {
     fn open(self: &Rc<Self>, item: &MediaItem) {
         self.stop();
         self.stack.set_visible_child_name("playback");
-        self.controls.set_visible(true);
+        self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
         self.play_pause_button.set_sensitive(true);
         self.tracks_button.set_visible(item.kind == MediaKind::Video);
@@ -346,6 +359,7 @@ impl PlayerViewInner {
             audio_header.add_css_class("tracks-section-title");
             self.tracks_box.append(&audio_header);
 
+            let audio_buttons: Rc<RefCell<Vec<CheckButton>>> = Rc::new(RefCell::new(Vec::new()));
             let mut audio_group: Option<CheckButton> = None;
             for track in audio_tracks {
                 let button = CheckButton::with_label(&track.label);
@@ -355,8 +369,10 @@ impl PlayerViewInner {
                 } else {
                     audio_group = Some(button.clone());
                 }
+                audio_buttons.borrow_mut().push(button.clone());
 
                 let weak = Rc::downgrade(self);
+                let buttons_ref = Rc::clone(&audio_buttons);
                 let index = track.index;
                 button.connect_toggled(move |btn| {
                     if btn.is_active() {
@@ -365,6 +381,16 @@ impl PlayerViewInner {
                                 session.set_audio_track(index);
                             }
                         }
+                    } else {
+                        // Clicking the active radio CheckButton in GTK4 toggles it off;
+                        // keep the selected audio stream checked unless another track took over.
+                        let btn_clone = btn.clone();
+                        let buttons_clone = Rc::clone(&buttons_ref);
+                        gtk::glib::idle_add_local_once(move || {
+                            if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                                btn_clone.set_active(true);
+                            }
+                        });
                     }
                 });
                 self.tracks_box.append(&button);
@@ -381,7 +407,11 @@ impl PlayerViewInner {
         let any_sub_active = subtitle_tracks.iter().any(|track| track.active);
         let off_button = CheckButton::with_label("Off");
         off_button.set_active(!any_sub_active);
+        let subtitle_buttons: Rc<RefCell<Vec<CheckButton>>> =
+            Rc::new(RefCell::new(vec![off_button.clone()]));
+
         let weak_off = Rc::downgrade(self);
+        let off_buttons_ref = Rc::clone(&subtitle_buttons);
         off_button.connect_toggled(move |btn| {
             if btn.is_active() {
                 if let Some(inner) = weak_off.upgrade() {
@@ -389,6 +419,14 @@ impl PlayerViewInner {
                         session.set_subtitle_track(None);
                     }
                 }
+            } else {
+                let btn_clone = btn.clone();
+                let buttons_clone = Rc::clone(&off_buttons_ref);
+                gtk::glib::idle_add_local_once(move || {
+                    if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                        btn_clone.set_active(true);
+                    }
+                });
             }
         });
         self.tracks_box.append(&off_button);
@@ -397,8 +435,11 @@ impl PlayerViewInner {
             let button = CheckButton::with_label(&track.label);
             button.set_group(Some(&off_button));
             button.set_active(track.active);
+            subtitle_buttons.borrow_mut().push(button.clone());
 
             let weak = Rc::downgrade(self);
+            let off_clone = off_button.clone();
+            let buttons_ref = Rc::clone(&subtitle_buttons);
             let index = track.index;
             button.connect_toggled(move |btn| {
                 if btn.is_active() {
@@ -407,6 +448,15 @@ impl PlayerViewInner {
                             session.set_subtitle_track(Some(index));
                         }
                     }
+                } else {
+                    // If the user unchecked the active subtitle directly, fall back to "Off".
+                    let off_target = off_clone.clone();
+                    let buttons_clone = Rc::clone(&buttons_ref);
+                    gtk::glib::idle_add_local_once(move || {
+                        if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                            off_target.set_active(true);
+                        }
+                    });
                 }
             });
             self.tracks_box.append(&button);
