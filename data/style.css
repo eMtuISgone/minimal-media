@@ -22,3 +22,14 @@ window.minimal-media label.viewer-status {
   border: 1px solid #3b404b;
   border-radius: 8px;
 }
+
+window.minimal-media .playback-controls {
+  padding: 6px 12px;
+  border-top: 1px solid #30343d;
+  background-color: #20232b;
+}
+
+window.minimal-media label.playback-time {
+  color: #b8becb;
+  font-variant-numeric: tabular-nums;
+}

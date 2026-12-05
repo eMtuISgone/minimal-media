@@ -237,3 +237,17 @@ Written after the M4 review; no new feature, no new dependency.
 - **Formatting.** The container's newer rustfmt reports diffs in untouched
   files, so `cargo fmt` was not run over the project. Run `cargo fmt --check`
   on the target machine; if it complains, run `cargo fmt`.
+
+## Milestone 5.0 — playback module split and PlayerView extraction
+
+- `src/playback.rs` was split into `src/playback/mod.rs`,
+  `src/playback/session.rs`, and `src/playback/view.rs` without changing
+  runtime playback behavior.
+- `PlayerView` now owns the playback `gtk::Stack`, video `gtk::Picture`,
+  status label, bottom control bar, and `RefCell<Option<PlaybackSession>>`,
+  replacing the seven `#[cfg(feature = "playback")]` fields previously spread
+  across `AppController`.
+- Confirmed on the target CachyOS/Sway laptop: `cargo check --all-targets`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test` (29/29), and
+  `cargo check --no-default-features` all passed, and interactive image/audio/video
+  playback behaved identically.
