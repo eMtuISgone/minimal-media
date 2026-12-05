@@ -416,7 +416,7 @@ impl ImageViewerInner {
             let Some(image) = image_ref.as_ref() else {
                 return;
             };
-            if image.is_full_res || &image.path != path {
+            if image.is_full_res || image.path != path {
                 false
             } else {
                 let view = self.view.borrow();
