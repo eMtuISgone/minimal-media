@@ -1,0 +1,239 @@
+# Architecture decisions
+
+## Milestone 1 — foundation
+
+- GTK4 is accessed through the stable `gtk4` Rust crate, pinned to `0.11.5`.
+  The crate itself documents Rust `1.83`, but its current GTK-rs core dependency
+  line (`gdk-pixbuf` 0.22) requires Rust `1.92`; the project therefore declares
+  `rust-version = 1.92`. The project uses Rust edition 2021.
+- The GTK binding enables the `v4_12` API feature because the verified target
+  machine has GTK 4.24.2. This allows use of
+  `CssProvider::load_from_string` instead of the deprecated older loader.
+- Positional file arguments are routed by `GApplication` through
+  `HANDLES_OPEN`. `NON_UNIQUE` makes each launch a separate local instance.
+  The open handler logs the `GFile` path or URI; it does not load media yet.
+- The dark appearance is supplied by a small application CSS provider. This
+  avoids depending on a desktop portal or deprecated dark-theme settings.
+  Extend the stylesheet when new application widgets are introduced rather
+  than requiring the GTK 4.20 color-scheme API at this stage.
+- `tracing` plus `tracing-subscriber` are used so file-argument log messages
+  are visible in the terminal. `anyhow` and `thiserror` are deferred until a
+  milestone introduces error paths that need them.
+- Playback and editing feature gates exist, but their dependencies remain
+  absent. GStreamer is not linked or initialized in these milestones.
+- The user confirmed that two separate launches create two windows and that
+  Sway reports `shell = xdg_shell` with
+  `app_id = app.minimalmedia.viewer`. Milestone 1 is accepted.
+
+## Milestone 2 — media library
+
+- The library uses only the Rust standard library. The natural comparator is
+  small and tailored to the project's filename-navigation use case; no extra
+  sorting crate is justified.
+- Directory scanning uses one `read_dir` pass and does not recurse. Type
+  detection is extension-only; the scan does not open or decode media content.
+- The collection stores a directory path, media paths, media kinds, the
+  current index and the optional looping flag. Media items are not loaded into
+  memory.
+- Supported media is kept in one natural filename order. Numeric runs compare
+  by numeric value without integer parsing, so very long digit sequences do
+  not overflow. Equal numeric values sort with fewer leading zeroes first.
+  ASCII case is ignored for the primary comparison; the original filename is
+  used as a deterministic tie-break.
+- Filesystem entry errors and entries whose metadata cannot be read are
+  skipped. A failure to open the target directory is returned as `io::Error`.
+  Symlink entries are skipped because `DirEntry::metadata` does not follow
+  symlinks. Corrupt media is still listed when its extension is supported;
+  decode errors belong to the playback/image layers.
+- Looping is disabled by default. `refresh()` is explicit and preserves the
+  selected path and looping preference where possible. No watcher or
+  background scan is introduced.
+- The library is not connected to GTK in this milestone. The UI integration
+  and image decode path belong to Milestone 3.
+
+## Milestone 2 validation — accepted
+
+- The user reported `cargo fmt --check` clean after running `cargo fmt`.
+  The uploaded target-machine review records `cargo check`, `cargo test` (9/9
+  tests at that point) and Clippy with `-D warnings` as successful.
+- The user accepted Milestone 2 after completing the formatting check. The
+  M3 branch adds further library edge-case and symlink tests; those are part
+  of the current M3 validation gate.
+
+## Milestone 3 — image viewer
+
+- The path explicitly opened by the user is canonicalized before the media
+  library scans its parent directory. This makes an opened symlink select its
+  real target. Symlink entries encountered while scanning are still skipped;
+  the viewer navigates the target's real parent directory.
+- The application controller owns the `MediaLibrary`, main window and
+  `ImageViewer` for the lifetime of that application process. Both `activate`
+  and `open` route through this controller. The project remains `NON_UNIQUE`,
+  so separate launches still create separate application windows/processes.
+- Image decoding uses GdkPixbuf and Cairo through the existing `gtk4` crate
+  re-exports; no image or image-processing dependency was added. The system's
+  installed GdkPixbuf loaders determine the actual format coverage.
+- One named worker thread performs decoding at a time. It returns only plain
+  pixel bytes and dimensions over an MPSC channel. GTK widgets, Cairo image
+  surfaces and cache mutations remain on the GTK main thread. The result
+  polling timer exists only while a decode is active or queued, rather than
+  waking the main loop continuously while the viewer is idle.
+- The first decode is constrained to a 1600 x 1200 preview. Images already
+  smaller than those bounds are decoded at native size rather than enlarged.
+  A full-resolution decode is requested after explicit zoom passes the
+  preview's approximately 1:1 scale, only when the original is larger than
+  the preview. Fit-to-window
+  does not upscale small images. Zoom is limited to a fit-relative lower bound
+  and 16.0: the lower bound is one tenth of fit scale, with a 0.01 absolute
+  floor that is capped at the fit scale so zooming out never jumps in.
+- The cache holds at most three image surfaces. A single low-priority prefetch
+  may target only the immediately next media item, and only when that item is
+  an image. If navigation makes that same in-flight prefetched image current,
+  its result may be used; unrelated stale prefetch results are discarded.
+  There is no directory-wide prefetch or filesystem watcher.
+- GdkPixbuf applies embedded orientation before the viewer reads the pixels.
+  Pixel bytes are converted to Cairo ARgb32 on the decode worker; only the
+  Cairo surface is created on the GTK main thread. The target CachyOS laptop
+  is little-endian x86-64, so conversion uses BGRA ordering with premultiplied
+  alpha.
+- Audio and video remain navigable but display a placeholder until the
+  playback milestone. The image Edit button remains disabled until the image
+  annotation milestone.
+- The GTK file chooser accepts local paths. Remote GFile/URI selection is
+  reported as unsupported in this personal desktop application.
+
+Known M2 sorting and path behavior retained in M3:
+
+- Natural sorting is ASCII case-insensitive only. Non-ASCII characters use
+  their UTF-8 byte order; no locale collation is attempted.
+- An extension that is not valid UTF-8 is ignored by extension detection.
+  Hidden files with supported extensions (for example `.vacation.png`) are
+  included; names such as `.bashrc` have no extension and are ignored.
+- With a one-item collection, enabling looping does not navigate to the same
+  item; previous/next remain disabled.
+
+## Milestone 3 target-machine validation — 2026-12-03
+
+Reported as passing on the target CachyOS/Sway laptop:
+
+- `cargo fmt --check`, `cargo check`, `cargo test` (23 tests), and Clippy with
+  `-D warnings` all passed before the minimum-zoom correction.
+- Command-line and GTK file-chooser image opening; supported image formats.
+- JPEG EXIF orientation, fit, rotation, pointer-centred zoom-in and drag pan.
+- Mixed-media navigation; audio/video entries are detected but not playable
+  until the playback milestone.
+- A 5160 x 2160 WebP displayed after an observed loading interval of about
+  0.5 seconds; an empty `.png` file showed an error without crashing.
+- During the reported observation, memory use appeared stable at about 1.8%
+  of 7707.3 MB (approximately 139 MB), and idle CPU was 0%.
+
+M3 follow-up carried into the M4 branch:
+
+- The fit-relative zoom minimum and its two unit tests are included in this
+  M4 source tree. The target-machine confirmation of the new zoom floor is
+  deliberately combined with the M4 test pass, as requested by the user.
+- Formal cold-start and `/proc/<pid>/status` VmRSS/VmHWM and 20-item navigation
+  measurements remain pending; existing partial observations are recorded in
+  `docs/PERF.md`.
+- The M1 Sway `xdg_shell`/`app_id` check passed. Recheck it once against this
+  revision while validating the GStreamer GTK paintable sink.
+
+## Milestone 4 — playback spike
+
+- GStreamer is the only playback engine. The Rust binding is pinned to
+  `gstreamer = 0.25.4`; its GLib dependency line is `0.22`, matching the GTK4
+  binding already used by this project. No FFmpeg executable is spawned.
+  The optional `gst-libav` system plugin may provide additional codec support
+  in-process through GStreamer.
+- The `playback` Cargo feature enables the optional GStreamer crate. Building
+  with `--no-default-features` excludes the playback module and GStreamer
+  dependency. Runtime `gst::init()` is guarded by a `OnceLock` and is called
+  only when an audio or video file is opened. Opening or navigating images
+  does not initialize GStreamer.
+- `playbin` is the default playback element. `playbin3` can be selected for a
+  comparison with `MINIMAL_MEDIA_PLAYBIN=playbin3`; the normal default remains
+  `playbin`, because the `force-sw-decoders` play flag is not implemented by
+  `playbin3`.
+- Audio-only files enable the audio stream and disable video. Video files
+  enable audio and video. Subtitle/text output is disabled in this spike;
+  subtitle discovery/selection is deferred until the player milestone.
+- Video output uses the `gtk4paintablesink` element from the system
+  `gst-plugin-gtk4` package. Its `paintable` property is attached to a GTK
+  `Picture`; audio uses playbin's automatic audio sink. The application uses
+  only a small playback page and Play/Pause + Stop controls in this spike.
+- The VA plugin is discovered through GStreamer's runtime element-factory
+  registry by looking for known VA decoder factories such as `vah264dec`,
+  `vah265dec`, `vaav1dec`, `vavp8dec` and `vavp9dec`. A `deep-element-added`
+  handler logs the decoder factory that playbin actually instantiates; finding
+  a VA factory alone is not treated as proof that hardware decode was chosen.
+- Set `MINIMAL_MEDIA_FORCE_SW_DECODERS=1` with `playbin` to request software
+  decoding. The comparison must use the same 1080p test file in both modes.
+  The default hardware-capable run leaves decoder autoplugging to GStreamer;
+  no GPU is assumed. If the software result is too CPU-intensive for this
+  laptop, stop and report rather than switching media engines.
+- Every media change drops the previous session after setting its pipeline
+  to `NULL`; the bus watch is removed with its ownership guard. EOS and errors
+  are observed from the GLib main context. Seek, volume, speed, subtitles,
+  track selection and UI polish are left for the next playback milestone.
+
+## Milestone 4 build follow-up — 2026-12-04
+
+- GTK4 `Picture::set_paintable` accepts `Option<&impl IsA<Paintable>>`. Passing a bare `None` leaves the generic paintable type ambiguous (Rust error E0283). All three paintable-clear calls now use the explicit type `None::<&gtk::gdk::Paintable>`. This changes no runtime behavior; it only makes the intended empty paintable type explicit to the compiler.
+
+## Milestone 4 validation — pending target-machine test
+
+- `cargo fmt --check`, `cargo check`, `cargo test`, Clippy and
+  `cargo check --no-default-features` must be run on the target machine.
+- Verify that opening only an image produces no GStreamer initialization log.
+  Opening an audio or video file should initialize GStreamer exactly once.
+- Verify `playbin`, `gtk4paintablesink` and VA decoder factories with
+  `gst-inspect-1.0` and the application logs. Record the actual decoder chosen.
+- Compare the same 1080p video in automatic/hardware-capable mode and forced
+  software mode. Record CPU, RSS, visual smoothness, audio/video sync and
+  whether the pipeline can be stopped and released without errors.
+- No decision to proceed beyond the spike is made until the target-machine
+  results are reviewed.
+
+### Clippy compatibility: optional decoder inspection
+
+The `deep-element-added` callback returns an optional value. Missing signal arguments or elements without a factory now use the `?` operator to return `None` directly, satisfying Clippy's `question_mark` lint without changing runtime behavior.
+
+## Milestone 4 v2 — flags experiment and playback hardening
+
+Written after the M4 review; no new feature, no new dependency.
+
+- **Video flags experiment.** playbin's inherited default flags on GStreamer
+  1.24 (checked in a test environment) are
+  `video+audio+text+soft-volume+deinterlace+soft-colorbalance`
+  (`playbin3` additionally has `buffering`). `deinterlace` and
+  `soft-colorbalance` are software filters. The hypothesis, not yet measured
+  on the target laptop, is that they can force frames out of the VA/GL path
+  into system memory and cost CPU. For video, v2 therefore unsets both.
+  `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1` restores the M4 behaviour for an A/B
+  comparison. The final flag set is logged as `Applied playbin flags`.
+  Keep the change only if the 60-second CPU average on the target laptop
+  improves, or at least does not regress; the README has the commands.
+- **EOS.** On EOS the bus watch sets the pipeline to PAUSED, records
+  `finished` and notifies the UI through the new `on_stopped` callback, which
+  sets the play button back to "Play". The next play request seeks to 0
+  (FLUSH) and resumes. The bus callback holds a weak pipeline reference, so
+  there is no reference cycle.
+- **Errors.** A bus `Error` sets the pipeline to NULL (decoders and sinks are
+  released), shows the message and calls `on_stopped`. A later play request
+  starts the pipeline again from NULL.
+- **Failed start.** If `set_state(Playing)` fails the pipeline is set to NULL
+  before the error is returned, so a half-started pipeline is never dropped.
+- **Playing state.** The `paused` bool is gone. `is_playing()` asks the
+  pipeline and uses the pending target state while an asynchronous change is
+  running.
+- **Tests.** Four unit tests cover the flag logic on a real `playbin`
+  element (they return early if GStreamer or playbin is not installed).
+  Total: 29 tests.
+- **Verified where the code was written** (Ubuntu 24.04 container, GTK 4.14,
+  GStreamer 1.24, Rust 1.100): `cargo check`, `cargo clippy --all-targets -D
+  warnings`, `cargo test` (29/29) and `cargo build --no-default-features`
+  passed. Not verified there: Wayland/Sway, VA decoding and any CPU effect of
+  the flag change; those need the target laptop.
+- **Formatting.** The container's newer rustfmt reports diffs in untouched
+  files, so `cargo fmt` was not run over the project. Run `cargo fmt --check`
+  on the target machine; if it complains, run `cargo fmt`.

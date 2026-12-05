@@ -1,0 +1,30 @@
+[package]
+name = "minimal-media"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "A lightweight personal Linux media viewer"
+license = "MIT"
+publish = false
+
+[lib]
+name = "minimal_media"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mm"
+path = "src/main.rs"
+
+[features]
+# Playback links GStreamer only when this feature is enabled. Images do not
+# initialize GStreamer; runtime initialization is lazy on the first audio/video.
+default = ["playback", "trim", "image-edit"]
+playback = ["dep:gstreamer"]
+trim = ["playback"]
+image-edit = []
+
+[dependencies]
+gtk = { package = "gtk4", version = "=0.11.5", features = ["v4_12"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+gstreamer = { version = "=0.25.4", optional = true }
