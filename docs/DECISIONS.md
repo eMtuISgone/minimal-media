@@ -251,3 +251,23 @@ Written after the M4 review; no new feature, no new dependency.
   `cargo clippy --all-targets -- -D warnings`, `cargo test` (29/29), and
   `cargo check --no-default-features` all passed, and interactive image/audio/video
   playback behaved identically.
+
+## Milestone 5.1 & 5.2 — accurate seek, bug fixes, volume/mute, and keyboard controls
+
+- **Exact seeking.** `PlaybackSession::seek` now uses
+  `SeekFlags::FLUSH | SeekFlags::ACCURATE` instead of `KEY_UNIT` so timeline
+  clicks and drags land on the exact timestamp rather than snapping back to
+  an earlier keyframe.
+- **Seek-drag stability.** `PlayerViewInner` caches `known_duration`,
+  `last_known_position`, and `desired_playing` for the active session so
+  transient `None` duration/position queries or async preroll transitions
+  during rapid `FLUSH` seeks never disable (`gray out`) the seek scale or
+  kill the 250 ms progress timer.
+- **Minimal bar.** The redundant `Stop` button was removed from the bottom
+  playback bar; pipeline teardown still runs automatically on media change
+  and window close.
+- **Volume, mute, and shortcuts.** Added `Mute`/`Unmute` (`M`) and a volume
+  slider (`Up`/`Down` ±5%) whose state persists across tracks in the same
+  session. During active playback, `Left`/`Right` seek ±10 seconds, while
+  `Alt+Left`/`Alt+Right`, `Page Up`/`Page Down`, and the header bar buttons
+  navigate previous/next files in the folder.

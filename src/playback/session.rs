@@ -47,6 +47,8 @@ impl PlaybackSession {
         kind: MediaKind,
         picture: &gtk::Picture,
         status: &gtk::Label,
+        initial_volume: f64,
+        initial_muted: bool,
         on_stopped: impl Fn(PlaybackStopReason) + 'static,
     ) -> Result<Self, String> {
         initialize_gstreamer()?;
@@ -65,6 +67,8 @@ impl PlaybackSession {
         let uri = gtk::gio::File::for_path(path).uri();
         let pipeline = gst::ElementFactory::make(playbin_name.as_str())
             .property("uri", uri.as_str())
+            .property("volume", initial_volume.clamp(0.0, 1.0))
+            .property("mute", initial_muted)
             .build()
             .map_err(|error| {
                 format!(
@@ -202,11 +206,11 @@ impl PlaybackSession {
         self.pipeline.query_duration::<gst::ClockTime>()
     }
 
-    /// Seeks to `position` with a flushing key-unit seek.
+    /// Seeks to the exact `position` with a flushing accurate seek.
     pub fn seek(&self, position: gst::ClockTime) -> Result<(), String> {
         self.pipeline
             .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                 position,
             )
             .map_err(|error| format!("Could not seek playback: {error}"))?;
@@ -214,12 +218,23 @@ impl PlaybackSession {
         Ok(())
     }
 
+    /// Sets the output volume in the `0.0..=1.0` linear range.
+    pub fn set_volume(&self, volume: f64) {
+        self.pipeline
+            .set_property("volume", volume.clamp(0.0, 1.0));
+    }
+
+    /// Sets whether audio output is muted.
+    pub fn set_muted(&self, muted: bool) {
+        self.pipeline.set_property("mute", muted);
+    }
+
     /// Toggles between PLAYING and PAUSED. After EOS, or after a playback
     /// error, it starts again from the beginning. Returns the new playing state.
     pub fn toggle_play_pause(&mut self) -> Result<bool, String> {
         if self.finished.get() {
             self.pipeline
-                .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
+                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::ClockTime::ZERO)
                 .map_err(|error| format!("Could not restart playback: {error}"))?;
             self.pipeline
                 .set_state(gst::State::Playing)
@@ -467,5 +482,17 @@ mod tests {
         let Some(pipeline) = playbin() else { return };
         assert_eq!(pipeline.query_position::<gst::ClockTime>(), None);
         assert_eq!(pipeline.query_duration::<gst::ClockTime>(), None);
+    }
+
+    #[test]
+    fn playbin_accepts_volume_and_mute_properties() {
+        let Some(pipeline) = playbin() else { return };
+        pipeline.set_property("volume", 0.45_f64);
+        pipeline.set_property("mute", true);
+
+        let volume = pipeline.property::<f64>("volume");
+        let muted = pipeline.property::<bool>("mute");
+        assert!((volume - 0.45).abs() < 1e-6);
+        assert!(muted);
     }
 }

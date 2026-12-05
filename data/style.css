@@ -33,3 +33,7 @@ window.minimal-media label.playback-time {
   color: #b8becb;
   font-variant-numeric: tabular-nums;
 }
+
+window.minimal-media button.is-muted {
+  color: #f08a8a;
+}

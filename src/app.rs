@@ -19,6 +19,8 @@ use crate::playback::PlayerView;
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
+const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
+const KEYBOARD_VOLUME_STEP: f64 = 0.05;
 
 /// Starts the GTK application.
 ///
@@ -110,8 +112,8 @@ impl AppController {
         header_bar.set_show_title_buttons(true);
 
         let open_button = toolbar_button("Open", "Open a media file (Ctrl+O)");
-        let previous_button = toolbar_button("Previous", "Previous media (Left)");
-        let next_button = toolbar_button("Next", "Next media (Right)");
+        let previous_button = toolbar_button("Previous", "Previous media (Alt+Left / Page Up)");
+        let next_button = toolbar_button("Next", "Next media (Alt+Right / Page Down)");
         let fit_button = toolbar_button("Fit", "Fit image to the view (0)");
         let zoom_out_button = toolbar_button("−", "Zoom out (−)");
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
@@ -255,15 +257,59 @@ impl AppController {
                 return gtk::glib::Propagation::Proceed;
             }
 
-            match key {
-                gdk::Key::Left => controller.navigate_previous(),
-                gdk::Key::Right => controller.navigate_next(),
-                gdk::Key::space => {
-                    #[cfg(feature = "playback")]
-                    controller.player.toggle_play_pause();
-                    #[cfg(not(feature = "playback"))]
-                    return gtk::glib::Propagation::Proceed;
+            let alt_pressed = modifiers.contains(gdk::ModifierType::ALT_MASK);
+            if alt_pressed {
+                match key {
+                    gdk::Key::Left => {
+                        controller.navigate_previous();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right => {
+                        controller.navigate_next();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    _ => return gtk::glib::Propagation::Proceed,
                 }
+            }
+
+            #[cfg(feature = "playback")]
+            if controller.player.is_active() {
+                match key {
+                    gdk::Key::Left => {
+                        controller.player.seek_relative(-KEYBOARD_SEEK_SECONDS);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right => {
+                        controller.player.seek_relative(KEYBOARD_SEEK_SECONDS);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Up => {
+                        controller.player.adjust_volume(KEYBOARD_VOLUME_STEP);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::Down => {
+                        controller.player.adjust_volume(-KEYBOARD_VOLUME_STEP);
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    gdk::Key::space => {
+                        controller.player.toggle_play_pause();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    _ => {
+                        if key
+                            .to_unicode()
+                            .is_some_and(|character| character.eq_ignore_ascii_case(&'m'))
+                        {
+                            controller.player.toggle_mute();
+                            return gtk::glib::Propagation::Stop;
+                        }
+                    }
+                }
+            }
+
+            match key {
+                gdk::Key::Left | gdk::Key::Page_Up => controller.navigate_previous(),
+                gdk::Key::Right | gdk::Key::Page_Down => controller.navigate_next(),
                 _ => match key.to_unicode() {
                     Some('+') | Some('=') => controller.viewer.zoom_in(),
                     Some('-') => controller.viewer.zoom_out(),
