@@ -1,0 +1,625 @@
+//! Playback view widgets and user controls.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk::glib::SourceId;
+use gtk::prelude::*;
+use gtk::{Button, Label, Orientation, Scale};
+use gstreamer as gst;
+use tracing::warn;
+
+use super::session::{PlaybackSession, PlaybackStopReason};
+use crate::library::{MediaItem, MediaKind};
+
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const UNKNOWN_PROGRESS_TEXT: &str = "0:00 / --:--";
+const DEFAULT_UNMUTE_VOLUME: f64 = 0.5;
+
+struct PlayerViewInner {
+    stack: gtk::Stack,
+    picture: gtk::Picture,
+    status: Label,
+    controls: gtk::Box,
+    play_pause_button: Button,
+    seek_scale: Scale,
+    time_label: Label,
+    mute_button: Button,
+    volume_scale: Scale,
+    session: RefCell<Option<PlaybackSession>>,
+    poll_source: RefCell<Option<SourceId>>,
+    desired_playing: Cell<bool>,
+    known_duration: Cell<Option<gst::ClockTime>>,
+    last_known_position: Cell<Option<gst::ClockTime>>,
+    volume: Cell<f64>,
+    muted: Cell<bool>,
+}
+
+/// Owns the playback stack page, video picture, status label, bottom control
+/// bar, and active [`PlaybackSession`].
+#[derive(Clone)]
+pub struct PlayerView {
+    inner: Rc<PlayerViewInner>,
+}
+
+impl PlayerView {
+    pub fn new(image_widget: &impl IsA<gtk::Widget>) -> Self {
+        let stack = gtk::Stack::new();
+        stack.set_hexpand(true);
+        stack.set_vexpand(true);
+        stack.add_named(image_widget, Some("image"));
+
+        let playback_page = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .spacing(8)
+            .build();
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        let status = Label::new(Some("Open an audio or video file to test playback."));
+        status.set_halign(gtk::Align::Center);
+        status.set_wrap(true);
+        playback_page.append(&picture);
+        playback_page.append(&status);
+        stack.add_named(&playback_page, Some("playback"));
+
+        let controls = gtk::Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .hexpand(true)
+            .build();
+        controls.add_css_class("playback-controls");
+
+        let play_pause_button = control_button("Pause", "Pause or resume playback (Space)");
+
+        let seek_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 1.0);
+        seek_scale.set_hexpand(true);
+        seek_scale.set_draw_value(false);
+        seek_scale.set_increments(10.0, 10.0);
+        seek_scale.set_sensitive(false);
+
+        let time_label = Label::new(Some(UNKNOWN_PROGRESS_TEXT));
+        time_label.add_css_class("playback-time");
+
+        let mute_button = control_button("Mute", "Mute or unmute audio (M)");
+
+        let volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
+        volume_scale.set_width_request(96);
+        volume_scale.set_draw_value(false);
+        volume_scale.set_increments(0.05, 0.10);
+        volume_scale.set_value(1.0);
+        volume_scale.set_tooltip_text(Some("Volume (Up/Down)"));
+
+        controls.append(&play_pause_button);
+        controls.append(&seek_scale);
+        controls.append(&time_label);
+        controls.append(&mute_button);
+        controls.append(&volume_scale);
+        controls.set_visible(false);
+
+        let inner = Rc::new(PlayerViewInner {
+            stack,
+            picture,
+            status,
+            controls,
+            play_pause_button,
+            seek_scale,
+            time_label,
+            mute_button,
+            volume_scale,
+            session: RefCell::new(None),
+            poll_source: RefCell::new(None),
+            desired_playing: Cell::new(false),
+            known_duration: Cell::new(None),
+            last_known_position: Cell::new(None),
+            volume: Cell::new(1.0),
+            muted: Cell::new(false),
+        });
+
+        let weak = Rc::downgrade(&inner);
+        inner.play_pause_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.toggle_play_pause();
+            }
+        });
+
+        let weak = Rc::downgrade(&inner);
+        inner.seek_scale.connect_change_value(move |_scale, _scroll, value| {
+            if let Some(inner) = weak.upgrade() {
+                inner.seek_to_seconds(value);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+
+        let weak = Rc::downgrade(&inner);
+        inner.mute_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.toggle_mute();
+            }
+        });
+
+        let weak = Rc::downgrade(&inner);
+        inner.volume_scale.connect_change_value(move |_scale, _scroll, value| {
+            if let Some(inner) = weak.upgrade() {
+                inner.set_volume(value);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+
+        Self { inner }
+    }
+
+    pub fn stack_widget(&self) -> &gtk::Stack {
+        &self.inner.stack
+    }
+
+    pub fn controls_widget(&self) -> &gtk::Box {
+        &self.inner.controls
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.session.borrow().is_some()
+    }
+
+    pub fn show_image(&self) {
+        self.inner.stack.set_visible_child_name("image");
+        self.inner.controls.set_visible(false);
+    }
+
+    pub fn open(&self, item: &MediaItem) {
+        self.inner.open(item);
+    }
+
+    pub fn toggle_play_pause(&self) {
+        self.inner.toggle_play_pause();
+    }
+
+    pub fn seek_relative(&self, delta_seconds: f64) {
+        self.inner.seek_relative(delta_seconds);
+    }
+
+    pub fn adjust_volume(&self, delta: f64) {
+        self.inner.adjust_volume(delta);
+    }
+
+    pub fn toggle_mute(&self) {
+        self.inner.toggle_mute();
+    }
+
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+impl PlayerViewInner {
+    fn open(self: &Rc<Self>, item: &MediaItem) {
+        self.stop();
+        self.stack.set_visible_child_name("playback");
+        self.controls.set_visible(true);
+        self.play_pause_button.set_label("Pause");
+        self.play_pause_button.set_sensitive(true);
+        self.reset_seek_bar();
+
+        self.picture.set_visible(item.kind == MediaKind::Video);
+        self.status.set_text(match item.kind {
+            MediaKind::Audio => "Starting audio playback…",
+            MediaKind::Video => "Starting video playback…",
+            MediaKind::Image => "",
+        });
+
+        let weak = Rc::downgrade(self);
+        match PlaybackSession::open(
+            &item.path,
+            item.kind,
+            &self.picture,
+            &self.status,
+            self.volume.get(),
+            self.muted.get(),
+            move |reason| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_bus_stopped(reason);
+                }
+            },
+        ) {
+            Ok(session) => {
+                *self.session.borrow_mut() = Some(session);
+                self.desired_playing.set(true);
+                self.sync_progress();
+                self.start_progress_timer();
+            }
+            Err(error) => {
+                warn!(path = %item.path.display(), %error, "Could not start media playback");
+                self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+                self.status.set_text(&error);
+                self.play_pause_button.set_sensitive(false);
+                self.desired_playing.set(false);
+                self.reset_seek_bar();
+            }
+        }
+    }
+
+    fn toggle_play_pause(self: &Rc<Self>) {
+        let result = self
+            .session
+            .borrow_mut()
+            .as_mut()
+            .map(PlaybackSession::toggle_play_pause);
+
+        match result {
+            Some(Ok(playing)) => {
+                self.desired_playing.set(playing);
+                self.play_pause_button
+                    .set_label(if playing { "Pause" } else { "Play" });
+                if playing {
+                    self.sync_progress();
+                    self.start_progress_timer();
+                } else {
+                    self.stop_progress_timer();
+                }
+            }
+            Some(Err(error)) => {
+                warn!(%error, "Could not toggle playback");
+                self.status.set_text(&error);
+            }
+            None => {}
+        }
+    }
+
+    fn stop(&self) {
+        self.desired_playing.set(false);
+        self.stop_progress_timer();
+        let was_active = self.session.borrow_mut().take().is_some();
+        self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+        self.play_pause_button.set_label("Play");
+        self.play_pause_button.set_sensitive(true);
+        self.reset_seek_bar();
+        if was_active {
+            self.status.set_text("Stopped");
+        }
+    }
+
+    fn handle_bus_stopped(&self, reason: PlaybackStopReason) {
+        self.desired_playing.set(false);
+        self.stop_progress_timer();
+        self.play_pause_button.set_label("Play");
+        match reason {
+            PlaybackStopReason::Eos => self.sync_progress_to_end(),
+            PlaybackStopReason::Error => self.reset_seek_bar(),
+        }
+    }
+
+    fn reset_seek_bar(&self) {
+        self.known_duration.set(None);
+        self.last_known_position.set(None);
+        self.seek_scale.set_sensitive(false);
+        self.seek_scale.set_range(0.0, 1.0);
+        self.seek_scale.set_value(0.0);
+        self.time_label.set_text(UNKNOWN_PROGRESS_TEXT);
+    }
+
+    fn start_progress_timer(self: &Rc<Self>) {
+        if self.poll_source.borrow().is_some() {
+            return;
+        }
+
+        let weak = Rc::downgrade(self);
+        let source_id = gtk::glib::timeout_add_local(PROGRESS_POLL_INTERVAL, move || {
+            let Some(inner) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            if inner.on_progress_tick() {
+                gtk::glib::ControlFlow::Continue
+            } else {
+                *inner.poll_source.borrow_mut() = None;
+                gtk::glib::ControlFlow::Break
+            }
+        });
+        *self.poll_source.borrow_mut() = Some(source_id);
+    }
+
+    fn stop_progress_timer(&self) {
+        if let Some(source_id) = self.poll_source.borrow_mut().take() {
+            source_id.remove();
+        }
+    }
+
+    fn on_progress_tick(&self) -> bool {
+        if !self.desired_playing.get() || self.session.borrow().is_none() {
+            return false;
+        }
+        self.sync_progress();
+        true
+    }
+
+    fn sync_progress(&self) {
+        let (queried_position, queried_duration) = {
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                self.reset_seek_bar();
+                return;
+            };
+            (session.position(), session.duration())
+        };
+
+        if let Some(duration) = queried_duration.filter(|&d| d > gst::ClockTime::ZERO) {
+            self.known_duration.set(Some(duration));
+        }
+        if let Some(position) = queried_position {
+            self.last_known_position.set(Some(position));
+        }
+
+        let effective_duration = self.known_duration.get();
+        let effective_position = queried_position.or_else(|| self.last_known_position.get());
+        self.apply_progress(effective_position, effective_duration);
+    }
+
+    fn sync_progress_to_end(&self) {
+        let queried_duration = self
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(PlaybackSession::duration);
+        if let Some(duration) = queried_duration.filter(|&d| d > gst::ClockTime::ZERO) {
+            self.known_duration.set(Some(duration));
+        }
+        let duration = self.known_duration.get();
+        self.last_known_position.set(duration);
+        self.apply_progress(duration, duration);
+    }
+
+    fn apply_progress(&self, position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) {
+        match duration {
+            Some(duration) if duration > gst::ClockTime::ZERO => {
+                let duration_secs = duration.nseconds() as f64 / 1_000_000_000.0;
+                let position_secs = position.map_or(0.0, |pos| {
+                    (pos.nseconds() as f64 / 1_000_000_000.0).clamp(0.0, duration_secs)
+                });
+                self.seek_scale.set_range(0.0, duration_secs);
+                self.seek_scale.set_value(position_secs);
+                self.seek_scale.set_sensitive(true);
+            }
+            _ => {
+                self.seek_scale.set_sensitive(false);
+                self.seek_scale.set_range(0.0, 1.0);
+                self.seek_scale.set_value(0.0);
+            }
+        }
+        self.time_label
+            .set_text(&format_progress(position, duration));
+    }
+
+    fn seek_to_seconds(self: &Rc<Self>, seconds: f64) {
+        let seek_result = {
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return;
+            };
+            let duration = session
+                .duration()
+                .filter(|&d| d > gst::ClockTime::ZERO)
+                .or_else(|| self.known_duration.get());
+            let Some(duration) = duration else {
+                return;
+            };
+            if duration == gst::ClockTime::ZERO {
+                return;
+            }
+            self.known_duration.set(Some(duration));
+
+            let max_seconds = duration.nseconds() as f64 / 1_000_000_000.0;
+            let clamped = if seconds.is_finite() {
+                seconds.clamp(0.0, max_seconds)
+            } else {
+                0.0
+            };
+            let target = gst::ClockTime::from_nseconds((clamped * 1_000_000_000.0) as u64);
+            match session.seek(target) {
+                Ok(()) => Ok((target, duration, clamped)),
+                Err(error) => Err(error),
+            }
+        };
+
+        match seek_result {
+            Ok((target, duration, clamped)) => {
+                self.last_known_position.set(Some(target));
+                self.seek_scale.set_sensitive(true);
+                self.seek_scale.set_value(clamped);
+                self.time_label
+                    .set_text(&format_progress(Some(target), Some(duration)));
+                if self.desired_playing.get() {
+                    self.start_progress_timer();
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Could not seek playback");
+                self.status.set_text(&error);
+            }
+        }
+    }
+
+    fn seek_relative(self: &Rc<Self>, delta_seconds: f64) {
+        let (current_secs, duration_secs) = {
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return;
+            };
+            let duration = session
+                .duration()
+                .filter(|&d| d > gst::ClockTime::ZERO)
+                .or_else(|| self.known_duration.get());
+            let Some(duration) = duration else {
+                return;
+            };
+            self.known_duration.set(Some(duration));
+
+            let current = session
+                .position()
+                .or_else(|| self.last_known_position.get())
+                .unwrap_or(gst::ClockTime::ZERO);
+            (
+                current.nseconds() as f64 / 1_000_000_000.0,
+                duration.nseconds() as f64 / 1_000_000_000.0,
+            )
+        };
+
+        let target_secs = compute_relative_seek_seconds(current_secs, duration_secs, delta_seconds);
+        self.seek_to_seconds(target_secs);
+    }
+
+    fn set_volume(&self, volume: f64) {
+        let clamped = clamp_volume(volume);
+        self.volume.set(clamped);
+        self.volume_scale.set_value(clamped);
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.set_volume(clamped);
+        }
+        if clamped > 0.0 && self.muted.get() {
+            self.set_muted(false);
+        }
+    }
+
+    fn adjust_volume(&self, delta: f64) {
+        self.set_volume(self.volume.get() + delta);
+    }
+
+    fn toggle_mute(&self) {
+        let next_muted = !self.muted.get();
+        if !next_muted && self.volume.get() == 0.0 {
+            self.set_volume(DEFAULT_UNMUTE_VOLUME);
+        }
+        self.set_muted(next_muted);
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.set(muted);
+        self.mute_button
+            .set_label(if muted { "Unmute" } else { "Mute" });
+        if muted {
+            self.mute_button.add_css_class("is-muted");
+        } else {
+            self.mute_button.remove_css_class("is-muted");
+        }
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.set_muted(muted);
+        }
+    }
+}
+
+impl Drop for PlayerViewInner {
+    fn drop(&mut self) {
+        self.stop_progress_timer();
+    }
+}
+
+fn control_button(label: &str, tooltip: &str) -> Button {
+    let button = Button::with_label(label);
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button
+}
+
+fn clamp_volume(volume: f64) -> f64 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn compute_relative_seek_seconds(current_secs: f64, duration_secs: f64, delta_seconds: f64) -> f64 {
+    let max_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        0.0
+    };
+    let current = if current_secs.is_finite() {
+        current_secs.clamp(0.0, max_secs)
+    } else {
+        0.0
+    };
+    let delta = if delta_seconds.is_finite() {
+        delta_seconds
+    } else {
+        0.0
+    };
+    (current + delta).clamp(0.0, max_secs)
+}
+
+fn format_seconds(total_seconds: u64) -> String {
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    format!("{minutes}:{seconds:02}")
+}
+
+fn format_progress(position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) -> String {
+    match duration {
+        Some(duration) if duration > gst::ClockTime::ZERO => {
+            let duration_secs = duration.seconds();
+            let position_secs = position.map_or(0, |pos| pos.seconds().min(duration_secs));
+            format!(
+                "{} / {}",
+                format_seconds(position_secs),
+                format_seconds(duration_secs)
+            )
+        }
+        _ => {
+            let position_text = position
+                .map(|pos| format_seconds(pos.seconds()))
+                .unwrap_or_else(|| "0:00".to_string());
+            format!("{position_text} / --:--")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        clamp_volume, compute_relative_seek_seconds, format_progress, format_seconds,
+    };
+    use gstreamer as gst;
+
+    #[test]
+    fn formats_timestamps_as_minutes_and_padded_seconds() {
+        assert_eq!(format_seconds(0), "0:00");
+        assert_eq!(format_seconds(9), "0:09");
+        assert_eq!(format_seconds(75), "1:15");
+        assert_eq!(format_seconds(3723), "62:03");
+    }
+
+    #[test]
+    fn formats_known_and_unknown_progress_cleanly() {
+        let pos = Some(gst::ClockTime::from_seconds(65));
+        let dur = Some(gst::ClockTime::from_seconds(180));
+        assert_eq!(format_progress(pos, dur), "1:05 / 3:00");
+        assert_eq!(format_progress(None, dur), "0:00 / 3:00");
+        assert_eq!(format_progress(pos, None), "1:05 / --:--");
+        assert_eq!(format_progress(None, None), "0:00 / --:--");
+    }
+
+    #[test]
+    fn clamps_reported_position_to_duration() {
+        let pos = Some(gst::ClockTime::from_seconds(200));
+        let dur = Some(gst::ClockTime::from_seconds(180));
+        assert_eq!(format_progress(pos, dur), "3:00 / 3:00");
+    }
+
+    #[test]
+    fn clamps_relative_seek_within_stream_bounds() {
+        assert_eq!(compute_relative_seek_seconds(15.0, 60.0, 10.0), 25.0);
+        assert_eq!(compute_relative_seek_seconds(55.0, 60.0, 10.0), 60.0);
+        assert_eq!(compute_relative_seek_seconds(4.0, 60.0, -10.0), 0.0);
+        assert_eq!(compute_relative_seek_seconds(10.0, 0.0, 10.0), 0.0);
+    }
+
+    #[test]
+    fn clamps_volume_values_safely() {
+        assert_eq!(clamp_volume(0.65), 0.65);
+        assert_eq!(clamp_volume(1.5), 1.0);
+        assert_eq!(clamp_volume(-0.2), 0.0);
+        assert_eq!(clamp_volume(f64::NAN), 0.0);
+    }
+}
