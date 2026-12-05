@@ -18,6 +18,13 @@ use crate::library::MediaKind;
 
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
+/// Reason a playback session stopped automatically from the GStreamer bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStopReason {
+    Eos,
+    Error,
+}
+
 /// An active playback pipeline and its GLib-main-context bus watch.
 pub struct PlaybackSession {
     pipeline: gst::Element,
@@ -40,7 +47,7 @@ impl PlaybackSession {
         kind: MediaKind,
         picture: &gtk::Picture,
         status: &gtk::Label,
-        on_stopped: impl Fn() + 'static,
+        on_stopped: impl Fn(PlaybackStopReason) + 'static,
     ) -> Result<Self, String> {
         initialize_gstreamer()?;
         if kind == MediaKind::Video {
@@ -117,7 +124,7 @@ impl PlaybackSession {
                             }
                         }
                         status_for_bus.set_text(&message);
-                        on_stopped();
+                        on_stopped(PlaybackStopReason::Error);
                     }
                     MessageView::Eos(..) => {
                         info!("GStreamer playback reached end of stream");
@@ -128,7 +135,7 @@ impl PlaybackSession {
                         }
                         finished_for_bus.set(true);
                         status_for_bus.set_text("Playback finished");
-                        on_stopped();
+                        on_stopped(PlaybackStopReason::Eos);
                     }
                     MessageView::Warning(warning) => {
                         warn!(
@@ -175,7 +182,7 @@ impl PlaybackSession {
 
     /// Returns whether the pipeline is playing or about to be, using the
     /// pending target state while an asynchronous state change is running.
-    fn is_playing(&self) -> bool {
+    pub fn is_playing(&self) -> bool {
         let (_, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
         let effective = if pending == gst::State::VoidPending {
             current
@@ -183,6 +190,28 @@ impl PlaybackSession {
             pending
         };
         effective == gst::State::Playing
+    }
+
+    /// Queries the current stream position, if available.
+    pub fn position(&self) -> Option<gst::ClockTime> {
+        self.pipeline.query_position::<gst::ClockTime>()
+    }
+
+    /// Queries the total stream duration, if known.
+    pub fn duration(&self) -> Option<gst::ClockTime> {
+        self.pipeline.query_duration::<gst::ClockTime>()
+    }
+
+    /// Seeks to `position` with a flushing key-unit seek.
+    pub fn seek(&self, position: gst::ClockTime) -> Result<(), String> {
+        self.pipeline
+            .seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                position,
+            )
+            .map_err(|error| format!("Could not seek playback: {error}"))?;
+        self.finished.set(false);
+        Ok(())
     }
 
     /// Toggles between PLAYING and PAUSED. After EOS, or after a playback
@@ -431,5 +460,12 @@ mod tests {
     fn images_are_rejected() {
         let Some(pipeline) = playbin() else { return };
         assert!(configure_stream_flags(&pipeline, MediaKind::Image, false, false).is_err());
+    }
+
+    #[test]
+    fn unstarted_playbin_reports_unknown_position_and_duration() {
+        let Some(pipeline) = playbin() else { return };
+        assert_eq!(pipeline.query_position::<gst::ClockTime>(), None);
+        assert_eq!(pipeline.query_duration::<gst::ClockTime>(), None);
     }
 }
