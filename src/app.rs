@@ -19,7 +19,9 @@ use crate::playback::PlayerView;
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
+#[cfg(feature = "playback")]
 const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
+#[cfg(feature = "playback")]
 const KEYBOARD_VOLUME_STEP: f64 = 0.05;
 
 /// Starts the GTK application.
