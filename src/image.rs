@@ -10,7 +10,6 @@ use std::thread;
 use std::time::Duration;
 
 use gtk::cairo::{Context, Format, ImageSurface};
-use gtk::gdk;
 use gtk::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::glib::SourceId;
 use gtk::prelude::*;
@@ -41,8 +40,6 @@ struct RawImage {
     original_width: i32,
     original_height: i32,
     is_full_res: bool,
-    generation: u64,
-    is_prefetch: bool,
 }
 
 struct DecodeResponse {
@@ -655,8 +652,6 @@ fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
         original_width,
         original_height,
         is_full_res,
-        generation: request.generation,
-        is_prefetch: request.is_prefetch,
     })
 }
 

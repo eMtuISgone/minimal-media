@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gtk::gio::prelude::*;
-use gtk::prelude::*;
 use gstreamer as gst;
 use gst::prelude::*;
 use tracing::{info, warn};
@@ -82,6 +81,10 @@ impl PlaybackSession {
         } else {
             None
         };
+        let sidecar_uri = sidecar_subtitle.as_deref().map(|sub_path| {
+            info!(subtitle = %sub_path.display(), "Auto-loading sidecar subtitle");
+            gtk::gio::File::for_path(sub_path).uri()
+        });
 
         let uri = gtk::gio::File::for_path(path).uri();
         let mut builder = gst::ElementFactory::make(playbin_name.as_str())
@@ -89,10 +92,8 @@ impl PlaybackSession {
             .property("volume", initial_volume.clamp(0.0, 1.0))
             .property("mute", initial_muted);
 
-        if let Some(sub_path) = sidecar_subtitle.as_ref() {
-            let sub_uri = gtk::gio::File::for_path(sub_path).uri();
-            info!(subtitle = %sub_path.display(), "Auto-loading sidecar subtitle");
-            builder = builder.property("suburi", sub_uri.as_str());
+        if let Some(sub_uri) = sidecar_uri.as_deref() {
+            builder = builder.property("suburi", sub_uri);
         }
 
         let pipeline = builder.build().map_err(|error| {
