@@ -1,0 +1,24 @@
+/* Minimal Media owns its dark surfaces; no desktop portal preference. */
+window.minimal-media {
+  background-color: #15171c;
+  color: #e8eaf0;
+}
+
+window.minimal-media headerbar {
+  background-color: #20232b;
+  color: #e8eaf0;
+  border-bottom: 1px solid #30343d;
+  box-shadow: none;
+}
+
+window.minimal-media .image-canvas {
+  background-color: #0e1014;
+}
+
+window.minimal-media label.viewer-status {
+  color: #d9dde6;
+  background-color: alpha(#20232b, 0.94);
+  padding: 12px 18px;
+  border: 1px solid #3b404b;
+  border-radius: 8px;
+}

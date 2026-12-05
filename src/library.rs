@@ -1,0 +1,651 @@
+//! Directory scanning, media-kind detection, natural sorting and navigation.
+//!
+//! The library stores paths and media kinds only. It does not decode files or
+//! read their contents; image decoding is delegated to the image-viewer layer.
+
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The media category inferred from a file's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+}
+
+/// A supported media file found in a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaItem {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+}
+
+/// A non-recursive, naturally sorted collection of media files.
+#[derive(Debug, Clone)]
+pub struct MediaLibrary {
+    directory: PathBuf,
+    items: Vec<MediaItem>,
+    current_index: Option<usize>,
+    looping: bool,
+}
+
+impl MediaLibrary {
+    /// Resolves `file_path` (including a symbolic link), scans the directory
+    /// containing the real target, and selects that file when its extension
+    /// is supported and it can be found in the scan.
+    ///
+    /// A bare filename (for example, `photo.jpg`) is resolved from the current
+    /// working directory. Unsupported files are not selected.
+    pub fn from_file(file_path: impl AsRef<Path>) -> io::Result<Self> {
+        // Resolve a symlink before scanning so a file opened through a link
+        // selects its real directory entry. The viewer then navigates the
+        // directory that contains the actual target file.
+        let canonical_path = fs::canonicalize(file_path.as_ref())?;
+        if !fs::metadata(&canonical_path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the supplied path is not a regular file",
+            ));
+        }
+        let file_name = canonical_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the supplied path does not contain a filename",
+            )
+        })?;
+        let directory = canonical_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let selected_path = directory.join(file_name);
+
+        Self::scan_directory_with_current(directory, Some(&selected_path))
+    }
+
+    /// Scans only the immediate children of `directory`.
+    ///
+    /// An error opening the directory is returned to the caller. Individual
+    /// entries that cannot be inspected are skipped so one inaccessible or
+    /// disappearing entry does not abort the entire scan.
+    pub fn scan_directory(directory: impl AsRef<Path>) -> io::Result<Self> {
+        Self::scan_directory_with_current(directory.as_ref(), None)
+    }
+
+    fn scan_directory_with_current(
+        directory: &Path,
+        selected_path: Option<&Path>,
+    ) -> io::Result<Self> {
+        let mut items = Vec::new();
+
+        for entry_result in fs::read_dir(directory)? {
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+
+            // DirEntry::metadata does not follow symlinks. Only regular
+            // files are included; directories and symlink entries are skipped.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+            let Some(kind) = detect_media_kind(&path) else {
+                continue;
+            };
+
+            items.push(MediaItem { path, kind });
+        }
+
+        items.sort_by(compare_media_items);
+        let current_index = selected_path.and_then(|selected| {
+            items
+                .iter()
+                .position(|item| item.path.as_path() == selected)
+        });
+
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            items,
+            current_index,
+            looping: false,
+        })
+    }
+
+    /// Re-scans the original directory, preserving the current path when it
+    /// still exists. No filesystem watcher or background task is used.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let selected_path = self.current().map(|item| item.path.clone());
+        let mut refreshed = Self::scan_directory_with_current(
+            &self.directory,
+            selected_path.as_deref(),
+        )?;
+        refreshed.looping = self.looping;
+        *self = refreshed;
+        Ok(())
+    }
+
+    /// Returns the directory used for this collection.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Returns the naturally sorted media items.
+    pub fn items(&self) -> &[MediaItem] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Returns the selected item, if the opened file was present in the scan.
+    pub fn current(&self) -> Option<&MediaItem> {
+        self.current_index.and_then(|index| self.items.get(index))
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.current_index
+    }
+
+    pub fn is_first(&self) -> bool {
+        self.current_index == Some(0)
+    }
+
+    pub fn is_last(&self) -> bool {
+        self.current_index == self.items.len().checked_sub(1)
+            && self.current_index.is_some()
+    }
+
+    pub fn can_go_previous(&self) -> bool {
+        let Some(index) = self.current_index else {
+            return false;
+        };
+
+        if self.looping {
+            self.items.len() > 1
+        } else {
+            index > 0
+        }
+    }
+
+    pub fn can_go_next(&self) -> bool {
+        let Some(index) = self.current_index else {
+            return false;
+        };
+
+        if self.looping {
+            self.items.len() > 1
+        } else {
+            index + 1 < self.items.len()
+        }
+    }
+
+    /// Selects and returns the previous item. Returns `None` at the first
+    /// item unless looping is enabled.
+    pub fn previous_item(&mut self) -> Option<&MediaItem> {
+        let index = self.current_index?;
+        let previous_index = if index > 0 {
+            index - 1
+        } else if self.looping && self.items.len() > 1 {
+            self.items.len() - 1
+        } else {
+            return None;
+        };
+
+        self.current_index = Some(previous_index);
+        self.current()
+    }
+
+    /// Selects and returns the next item. Returns `None` at the last item
+    /// unless looping is enabled.
+    pub fn next_item(&mut self) -> Option<&MediaItem> {
+        let index = self.current_index?;
+        let next_index = if index + 1 < self.items.len() {
+            index + 1
+        } else if self.looping && self.items.len() > 1 {
+            0
+        } else {
+            return None;
+        };
+
+        self.current_index = Some(next_index);
+        self.current()
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+}
+
+/// Detects a media category from the extension only; file contents are never
+/// inspected. Extension matching is ASCII case-insensitive.
+pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
+    let extension = path.extension()?.to_str()?;
+
+    if ["jpg", "jpeg", "png", "webp", "bmp"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        Some(MediaKind::Image)
+    } else if ["mp3", "flac", "wav", "ogg", "aac"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        Some(MediaKind::Audio)
+    } else if ["mp4", "mkv", "avi", "mov"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}
+
+fn compare_media_items(left: &MediaItem, right: &MediaItem) -> Ordering {
+    let left_name = left.path.file_name().unwrap_or(OsStr::new(""));
+    let right_name = right.path.file_name().unwrap_or(OsStr::new(""));
+
+    natural_cmp(&left_name.to_string_lossy(), &right_name.to_string_lossy())
+        // Keep ordering deterministic when names differ only by ASCII case,
+        // or when distinct non-UTF-8 names have the same lossy representation.
+        .then_with(|| left_name.cmp(right_name))
+}
+
+/// Compares names naturally without parsing numbers or allocating temporary
+/// strings. Digit runs are compared by significant length and then bytes;
+/// other characters use an ASCII-case-insensitive byte comparison.
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let (mut left_index, mut right_index) = (0, 0);
+
+    while left_index < left.len() && right_index < right.len() {
+        if left[left_index].is_ascii_digit() && right[right_index].is_ascii_digit() {
+            let left_start = left_index;
+            let right_start = right_index;
+
+            while left_index < left.len() && left[left_index].is_ascii_digit() {
+                left_index += 1;
+            }
+            while right_index < right.len() && right[right_index].is_ascii_digit() {
+                right_index += 1;
+            }
+
+            let ordering = compare_digit_runs(
+                &left[left_start..left_index],
+                &right[right_start..right_index],
+            );
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        } else {
+            let ordering = left[left_index]
+                .to_ascii_lowercase()
+                .cmp(&right[right_index].to_ascii_lowercase());
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            left_index += 1;
+            right_index += 1;
+        }
+    }
+
+    (left.len() - left_index).cmp(&(right.len() - right_index))
+}
+
+fn compare_digit_runs(left: &[u8], right: &[u8]) -> Ordering {
+    let left_significant_start = left
+        .iter()
+        .position(|digit| *digit != b'0')
+        .unwrap_or(left.len() - 1);
+    let right_significant_start = right
+        .iter()
+        .position(|digit| *digit != b'0')
+        .unwrap_or(right.len() - 1);
+    let left_significant = &left[left_significant_start..];
+    let right_significant = &right[right_significant_start..];
+
+    left_significant
+        .len()
+        .cmp(&right_significant.len())
+        .then_with(|| left_significant.cmp(right_significant))
+        // Equal numeric values sort with fewer leading zeroes first.
+        .then_with(|| left.len().cmp(&right.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_media_kind, MediaKind, MediaLibrary};
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let id = NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "minimal-media-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn add_file(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, contents).expect("create test media file");
+            path
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn item_names(library: &MediaLibrary) -> Vec<String> {
+        library
+            .items()
+            .iter()
+            .map(|item| {
+                item.path
+                    .file_name()
+                    .expect("media item has a filename")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detects_supported_extensions_case_insensitively() {
+        assert_eq!(detect_media_kind(Path::new("photo.JPG")), Some(MediaKind::Image));
+        assert_eq!(detect_media_kind(Path::new("photo.jpeg")), Some(MediaKind::Image));
+        assert_eq!(detect_media_kind(Path::new("photo.webp")), Some(MediaKind::Image));
+        assert_eq!(detect_media_kind(Path::new("photo.bmp")), Some(MediaKind::Image));
+        assert_eq!(detect_media_kind(Path::new("photo.png")), Some(MediaKind::Image));
+        assert_eq!(detect_media_kind(Path::new("track.FLAC")), Some(MediaKind::Audio));
+        assert_eq!(detect_media_kind(Path::new("track.ogg")), Some(MediaKind::Audio));
+        assert_eq!(detect_media_kind(Path::new("track.wav")), Some(MediaKind::Audio));
+        assert_eq!(detect_media_kind(Path::new("track.aac")), Some(MediaKind::Audio));
+        assert_eq!(detect_media_kind(Path::new("track.mp3")), Some(MediaKind::Audio));
+        assert_eq!(detect_media_kind(Path::new("movie.MP4")), Some(MediaKind::Video));
+        assert_eq!(detect_media_kind(Path::new("movie.mkv")), Some(MediaKind::Video));
+        assert_eq!(detect_media_kind(Path::new("movie.avi")), Some(MediaKind::Video));
+        assert_eq!(detect_media_kind(Path::new("movie.mov")), Some(MediaKind::Video));
+        assert_eq!(detect_media_kind(Path::new("notes.txt")), None);
+        assert_eq!(detect_media_kind(Path::new("extensionless")), None);
+    }
+
+    #[test]
+    fn scan_keeps_mixed_media_in_one_natural_filename_order() {
+        let directory = TestDirectory::new();
+        directory.add_file("image10.png", b"not decoded");
+        directory.add_file("sound2.mp3", b"not decoded");
+        directory.add_file("clip10.mp4", b"not decoded");
+        directory.add_file("image2.png", b"not decoded");
+        directory.add_file("clip2.mp4", b"not decoded");
+        directory.add_file("notes.txt", b"ignored");
+
+        let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
+
+        assert_eq!(
+            item_names(&library),
+            vec![
+                "clip2.mp4".to_owned(),
+                "clip10.mp4".to_owned(),
+                "image2.png".to_owned(),
+                "image10.png".to_owned(),
+                "sound2.mp3".to_owned(),
+            ]
+        );
+        assert_eq!(library.items()[0].kind, MediaKind::Video);
+        assert_eq!(library.items()[2].kind, MediaKind::Image);
+        assert_eq!(library.items()[4].kind, MediaKind::Audio);
+    }
+
+    #[test]
+    fn from_file_selects_it_and_does_not_recurse() {
+        let directory = TestDirectory::new();
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested).expect("create nested directory");
+        let selected = directory.add_file("photo2.jpg", b"placeholder");
+        directory.add_file("photo10.jpg", b"placeholder");
+        fs::write(nested.join("nested.png"), b"placeholder").expect("create nested media");
+
+        let library = MediaLibrary::from_file(&selected).expect("scan opened file directory");
+
+        assert_eq!(library.current().map(|item| item.path.as_path()), Some(selected.as_path()));
+        assert_eq!(library.current_index(), Some(0));
+        assert_eq!(item_names(&library), vec!["photo2.jpg".to_owned(), "photo10.jpg".to_owned()]);
+        assert_eq!(library.directory(), directory.path());
+    }
+
+    #[test]
+    fn navigation_stops_at_boundaries_without_looping() {
+        let directory = TestDirectory::new();
+        directory.add_file("track1.mp3", b"");
+        let selected = directory.add_file("track2.mp3", b"");
+        directory.add_file("track3.mp3", b"");
+        let mut library = MediaLibrary::from_file(selected).expect("scan directory");
+
+        assert!(!library.is_first());
+        assert!(!library.is_last());
+        assert!(library.can_go_previous());
+        assert!(library.can_go_next());
+        assert_eq!(
+            library.previous_item().and_then(|item| item.path.file_name()),
+            Some(std::ffi::OsStr::new("track1.mp3"))
+        );
+        assert!(library.is_first());
+        assert!(!library.can_go_previous());
+        assert_eq!(
+            library.next_item().and_then(|item| item.path.file_name()),
+            Some(std::ffi::OsStr::new("track2.mp3"))
+        );
+        assert_eq!(
+            library.next_item().and_then(|item| item.path.file_name()),
+            Some(std::ffi::OsStr::new("track3.mp3"))
+        );
+        assert!(library.is_last());
+        assert!(!library.can_go_next());
+        assert!(library.next_item().is_none());
+        assert!(library.is_last());
+    }
+
+    #[test]
+    fn looping_wraps_between_first_and_last_items() {
+        let directory = TestDirectory::new();
+        let selected = directory.add_file("track1.mp3", b"");
+        directory.add_file("track2.mp3", b"");
+        directory.add_file("track3.mp3", b"");
+        let mut library = MediaLibrary::from_file(selected).expect("scan directory");
+        library.set_looping(true);
+
+        assert!(library.is_looping());
+        assert_eq!(
+            library.previous_item().and_then(|item| item.path.file_name()),
+            Some(std::ffi::OsStr::new("track3.mp3"))
+        );
+        assert!(library.is_last());
+        assert_eq!(
+            library.next_item().and_then(|item| item.path.file_name()),
+            Some(std::ffi::OsStr::new("track1.mp3"))
+        );
+        assert!(library.is_first());
+    }
+
+    #[test]
+    fn refresh_updates_items_and_preserves_selection_and_looping() {
+        let directory = TestDirectory::new();
+        let selected = directory.add_file("photo2.jpg", b"");
+        let mut library = MediaLibrary::from_file(selected.clone()).expect("scan directory");
+        library.set_looping(true);
+        directory.add_file("photo10.jpg", b"");
+
+        library.refresh().expect("refresh directory");
+
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.current().map(|item| item.path.as_path()), Some(selected.as_path()));
+        assert!(library.is_looping());
+    }
+
+    #[test]
+    fn ignores_directories_and_unsupported_files_but_does_not_read_media_contents() {
+        let directory = TestDirectory::new();
+        let nested = directory.path().join("folder.png");
+        fs::create_dir(&nested).expect("create directory with media-looking extension");
+        directory.add_file("document.txt", b"ignored");
+        directory.add_file("corrupt.mp4", b"this is not a video");
+
+        let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
+
+        assert_eq!(item_names(&library), vec!["corrupt.mp4".to_owned()]);
+        assert_eq!(library.items()[0].kind, MediaKind::Video);
+    }
+
+    #[test]
+    fn empty_collection_has_no_current_item_or_navigation() {
+        let directory = TestDirectory::new();
+        directory.add_file("readme.txt", b"ignored");
+        let mut library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
+
+        assert!(library.is_empty());
+        assert!(library.current().is_none());
+        assert!(!library.can_go_previous());
+        assert!(!library.can_go_next());
+        assert!(library.previous_item().is_none());
+        assert!(library.next_item().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_file_resolves_symlink_to_the_real_target_directory() {
+        use std::os::unix::fs::symlink;
+
+        let target_dir = TestDirectory::new();
+        let link_dir = TestDirectory::new();
+        let target = target_dir.add_file("target-image.png", b"not decoded here");
+        let link = link_dir.path().join("opened-through-link.png");
+        symlink(&target, &link).expect("create symbolic link");
+
+        let library = MediaLibrary::from_file(&link).expect("scan target directory");
+        let current = library.current().expect("select canonical target");
+
+        assert_eq!(current.path, fs::canonicalize(&target).expect("canonical target"));
+        assert_eq!(library.directory(), target_dir.path());
+    }
+
+    #[test]
+    fn from_file_with_unsupported_extension_has_no_current_item() {
+        let directory = TestDirectory::new();
+        directory.add_file("photo.png", b"");
+        let unsupported = directory.add_file("notes.txt", b"text");
+
+        let library = MediaLibrary::from_file(unsupported).expect("scan containing directory");
+
+        assert_eq!(library.len(), 1);
+        assert!(library.current().is_none());
+        assert!(library.current_index().is_none());
+    }
+
+    #[test]
+    fn from_file_returns_error_for_a_missing_path() {
+        let directory = TestDirectory::new();
+        let missing = directory.path().join("missing.png");
+
+        let error = MediaLibrary::from_file(missing).expect_err("missing path must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn refresh_clears_selection_when_selected_file_was_removed() {
+        let directory = TestDirectory::new();
+        let selected = directory.add_file("photo2.png", b"");
+        directory.add_file("photo10.png", b"");
+        let mut library = MediaLibrary::from_file(&selected).expect("scan directory");
+        library.set_looping(true);
+        fs::remove_file(selected).expect("remove selected media");
+        directory.add_file("photo20.png", b"");
+
+        library.refresh().expect("refresh directory");
+
+        assert_eq!(library.len(), 2);
+        assert!(library.current().is_none());
+        assert!(library.current_index().is_none());
+        assert!(library.is_looping());
+    }
+
+    #[test]
+    fn case_only_name_differences_have_deterministic_order() {
+        let directory = TestDirectory::new();
+        directory.add_file("ab.png", b"");
+        directory.add_file("AB.png", b"");
+
+        let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
+
+        assert_eq!(item_names(&library), vec!["AB.png".to_owned(), "ab.png".to_owned()]);
+    }
+
+    #[test]
+    fn looping_does_not_move_a_single_item_to_itself() {
+        let directory = TestDirectory::new();
+        let selected = directory.add_file("only.mp3", b"");
+        let mut library = MediaLibrary::from_file(selected).expect("scan directory");
+        library.set_looping(true);
+
+        assert!(!library.can_go_previous());
+        assert!(!library.can_go_next());
+        assert!(library.previous_item().is_none());
+        assert!(library.next_item().is_none());
+        assert_eq!(library.current_index(), Some(0));
+    }
+
+    #[test]
+    fn natural_sort_handles_large_digit_runs_and_leading_zeroes() {
+        let directory = TestDirectory::new();
+        directory.add_file("file10000000000000000000000000000000000000000.png", b"");
+        directory.add_file("file02.png", b"");
+        directory.add_file("file2.png", b"");
+        directory.add_file("file10.png", b"");
+
+        let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
+
+        assert_eq!(
+            item_names(&library),
+            vec![
+                "file2.png".to_owned(),
+                "file02.png".to_owned(),
+                "file10.png".to_owned(),
+                "file10000000000000000000000000000000000000000.png".to_owned(),
+            ]
+        );
+    }
+}
