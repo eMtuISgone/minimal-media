@@ -37,3 +37,9 @@ window.minimal-media label.playback-time {
 window.minimal-media button.is-muted {
   color: #f08a8a;
 }
+
+window.minimal-media label.tracks-section-title {
+  color: #9aa3b5;
+  font-weight: 600;
+  font-size: 0.85em;
+}
