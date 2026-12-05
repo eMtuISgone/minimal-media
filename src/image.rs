@@ -1,255 +1,207 @@
-//! Image decoding, viewing, bounded caching and view transforms.
-//!
-//! GdkPixbuf decoding runs on one background worker at a time. Only plain
-//! pixel buffers cross the thread boundary; GTK/GObject and Cairo objects
-//! are created and retained on the GTK main thread.
+//! Asynchronous image viewer widget with preview/full-resolution decoding,
+//! bounded LRU cache, pointer-centered zoom, drag pan, and rotation.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use gtk::cairo::{Context, Format, ImageSurface};
-use gtk::gdk_pixbuf::Pixbuf;
+use gtk::gdk;
+use gtk::gdk_pixbuf::{InterpType, Pixbuf};
+use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{DrawingArea, Label, Overlay};
 use tracing::{debug, warn};
 
-const PREVIEW_MAX_WIDTH: i32 = 1600;
-const PREVIEW_MAX_HEIGHT: i32 = 1200;
+const PREVIEW_MAX_WIDTH: i32 = 2560;
+const PREVIEW_MAX_HEIGHT: i32 = 1440;
 const CACHE_CAPACITY: usize = 3;
 const MIN_ZOOM_FLOOR: f64 = 0.01;
 const MAX_ZOOM: f64 = 16.0;
 const FULL_RESOLUTION_ZOOM_THRESHOLD: f64 = 1.05;
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodeQuality {
-    Preview,
-    Full,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodePurpose {
-    Current,
-    Prefetch,
-}
-
-#[derive(Debug, Clone)]
 struct DecodeRequest {
     path: PathBuf,
-    quality: DecodeQuality,
-    purpose: DecodePurpose,
+    max_size: Option<(i32, i32)>,
     generation: u64,
+    is_prefetch: bool,
 }
 
 struct RawImage {
+    path: PathBuf,
     width: i32,
     height: i32,
-    rowstride: i32,
-    // Already converted to Cairo ARgb32 byte order on the decode worker.
+    stride: i32,
     pixels: Vec<u8>,
     original_width: i32,
     original_height: i32,
+    is_full_res: bool,
+    generation: u64,
+    is_prefetch: bool,
 }
 
-struct DecodeResult {
-    request: DecodeRequest,
-    image: Result<RawImage, String>,
+struct DecodeResponse {
+    path: PathBuf,
+    generation: u64,
+    is_prefetch: bool,
+    result: Result<RawImage, String>,
 }
 
-#[derive(Clone)]
 struct CachedImage {
     path: PathBuf,
-    quality: DecodeQuality,
-    width: i32,
-    height: i32,
+    surface: ImageSurface,
     original_width: i32,
     original_height: i32,
-    surface: ImageSurface,
+    is_full_res: bool,
 }
 
-#[derive(Default)]
-struct ImageCache {
-    entries: VecDeque<CachedImage>,
+struct ViewState {
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+    rotation: i32,
+    drag_start_pan: Option<(f64, f64)>,
+    pointer_pos: Option<(f64, f64)>,
 }
 
-impl ImageCache {
-    fn get(&self, path: &Path) -> Option<&CachedImage> {
-        self.entries.iter().find(|entry| entry.path.as_path() == path)
-    }
-
-    fn contains_quality(&self, path: &Path, requested: DecodeQuality) -> bool {
-        self.get(path).is_some_and(|entry| {
-            requested == DecodeQuality::Preview || entry.quality == DecodeQuality::Full
-        })
-    }
-
-    fn insert(&mut self, image: CachedImage, active_path: Option<&Path>) {
-        self.entries.retain(|entry| entry.path != image.path);
-        self.entries.push_front(image);
-
-        while self.entries.len() > CACHE_CAPACITY {
-            let remove_index = self
-                .entries
-                .iter()
-                .rposition(|entry| Some(entry.path.as_path()) != active_path)
-                .unwrap_or(self.entries.len() - 1);
-            self.entries.remove(remove_index);
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 0.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            rotation: 0,
+            drag_start_pan: None,
+            pointer_pos: None,
         }
     }
 }
 
-#[derive(Default)]
-struct ViewState {
-    current_path: Option<PathBuf>,
-    // Zero means "fit to the current viewport". A positive value is the
-    // explicit number of viewport pixels per decoded image pixel.
-    zoom: f64,
-    pan_x: f64,
-    pan_y: f64,
-    rotation: f64,
-    drag_origin: Option<(f64, f64)>,
-}
-
-#[derive(Default)]
-struct WorkerState {
-    in_flight: bool,
-    // At most one request waits behind the active decode. A newer current
-    // image request replaces a stale request or a low-priority prefetch.
-    pending: Option<DecodeRequest>,
-}
-
 struct ImageViewerInner {
+    overlay: Overlay,
     area: DrawingArea,
     status: Label,
+    current_path: RefCell<Option<PathBuf>>,
+    current_image: RefCell<Option<CachedImage>>,
+    cache: RefCell<VecDeque<CachedImage>>,
     view: RefCell<ViewState>,
-    cache: RefCell<ImageCache>,
-    worker: RefCell<WorkerState>,
-    result_tx: Sender<DecodeResult>,
-    result_rx: Receiver<DecodeResult>,
     generation: Cell<u64>,
-    polling: Cell<bool>,
+    in_flight: Cell<usize>,
+    full_res_requested_for: RefCell<Option<PathBuf>>,
+    request_tx: Sender<DecodeRequest>,
+    response_rx: RefCell<Receiver<DecodeResponse>>,
+    poll_source: RefCell<Option<SourceId>>,
 }
 
-/// A GTK image canvas with cursor-centred zoom, drag panning and rotation.
+/// Interactive image viewer widget backed by a single background decode worker.
 #[derive(Clone)]
 pub struct ImageViewer {
     inner: Rc<ImageViewerInner>,
-    overlay: Overlay,
 }
 
 impl ImageViewer {
     pub fn new() -> Self {
+        let overlay = Overlay::new();
+        overlay.set_hexpand(true);
+        overlay.set_vexpand(true);
+
         let area = DrawingArea::new();
         area.set_hexpand(true);
         area.set_vexpand(true);
-        area.set_focusable(true);
-        area.set_content_width(640);
-        area.set_content_height(480);
         area.add_css_class("image-canvas");
+        overlay.set_child(Some(&area));
 
-        let status = Label::new(Some("Open a media file to begin"));
+        let status = Label::new(Some("Open an image, audio, or video file to begin."));
+        status.add_css_class("viewer-status");
         status.set_halign(gtk::Align::Center);
         status.set_valign(gtk::Align::Center);
         status.set_wrap(true);
-        status.set_max_width_chars(52);
-        status.add_css_class("viewer-status");
-
-        let overlay = Overlay::new();
-        overlay.set_child(Some(&area));
         overlay.add_overlay(&status);
 
-        let (result_tx, result_rx) = mpsc::channel();
+        let (request_tx, request_rx) = mpsc::channel::<DecodeRequest>();
+        let (response_tx, response_rx) = mpsc::channel::<DecodeResponse>();
+
+        if let Err(error) = thread::Builder::new()
+            .name("image-decode-worker".to_string())
+            .spawn(move || decode_worker(request_rx, response_tx))
+        {
+            warn!(%error, "Could not spawn image decode worker thread");
+        }
+
         let inner = Rc::new(ImageViewerInner {
+            overlay,
             area,
             status,
+            current_path: RefCell::new(None),
+            current_image: RefCell::new(None),
+            cache: RefCell::new(VecDeque::with_capacity(CACHE_CAPACITY)),
             view: RefCell::new(ViewState::default()),
-            cache: RefCell::new(ImageCache::default()),
-            worker: RefCell::new(WorkerState::default()),
-            result_tx,
-            result_rx,
             generation: Cell::new(0),
-            polling: Cell::new(false),
+            in_flight: Cell::new(0),
+            full_res_requested_for: RefCell::new(None),
+            request_tx,
+            response_rx: RefCell::new(response_rx),
+            poll_source: RefCell::new(None),
         });
 
-        Self::install_drawing(&inner);
-        Self::install_pointer_controls(&inner);
+        inner.install_drawing();
+        inner.install_gestures();
 
-        Self { inner, overlay }
+        Self { inner }
     }
 
     pub fn widget(&self) -> Overlay {
-        self.overlay.clone()
+        self.inner.overlay.clone()
     }
 
-    /// Starts loading a file. A bounded preview is decoded first; full
+    /// Loads `path` into the viewer. Large images decode a preview first; full
     /// resolution is requested only after the user zooms beyond that preview.
     pub fn load(&self, path: PathBuf) {
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
-        self.inner.worker.borrow_mut().pending = None;
+        *self.inner.current_path.borrow_mut() = Some(path.clone());
+        *self.inner.full_res_requested_for.borrow_mut() = None;
+        *self.inner.view.borrow_mut() = ViewState::default();
 
-        {
-            let mut view = self.inner.view.borrow_mut();
-            view.current_path = Some(path.clone());
-            view.zoom = 0.0;
-            view.pan_x = 0.0;
-            view.pan_y = 0.0;
-            view.rotation = 0.0;
-            view.drag_origin = None;
-        }
-
-        if self.inner.cache.borrow().get(&path).is_some() {
+        if let Some(cached) = self.inner.take_from_cache(&path) {
+            *self.inner.current_image.borrow_mut() = Some(cached);
             self.inner.status.set_visible(false);
             self.inner.area.queue_draw();
-        } else {
-            // Do not call show_message here: that method intentionally clears
-            // the active path and invalidates pending decoder results.
-            self.inner.status.set_label("Loading image…");
-            self.inner.status.set_visible(true);
-            self.inner.area.queue_draw();
-            self.inner.queue_decode(DecodeRequest {
-                path,
-                quality: DecodeQuality::Preview,
-                purpose: DecodePurpose::Current,
-                generation,
-            });
-        }
-    }
-
-    /// Adds a low-priority preview request for the immediately following
-    /// image. It never starts a directory-wide scan or prefetch chain.
-    pub fn prefetch(&self, path: PathBuf) {
-        if self.inner.cache.borrow().get(&path).is_some() {
             return;
         }
 
-        self.inner.queue_decode(DecodeRequest {
+        *self.inner.current_image.borrow_mut() = None;
+        self.inner.status.set_text("Loading image…");
+        self.inner.status.set_visible(true);
+        self.inner.area.queue_draw();
+
+        self.inner.enqueue_decode(DecodeRequest {
             path,
-            quality: DecodeQuality::Preview,
-            purpose: DecodePurpose::Prefetch,
-            generation: self.inner.generation.get(),
+            max_size: Some((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)),
+            generation,
+            is_prefetch: false,
         });
     }
 
-    pub fn show_message(&self, message: &str) {
-        self.inner.generation.set(self.inner.generation.get().wrapping_add(1));
-        self.inner.worker.borrow_mut().pending = None;
+    /// Low-priority prefetch for the immediately next image item.
+    pub fn prefetch(&self, path: PathBuf) {
+        if self.inner.current_path.borrow().as_ref() == Some(&path)
+            || self.inner.is_cached(&path)
         {
-            let mut view = self.inner.view.borrow_mut();
-            view.current_path = None;
-            view.zoom = 0.0;
-            view.pan_x = 0.0;
-            view.pan_y = 0.0;
-            view.rotation = 0.0;
-            view.drag_origin = None;
+            return;
         }
-        self.inner.status.set_label(message);
-        self.inner.status.set_visible(true);
-        self.inner.area.queue_draw();
+
+        self.inner.enqueue_decode(DecodeRequest {
+            path,
+            max_size: Some((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)),
+            generation: self.inner.generation.get(),
+            is_prefetch: true,
+        });
     }
 
     pub fn fit(&self) {
@@ -262,82 +214,33 @@ impl ImageViewer {
     }
 
     pub fn zoom_in(&self) {
-        self.zoom_at(1.25, None);
+        self.inner.zoom_by(1.25, None);
     }
 
     pub fn zoom_out(&self) {
-        self.zoom_at(1.0 / 1.25, None);
+        self.inner.zoom_by(1.0 / 1.25, None);
     }
 
     pub fn rotate_clockwise(&self) {
         let mut view = self.inner.view.borrow_mut();
-        view.rotation = (view.rotation + std::f64::consts::FRAC_PI_2)
-            .rem_euclid(std::f64::consts::TAU);
+        view.rotation = (view.rotation + 90) % 360;
+        view.zoom = 0.0;
+        view.pan_x = 0.0;
+        view.pan_y = 0.0;
         drop(view);
         self.inner.area.queue_draw();
     }
 
-    fn zoom_at(&self, factor: f64, position: Option<(f64, f64)>) {
-        self.inner.zoom_at(factor, position);
+    pub fn show_message(&self, message: &str) {
+        let generation = self.inner.generation.get().wrapping_add(1);
+        self.inner.generation.set(generation);
+        *self.inner.current_path.borrow_mut() = None;
+        *self.inner.current_image.borrow_mut() = None;
+        *self.inner.full_res_requested_for.borrow_mut() = None;
+        self.inner.status.set_text(message);
+        self.inner.status.set_visible(true);
+        self.inner.area.queue_draw();
     }
-
-    fn install_drawing(inner: &Rc<ImageViewerInner>) {
-        let weak = Rc::downgrade(inner);
-        inner.area.set_draw_func(move |_area, context, width, height| {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            inner.draw(context, width, height);
-        });
-    }
-
-    fn install_pointer_controls(inner: &Rc<ImageViewerInner>) {
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let weak = Rc::downgrade(inner);
-        scroll.connect_scroll(move |controller, _dx, dy| {
-            let Some(inner) = weak.upgrade() else {
-                return gtk::glib::Propagation::Proceed;
-            };
-            let position = controller
-                .current_event()
-                .and_then(|event| event.position());
-            let factor = if dy < 0.0 { 1.15 } else { 1.0 / 1.15 };
-            inner.zoom_at(factor, position);
-            gtk::glib::Propagation::Stop
-        });
-        inner.area.add_controller(scroll);
-
-        let drag = gtk::GestureDrag::new();
-        let weak = Rc::downgrade(inner);
-        drag.connect_drag_begin(move |_gesture, _x, _y| {
-            if let Some(inner) = weak.upgrade() {
-                let mut view = inner.view.borrow_mut();
-                let pan_x = view.pan_x;
-                let pan_y = view.pan_y;
-                view.drag_origin = Some((pan_x, pan_y));
-            }
-        });
-        let weak = Rc::downgrade(inner);
-        drag.connect_drag_update(move |_gesture, offset_x, offset_y| {
-            if let Some(inner) = weak.upgrade() {
-                let mut view = inner.view.borrow_mut();
-                if let Some((pan_x, pan_y)) = view.drag_origin {
-                    view.pan_x = pan_x + offset_x;
-                    view.pan_y = pan_y + offset_y;
-                    drop(view);
-                    inner.area.queue_draw();
-                }
-            }
-        });
-        let weak = Rc::downgrade(inner);
-        drag.connect_drag_end(move |_gesture, _offset_x, _offset_y| {
-            if let Some(inner) = weak.upgrade() {
-                inner.view.borrow_mut().drag_origin = None;
-            }
-        });
-        inner.area.add_controller(drag);
-    }
-
 }
 
 impl Default for ImageViewer {
@@ -347,77 +250,151 @@ impl Default for ImageViewer {
 }
 
 impl ImageViewerInner {
-    fn draw(&self, context: &Context, width: i32, height: i32) {
-        context.set_source_rgb(0.055, 0.06, 0.07);
-        let _ = context.paint();
+    fn install_drawing(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.area.set_draw_func(move |_area, context, width, height| {
+            if let Some(inner) = weak.upgrade() {
+                inner.draw(context, width, height);
+            }
+        });
+    }
+
+    fn install_gestures(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_motion(move |_controller, x, y| {
+            if let Some(inner) = weak.upgrade() {
+                inner.view.borrow_mut().pointer_pos = Some((x, y));
+            }
+        });
+        let weak_leave = Rc::downgrade(self);
+        motion.connect_leave(move |_controller| {
+            if let Some(inner) = weak_leave.upgrade() {
+                inner.view.borrow_mut().pointer_pos = None;
+            }
+        });
+        self.area.add_controller(motion);
+
+        let weak = Rc::downgrade(self);
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll.connect_scroll(move |_controller, _dx, dy| {
+            let Some(inner) = weak.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            if dy < 0.0 {
+                let anchor = inner.view.borrow().pointer_pos;
+                inner.zoom_by(1.15, anchor);
+                return gtk::glib::Propagation::Stop;
+            }
+            if dy > 0.0 {
+                let anchor = inner.view.borrow().pointer_pos;
+                inner.zoom_by(1.0 / 1.15, anchor);
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        self.area.add_controller(scroll);
+
+        let weak = Rc::downgrade(self);
+        let drag = gtk::GestureDrag::new();
+        drag.connect_drag_begin(move |_gesture, _start_x, _start_y| {
+            if let Some(inner) = weak.upgrade() {
+                let mut view = inner.view.borrow_mut();
+                view.drag_start_pan = Some((view.pan_x, view.pan_y));
+            }
+        });
+        let weak_update = Rc::downgrade(self);
+        drag.connect_drag_update(move |_gesture, offset_x, offset_y| {
+            if let Some(inner) = weak_update.upgrade() {
+                let mut view = inner.view.borrow_mut();
+                if let Some((start_x, start_y)) = view.drag_start_pan {
+                    view.pan_x = start_x + offset_x;
+                    view.pan_y = start_y + offset_y;
+                    drop(view);
+                    inner.area.queue_draw();
+                }
+            }
+        });
+        let weak_end = Rc::downgrade(self);
+        drag.connect_drag_end(move |_gesture, _offset_x, _offset_y| {
+            if let Some(inner) = weak_end.upgrade() {
+                inner.view.borrow_mut().drag_start_pan = None;
+            }
+        });
+        self.area.add_controller(drag);
+    }
+
+    fn draw(&self, context: &Context, viewport_width: i32, viewport_height: i32) {
+        let image_ref = self.current_image.borrow();
+        let Some(image) = image_ref.as_ref() else {
+            return;
+        };
 
         let view = self.view.borrow();
-        let Some(path) = view.current_path.as_deref() else {
-            return;
-        };
-        let cache = self.cache.borrow();
-        let Some(image) = cache.get(path) else {
-            return;
-        };
+        let zoom = effective_zoom(
+            image.surface.width(),
+            image.surface.height(),
+            image.original_width,
+            image.original_height,
+            viewport_width,
+            viewport_height,
+            &view,
+        );
 
-        let zoom = if view.zoom <= 0.0 {
-            fit_zoom(image.width, image.height, width, height, view.rotation)
-        } else {
-            view.zoom
-        };
+        let cx = f64::from(viewport_width) / 2.0 + view.pan_x;
+        let cy = f64::from(viewport_height) / 2.0 + view.pan_y;
 
         context.save().ok();
-        context.translate(
-            f64::from(width) / 2.0 + view.pan_x,
-            f64::from(height) / 2.0 + view.pan_y,
-        );
-        context.rotate(view.rotation);
+        context.translate(cx, cy);
+        context.rotate(f64::from(view.rotation).to_radians());
         context.scale(zoom, zoom);
         context.translate(
-            -f64::from(image.width) / 2.0,
-            -f64::from(image.height) / 2.0,
+            -f64::from(image.surface.width()) / 2.0,
+            -f64::from(image.surface.height()) / 2.0,
         );
-        let _ = context.set_source_surface(&image.surface, 0.0, 0.0);
-        let _ = context.paint();
+        if context.set_source_surface(&image.surface, 0.0, 0.0).is_ok() {
+            let _ = context.paint();
+        }
         context.restore().ok();
     }
 
-    fn zoom_at(self: &Rc<Self>, factor: f64, position: Option<(f64, f64)>) {
-        let path = self.view.borrow().current_path.clone();
-        let Some(path) = path else {
-            return;
-        };
-        let dimensions = self
-            .cache
-            .borrow()
-            .get(&path)
-            .map(|image| (image.width, image.height, image.quality));
-        let Some((image_width, image_height, _quality)) = dimensions else {
-            return;
+    fn zoom_by(self: &Rc<Self>, factor: f64, anchor: Option<(f64, f64)>) {
+        let (surface_w, surface_h, orig_w, orig_h, path) = {
+            let image_ref = self.current_image.borrow();
+            let Some(image) = image_ref.as_ref() else {
+                return;
+            };
+            (
+                image.surface.width(),
+                image.surface.height(),
+                image.original_width,
+                image.original_height,
+                image.path.clone(),
+            )
         };
 
         let viewport_width = self.area.width().max(1);
         let viewport_height = self.area.height().max(1);
-        let (pointer_x, pointer_y) = position.unwrap_or((
+        let (pointer_x, pointer_y) = anchor.unwrap_or((
             f64::from(viewport_width) / 2.0,
             f64::from(viewport_height) / 2.0,
         ));
 
         let mut view = self.view.borrow_mut();
-        let old_zoom = if view.zoom <= 0.0 {
-            fit_zoom(
-                image_width,
-                image_height,
-                viewport_width,
-                viewport_height,
-                view.rotation,
-            )
-        } else {
-            view.zoom
-        };
+        let old_zoom = effective_zoom(
+            surface_w,
+            surface_h,
+            orig_w,
+            orig_h,
+            viewport_width,
+            viewport_height,
+            &view,
+        );
         let fit = fit_zoom(
-            image_width,
-            image_height,
+            surface_w,
+            surface_h,
+            orig_w,
+            orig_h,
             viewport_width,
             viewport_height,
             view.rotation,
@@ -426,402 +403,321 @@ impl ImageViewerInner {
         let new_zoom = (old_zoom * factor).clamp(minimum_zoom, MAX_ZOOM);
         let offset_x = pointer_x - f64::from(viewport_width) / 2.0 - view.pan_x;
         let offset_y = pointer_y - f64::from(viewport_height) / 2.0 - view.pan_y;
-        let image_point = rotate_point(offset_x, offset_y, -view.rotation);
-        let image_point = (image_point.0 / old_zoom, image_point.1 / old_zoom);
-        let new_offset = rotate_point(
-            image_point.0 * new_zoom,
-            image_point.1 * new_zoom,
-            view.rotation,
-        );
-
+        let ratio = new_zoom / old_zoom;
+        view.pan_x += offset_x * (1.0 - ratio);
+        view.pan_y += offset_y * (1.0 - ratio);
         view.zoom = new_zoom;
-        view.pan_x = pointer_x - f64::from(viewport_width) / 2.0 - new_offset.0;
-        view.pan_y = pointer_y - f64::from(viewport_height) / 2.0 - new_offset.1;
         drop(view);
+
         self.area.queue_draw();
         self.maybe_request_full_resolution(&path);
     }
 
     fn maybe_request_full_resolution(self: &Rc<Self>, path: &Path) {
-        let request_full = {
-            let view = self.view.borrow();
-            if view.current_path.as_deref() != Some(path)
-                || view.zoom <= FULL_RESOLUTION_ZOOM_THRESHOLD
-            {
+        let should_request = {
+            let image_ref = self.current_image.borrow();
+            let Some(image) = image_ref.as_ref() else {
+                return;
+            };
+            if image.is_full_res || &image.path != path {
                 false
             } else {
-                self.cache.borrow().get(path).is_some_and(|image| {
-                    image.quality == DecodeQuality::Preview
-                        && (image.original_width > image.width
-                            || image.original_height > image.height)
-                })
+                let view = self.view.borrow();
+                view.zoom >= FULL_RESOLUTION_ZOOM_THRESHOLD
+                    && self.full_res_requested_for.borrow().as_deref() != Some(path)
             }
         };
 
-        if request_full {
-            self.queue_decode(DecodeRequest {
+        if should_request {
+            *self.full_res_requested_for.borrow_mut() = Some(path.to_path_buf());
+            self.enqueue_decode(DecodeRequest {
                 path: path.to_path_buf(),
-                quality: DecodeQuality::Full,
-                purpose: DecodePurpose::Current,
+                max_size: None,
                 generation: self.generation.get(),
+                is_prefetch: false,
             });
         }
     }
 
-    fn queue_decode(self: &Rc<Self>, request: DecodeRequest) {
-        if self
-            .cache
-            .borrow()
-            .contains_quality(&request.path, request.quality)
-        {
-            return;
-        }
-
-        let start_now = {
-            let mut worker = self.worker.borrow_mut();
-            if worker.in_flight {
-                match worker.pending.as_ref() {
-                    Some(existing)
-                        if existing.purpose == DecodePurpose::Current
-                            && request.purpose == DecodePurpose::Prefetch => {}
-                    _ => worker.pending = Some(request.clone()),
-                }
-                false
-            } else {
-                worker.in_flight = true;
-                true
-            }
-        };
-
-        if start_now {
-            self.spawn_decode(request);
-            self.start_result_polling();
+    fn enqueue_decode(self: &Rc<Self>, request: DecodeRequest) {
+        if self.request_tx.send(request).is_ok() {
+            self.in_flight.set(self.in_flight.get() + 1);
+            self.ensure_poll_timer();
         }
     }
 
-    fn start_result_polling(self: &Rc<Self>) {
-        if self.polling.replace(true) {
+    fn ensure_poll_timer(self: &Rc<Self>) {
+        if self.poll_source.borrow().is_some() {
             return;
         }
 
-        let weak: Weak<ImageViewerInner> = Rc::downgrade(self);
-        gtk::glib::timeout_add_local(Duration::from_millis(35), move || {
+        let weak = Rc::downgrade(self);
+        let source_id = gtk::glib::timeout_add_local(POLL_INTERVAL, move || {
             let Some(inner) = weak.upgrade() else {
                 return gtk::glib::ControlFlow::Break;
             };
-            if inner.poll_worker() {
+            if inner.drain_responses() {
                 gtk::glib::ControlFlow::Continue
             } else {
-                inner.polling.set(false);
+                *inner.poll_source.borrow_mut() = None;
                 gtk::glib::ControlFlow::Break
             }
         });
+        *self.poll_source.borrow_mut() = Some(source_id);
     }
 
-    fn spawn_decode(self: &Rc<Self>, request: DecodeRequest) {
-        let sender = self.result_tx.clone();
-        let fallback_request = request.clone();
-        let path_for_log = request.path.clone();
-        let thread_result = thread::Builder::new()
-            .name("mm-image-decode".to_string())
-            .spawn(move || {
-                let image = decode_image(&request);
-                let _ = sender.send(DecodeResult { request, image });
-            });
+    fn drain_responses(&self) -> bool {
+        loop {
+            let response = match self.response_rx.borrow().try_recv() {
+                Ok(response) => response,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.in_flight.set(0);
+                    return false;
+                }
+            };
 
-        if let Err(error) = thread_result {
-            warn!(path = %path_for_log.display(), %error, "Could not start image decode worker");
-            let _ = self.result_tx.send(DecodeResult {
-                request: fallback_request,
-                image: Err(format!("Could not start image decoder: {error}")),
-            });
+            self.in_flight.set(self.in_flight.get().saturating_sub(1));
+            self.handle_response(response);
         }
+
+        self.in_flight.get() > 0
     }
 
-    fn poll_worker(self: &Rc<Self>) -> bool {
-        let result = self.result_rx.try_recv().ok();
+    fn handle_response(&self, response: DecodeResponse) {
+        let is_current = self.current_path.borrow().as_ref() == Some(&response.path);
+        let is_stale_foreground =
+            !response.is_prefetch && response.generation != self.generation.get();
 
-        if let Some(result) = result {
-            self.worker.borrow_mut().in_flight = false;
-            self.handle_decode_result(result);
-        }
+        match response.result {
+            Ok(raw) => {
+                let surface = match ImageSurface::create_for_data(
+                    raw.pixels,
+                    Format::ARgb32,
+                    raw.width,
+                    raw.height,
+                    raw.stride,
+                ) {
+                    Ok(surface) => surface,
+                    Err(error) => {
+                        warn!(path = %raw.path.display(), %error, "Could not create Cairo surface");
+                        if is_current && !is_stale_foreground {
+                            self.status.set_text("Could not display decoded image.");
+                            self.status.set_visible(true);
+                        }
+                        return;
+                    }
+                };
 
-        let next = {
-            let mut worker = self.worker.borrow_mut();
-            if worker.in_flight {
-                None
-            } else {
-                worker.pending.take()
-            }
-        };
-        if let Some(request) = next {
-            if !self
-                .cache
-                .borrow()
-                .contains_quality(&request.path, request.quality)
-            {
-                self.worker.borrow_mut().in_flight = true;
-                self.spawn_decode(request);
-            }
-        }
+                let cached = CachedImage {
+                    path: raw.path.clone(),
+                    surface,
+                    original_width: raw.original_width,
+                    original_height: raw.original_height,
+                    is_full_res: raw.is_full_res,
+                };
 
-        let worker = self.worker.borrow();
-        worker.in_flight || worker.pending.is_some()
-    }
-
-    fn handle_decode_result(self: &Rc<Self>, result: DecodeResult) {
-        let active_path = self.view.borrow().current_path.clone();
-        let result_is_now_current = result.request.purpose == DecodePurpose::Prefetch
-            && active_path.as_deref() == Some(result.request.path.as_path());
-        if result.request.generation != self.generation.get() && !result_is_now_current {
-            debug!(path = %result.request.path.display(), "Discarding stale image decode result");
-            return;
-        }
-
-        match result.image {
-            Ok(raw) => match raw_to_surface(raw, &result.request) {
-                Ok(image) => {
-                    let previous_size = self
-                        .cache
-                        .borrow()
-                        .get(&result.request.path)
-                        .map(|cached| (cached.width, cached.height));
-
-                    if result.request.quality == DecodeQuality::Full {
-                        if let Some((old_width, _old_height)) = previous_size {
-                            let new_width = image.width;
+                if is_current && !is_stale_foreground {
+                    if let Some(previous) = self.current_image.borrow().as_ref() {
+                        if previous.path == cached.path && previous.surface.width() > 0 {
                             let mut view = self.view.borrow_mut();
-                            if view.current_path.as_deref() == Some(&result.request.path)
-                                && view.zoom > 0.0
-                                && new_width > 0
-                            {
-                                view.zoom *= f64::from(old_width) / f64::from(new_width);
+                            if view.zoom > 0.0 {
+                                view.zoom *= f64::from(previous.surface.width())
+                                    / f64::from(cached.surface.width());
                             }
                         }
                     }
-
-                    self.cache.borrow_mut().insert(
-                        image,
-                        active_path.as_deref(),
-                    );
-
-                    if active_path.as_deref() == Some(result.request.path.as_path()) {
-                        self.status.set_visible(false);
-                        self.area.queue_draw();
-                    }
+                    *self.current_image.borrow_mut() = Some(cached);
+                    self.status.set_visible(false);
+                    self.area.queue_draw();
+                } else if response.is_prefetch {
+                    self.insert_into_cache(cached);
+                } else {
+                    debug!(path = %raw.path.display(), "Discarded stale image decode");
                 }
-                Err(error) => self.report_decode_error(&result.request, error),
-            },
-            Err(error) => self.report_decode_error(&result.request, error),
+            }
+            Err(error) => {
+                if is_current && !is_stale_foreground {
+                    warn!(path = %response.path.display(), %error, "Image decode failed");
+                    *self.current_image.borrow_mut() = None;
+                    self.status.set_text(&format!("Could not decode image.\n{error}"));
+                    self.status.set_visible(true);
+                    self.area.queue_draw();
+                }
+            }
         }
     }
 
-    fn report_decode_error(&self, request: &DecodeRequest, error: String) {
-        if request.purpose == DecodePurpose::Current
-            && self.view.borrow().current_path.as_deref() == Some(request.path.as_path())
+    fn is_cached(&self, path: &Path) -> bool {
+        self.cache.borrow().iter().any(|entry| entry.path == path)
+    }
+
+    fn take_from_cache(&self, path: &Path) -> Option<CachedImage> {
+        let mut cache = self.cache.borrow_mut();
+        let index = cache.iter().position(|entry| entry.path == path)?;
+        cache.remove(index)
+    }
+
+    fn insert_into_cache(&self, image: CachedImage) {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(existing) = cache.iter().position(|entry| entry.path == image.path) {
+            cache.remove(existing);
+        }
+        while cache.len() >= CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back(image);
+    }
+}
+
+impl Drop for ImageViewerInner {
+    fn drop(&mut self) {
+        if let Some(source_id) = self.poll_source.borrow_mut().take() {
+            source_id.remove();
+        }
+    }
+}
+
+fn decode_worker(request_rx: Receiver<DecodeRequest>, response_tx: Sender<DecodeResponse>) {
+    while let Ok(request) = request_rx.recv() {
+        let result = decode_image(&request);
+        if response_tx
+            .send(DecodeResponse {
+                path: request.path,
+                generation: request.generation,
+                is_prefetch: request.is_prefetch,
+                result,
+            })
+            .is_err()
         {
-            if request.quality == DecodeQuality::Full
-                && self.cache.borrow().get(&request.path).is_some()
-            {
-                self.status.set_label(&format!(
-                    "Full-resolution decode failed; preview retained.\n{error}"
-                ));
-            } else {
-                self.status.set_label(&format!("Could not open image.\n{error}"));
-            }
-            self.status.set_visible(true);
-        } else {
-            debug!(path = %request.path.display(), %error, "Prefetched image could not be decoded");
+            break;
         }
     }
 }
 
 fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
-    let original_dimensions = Pixbuf::file_info(&request.path)
-        .map(|(_format, width, height)| (width, height));
+    let pixbuf = Pixbuf::from_file(&request.path).map_err(|error| error.to_string())?;
+    let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    let original_width = oriented.width().max(1);
+    let original_height = oriented.height().max(1);
 
-    let pixbuf_result = match request.quality {
-        DecodeQuality::Preview => match original_dimensions {
-            // Do not enlarge small images to the preview bounds: that would
-            // waste memory and make the first decode slower without adding detail.
-            Some((width, height))
-                if width <= PREVIEW_MAX_WIDTH && height <= PREVIEW_MAX_HEIGHT =>
-            {
-                Pixbuf::from_file(&request.path)
-            }
-            _ => Pixbuf::from_file_at_scale(
-                &request.path,
-                PREVIEW_MAX_WIDTH,
-                PREVIEW_MAX_HEIGHT,
-                true,
-            ),
-        },
-        DecodeQuality::Full => Pixbuf::from_file(&request.path),
-    };
-    let pixbuf = pixbuf_result.map_err(|error| error.to_string())?;
-
-    // GdkPixbuf reads the EXIF orientation option for formats such as JPEG.
-    // If there is no orientation option, the original pixbuf is retained.
-    let pixbuf = pixbuf
-        .apply_embedded_orientation()
-        .unwrap_or(pixbuf);
-    let width = pixbuf.width();
-    let height = pixbuf.height();
-    let original_width = original_dimensions.map_or(width, |(width, _)| width);
-    let original_height = original_dimensions.map_or(height, |(_, height)| height);
-    let source_stride = pixbuf.rowstride();
-    let channels = pixbuf.n_channels();
-    let (pixels, rowstride) = {
-        // SAFETY: this Pixbuf is a fresh, worker-local value. No other pixel
-        // slice or reference is retained, and no Pixbuf method is called while
-        // the returned slice is alive. The conversion reads but never mutates it.
-        let source_pixels = unsafe { pixbuf.pixels() };
-        to_cairo_pixels(source_pixels, width, height, source_stride, channels)?
+    let (target_pixbuf, is_full_res) = match request.max_size {
+        Some((max_w, max_h)) if original_width > max_w || original_height > max_h => {
+            let scale = (f64::from(max_w) / f64::from(original_width))
+                .min(f64::from(max_h) / f64::from(original_height));
+            let scaled_w = ((f64::from(original_width) * scale).round() as i32).max(1);
+            let scaled_h = ((f64::from(original_height) * scale).round() as i32).max(1);
+            let scaled = oriented
+                .scale_simple(scaled_w, scaled_h, InterpType::Bilinear)
+                .ok_or_else(|| "Could not scale image preview.".to_string())?;
+            (scaled, false)
+        }
+        _ => (oriented, true),
     };
 
-    Ok(RawImage {
-        width,
-        height,
-        rowstride,
-        pixels,
-        original_width,
-        original_height,
-    })
-}
+    let width = target_pixbuf.width();
+    let height = target_pixbuf.height();
+    let has_alpha = target_pixbuf.has_alpha();
+    let channels = target_pixbuf.n_channels() as usize;
+    let src_stride = target_pixbuf.rowstride() as usize;
+    let src_pixels = unsafe { target_pixbuf.pixels() };
 
-fn to_cairo_pixels(
-    source: &[u8],
-    width: i32,
-    height: i32,
-    source_stride: i32,
-    channels: i32,
-) -> Result<(Vec<u8>, i32), String> {
-    if width <= 0 || height <= 0 || !(channels == 3 || channels == 4) {
-        return Err("The decoder returned invalid pixel dimensions or channel count".to_string());
-    }
+    let dst_stride = width * 4;
+    let mut pixels = vec![0u8; (dst_stride * height) as usize];
 
-    let width = usize::try_from(width)
-        .map_err(|_| "The decoder returned an invalid image width".to_string())?;
-    let height = usize::try_from(height)
-        .map_err(|_| "The decoder returned an invalid image height".to_string())?;
-    let source_stride = usize::try_from(source_stride)
-        .map_err(|_| "The decoder returned an invalid row stride".to_string())?;
-    let channels = channels as usize;
-    let source_row_bytes = width
-        .checked_mul(channels)
-        .ok_or_else(|| "Image row is too large".to_string())?;
-    // GdkPixbuf may omit trailing padding after the final row. Require only
-    // (height - 1) full strides plus the actual pixel bytes in the last row.
-    let source_required = source_stride
-        .checked_mul(height - 1)
-        .and_then(|bytes| bytes.checked_add(source_row_bytes))
-        .ok_or_else(|| "Image pixel buffer is too large".to_string())?;
-    if source_stride < source_row_bytes || source.len() < source_required {
-        return Err("The decoder returned a truncated pixel buffer".to_string());
-    }
-
-    let destination_stride = width
-        .checked_mul(4)
-        .ok_or_else(|| "Image row is too large".to_string())?;
-    let destination_len = destination_stride
-        .checked_mul(height)
-        .ok_or_else(|| "Image pixel buffer is too large".to_string())?;
-    let mut destination = Vec::new();
-    destination
-        .try_reserve_exact(destination_len)
-        .map_err(|_| "Not enough memory for the decoded image".to_string())?;
-    destination.resize(destination_len, 0_u8);
-
-    for y in 0..height {
-        let source_row = y * source_stride;
-        let destination_row = y * destination_stride;
-        for x in 0..width {
-            let source_index = source_row + x * channels;
-            let destination_index = destination_row + x * 4;
-            let red = source[source_index];
-            let green = source[source_index + 1];
-            let blue = source[source_index + 2];
-            let alpha = if channels == 4 {
-                source[source_index + 3]
+    for y in 0..height as usize {
+        let src_row = &src_pixels[y * src_stride..y * src_stride + width as usize * channels];
+        let dst_row = &mut pixels[y * dst_stride as usize..(y + 1) * dst_stride as usize];
+        for x in 0..width as usize {
+            let src = &src_row[x * channels..x * channels + channels];
+            let dst = &mut dst_row[x * 4..x * 4 + 4];
+            if has_alpha && channels >= 4 {
+                let alpha = src[3];
+                dst[0] = premultiply_channel(src[2], alpha);
+                dst[1] = premultiply_channel(src[1], alpha);
+                dst[2] = premultiply_channel(src[0], alpha);
+                dst[3] = alpha;
             } else {
-                255
-            };
-
-            // Cairo ARgb32 uses premultiplied alpha and, on the little-endian
-            // target architecture, BGRA byte order.
-            destination[destination_index] = premultiply(blue, alpha);
-            destination[destination_index + 1] = premultiply(green, alpha);
-            destination[destination_index + 2] = premultiply(red, alpha);
-            destination[destination_index + 3] = alpha;
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
         }
     }
 
-    let destination_stride = i32::try_from(destination_stride)
-        .map_err(|_| "Image row stride exceeds Cairo's limits".to_string())?;
-    Ok((destination, destination_stride))
-}
-
-fn raw_to_surface(raw: RawImage, request: &DecodeRequest) -> Result<CachedImage, String> {
-    if raw.width <= 0 || raw.height <= 0 {
-        return Err("The decoder returned invalid pixel dimensions".to_string());
-    }
-
-    let minimum_stride = raw
-        .width
-        .checked_mul(4)
-        .ok_or_else(|| "Image row is too large".to_string())?;
-    if raw.rowstride < minimum_stride {
-        return Err("The decoder returned an invalid Cairo row stride".to_string());
-    }
-    let required_len = usize::try_from(raw.rowstride)
-        .ok()
-        .and_then(|stride| {
-            usize::try_from(raw.height)
-                .ok()
-                .and_then(|height| stride.checked_mul(height))
-        })
-        .ok_or_else(|| "Image pixel buffer is too large".to_string())?;
-    if raw.pixels.len() < required_len {
-        return Err("The decoder returned a truncated Cairo pixel buffer".to_string());
-    }
-
-    let surface = ImageSurface::create_for_data(
-        raw.pixels,
-        Format::ARgb32,
-        raw.width,
-        raw.height,
-        raw.rowstride,
-    )
-    .map_err(|error| error.to_string())?;
-
-    Ok(CachedImage {
+    Ok(RawImage {
         path: request.path.clone(),
-        quality: request.quality,
-        width: raw.width,
-        height: raw.height,
-        original_width: raw.original_width,
-        original_height: raw.original_height,
-        surface,
+        width,
+        height,
+        stride: dst_stride,
+        pixels,
+        original_width,
+        original_height,
+        is_full_res,
+        generation: request.generation,
+        is_prefetch: request.is_prefetch,
     })
 }
 
-fn premultiply(channel: u8, alpha: u8) -> u8 {
+fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
 }
 
-fn fit_zoom(
-    image_width: i32,
-    image_height: i32,
-    view_width: i32,
-    view_height: i32,
-    rotation: f64,
+fn effective_zoom(
+    surface_width: i32,
+    surface_height: i32,
+    original_width: i32,
+    original_height: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    view: &ViewState,
 ) -> f64 {
-    let (bounds_width, bounds_height) = rotated_bounds(image_width, image_height, rotation);
-    let available_width = f64::from((view_width - 24).max(1));
-    let available_height = f64::from((view_height - 24).max(1));
-    (available_width / bounds_width.max(1.0))
-        .min(available_height / bounds_height.max(1.0))
-        .min(1.0)
+    if view.zoom > 0.0 {
+        view.zoom
+    } else {
+        fit_zoom(
+            surface_width,
+            surface_height,
+            original_width,
+            original_height,
+            viewport_width,
+            viewport_height,
+            view.rotation,
+        )
+    }
+}
+
+fn fit_zoom(
+    surface_width: i32,
+    surface_height: i32,
+    original_width: i32,
+    original_height: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    rotation: i32,
+) -> f64 {
+    let (rot_w, rot_h) = if rotation.rem_euclid(180) == 90 {
+        (surface_height.max(1), surface_width.max(1))
+    } else {
+        (surface_width.max(1), surface_height.max(1))
+    };
+    let (orig_rot_w, orig_rot_h) = if rotation.rem_euclid(180) == 90 {
+        (original_height.max(1), original_width.max(1))
+    } else {
+        (original_width.max(1), original_height.max(1))
+    };
+
+    let scale_x = f64::from(viewport_width.max(1)) / f64::from(rot_w);
+    let scale_y = f64::from(viewport_height.max(1)) / f64::from(rot_h);
+    let raw_fit = scale_x.min(scale_y);
+
+    // Never upscale beyond the image's true original resolution, while allowing
+    // a downscaled preview surface to fill the viewport up to 1:1 original size.
+    let max_no_upscale = (f64::from(orig_rot_w) / f64::from(rot_w))
+        .min(f64::from(orig_rot_h) / f64::from(rot_h))
+        .max(1.0);
+    raw_fit.min(max_no_upscale)
 }
 
 fn minimum_zoom_for_fit(fit: f64) -> f64 {
@@ -830,106 +726,49 @@ fn minimum_zoom_for_fit(fit: f64) -> f64 {
     if fit <= MIN_ZOOM_FLOOR {
         fit
     } else {
-        (fit / 10.0).max(MIN_ZOOM_FLOOR)
+        (fit * 0.1).max(MIN_ZOOM_FLOOR)
     }
-}
-
-fn rotated_bounds(width: i32, height: i32, rotation: f64) -> (f64, f64) {
-    let cosine = rotation.cos().abs();
-    let sine = rotation.sin().abs();
-    (
-        f64::from(width) * cosine + f64::from(height) * sine,
-        f64::from(width) * sine + f64::from(height) * cosine,
-    )
-}
-
-fn rotate_point(x: f64, y: f64, angle: f64) -> (f64, f64) {
-    let cosine = angle.cos();
-    let sine = angle.sin();
-    (x * cosine - y * sine, x * sine + y * cosine)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        fit_zoom, minimum_zoom_for_fit, premultiply, rotate_point, rotated_bounds, to_cairo_pixels,
-    };
+    use super::{fit_zoom, minimum_zoom_for_fit};
 
     #[test]
     fn fit_zoom_keeps_an_image_inside_the_viewport() {
-        let zoom = fit_zoom(4000, 3000, 1200, 800, 0.0);
-        assert!(zoom > 0.0 && zoom < 1.0);
-        assert!((4000.0 * zoom) <= 1200.0);
-        assert!((3000.0 * zoom) <= 800.0);
+        let zoom = fit_zoom(4000, 3000, 4000, 3000, 1200, 800, 0);
+        assert!((zoom - (800.0 / 3000.0)).abs() < 1e-6);
     }
 
     #[test]
-    fn minimum_zoom_is_relative_to_fit_scale() {
-        let fit = 0.5;
-        assert!((minimum_zoom_for_fit(fit) - 0.05).abs() < f64::EPSILON);
+    fn fit_zoom_allows_preview_buffer_to_fill_viewport_up_to_original_size() {
+        // 5160x2160 panoramic image decoded as a 2560x1072 preview on a 1920x1080 screen
+        // should fill the full 1920px width rather than capping at preview 1.0x.
+        let zoom = fit_zoom(2560, 1072, 5160, 2160, 1920, 1080, 0);
+        assert!((zoom - (1920.0 / 2560.0)).abs() < 1e-6);
+
+        // On a 3840x2160 4K screen, the same preview scales to 1.5x (3840px wide),
+        // which is still below the 5160px original width.
+        let zoom_4k = fit_zoom(2560, 1072, 5160, 2160, 3840, 2160, 0);
+        assert!((zoom_4k - 1.5).abs() < 1e-6);
     }
 
     #[test]
-    fn minimum_zoom_floor_never_exceeds_fit_scale() {
-        let fit = 0.005;
-        assert!((minimum_zoom_for_fit(fit) - fit).abs() < f64::EPSILON);
+    fn fit_zoom_never_upscales_small_images() {
+        let zoom = fit_zoom(256, 256, 256, 256, 1920, 1080, 0);
+        assert!((zoom - 1.0).abs() < 1e-6);
     }
 
     #[test]
-    fn rotated_bounds_swap_for_quarter_turn() {
-        let (width, height) = rotated_bounds(800, 600, std::f64::consts::FRAC_PI_2);
-        assert!((width - 600.0).abs() < 0.001);
-        assert!((height - 800.0).abs() < 0.001);
+    fn fit_zoom_accounts_for_quarter_turn_rotation() {
+        let zoom = fit_zoom(1920, 1080, 1920, 1080, 1920, 1080, 90);
+        assert!((zoom - (1080.0 / 1920.0)).abs() < 1e-6);
     }
 
     #[test]
-    fn point_rotation_is_reversible() {
-        let point = (13.0, -7.0);
-        let rotated = rotate_point(point.0, point.1, 0.7);
-        let restored = rotate_point(rotated.0, rotated.1, -0.7);
-        assert!((point.0 - restored.0).abs() < 0.0001);
-        assert!((point.1 - restored.1).abs() < 0.0001);
-    }
-
-
-    #[test]
-    fn rgb_pixels_convert_to_cairo_bgra_with_opaque_alpha() {
-        let (pixels, stride) = to_cairo_pixels(&[10, 20, 30], 1, 1, 3, 3)
-            .expect("convert one RGB pixel");
-
-        assert_eq!(stride, 4);
-        assert_eq!(pixels, vec![30, 20, 10, 255]);
-    }
-
-    #[test]
-    fn rgba_pixels_convert_to_premultiplied_cairo_bgra() {
-        let (pixels, stride) = to_cairo_pixels(&[200, 100, 50, 128], 1, 1, 4, 4)
-            .expect("convert one RGBA pixel");
-
-        assert_eq!(stride, 4);
-        assert_eq!(pixels, vec![25, 50, 100, 128]);
-    }
-
-    #[test]
-    fn cairo_pixel_conversion_accepts_padding_omitted_after_last_row() {
-        let source = [10, 20, 30, 0, 40, 50, 60];
-        let (pixels, stride) = to_cairo_pixels(&source, 1, 2, 4, 3)
-            .expect("convert rows without trailing last-row padding");
-
-        assert_eq!(stride, 4);
-        assert_eq!(pixels, vec![30, 20, 10, 255, 60, 50, 40, 255]);
-    }
-
-    #[test]
-    fn cairo_pixel_conversion_rejects_truncated_input() {
-        let result = to_cairo_pixels(&[10, 20], 1, 1, 3, 3);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn alpha_is_premultiplied_for_cairo() {
-        assert_eq!(premultiply(200, 128), 100);
-        assert_eq!(premultiply(37, 255), 37);
-        assert_eq!(premultiply(37, 0), 0);
+    fn minimum_zoom_stays_relative_to_fit() {
+        assert!((minimum_zoom_for_fit(0.5) - 0.05).abs() < 1e-6);
+        assert!((minimum_zoom_for_fit(0.05) - 0.01).abs() < 1e-6);
+        assert!((minimum_zoom_for_fit(0.005) - 0.005).abs() < 1e-6);
     }
 }
