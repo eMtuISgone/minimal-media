@@ -1,15 +1,16 @@
-//! GStreamer playback spike for audio and video.
+//! GStreamer playback engine for audio and video.
 //!
 //! GStreamer is initialized only when an audio/video item is opened. The
 //! player uses playbin (or playbin3 for an explicit spike comparison), the
 //! default audio sink, and gtk4paintablesink for video output.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gtk::prelude::*;
+use gtk::gio::prelude::*;
 use gstreamer as gst;
 use gst::prelude::*;
 use tracing::{info, warn};
@@ -18,11 +19,21 @@ use crate::library::MediaKind;
 
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
+const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "smi"];
+
 /// Reason a playback session stopped automatically from the GStreamer bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStopReason {
     Eos,
     Error,
+}
+
+/// Metadata describing an audio or subtitle track exposed by `playbin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub index: i32,
+    pub label: String,
+    pub active: bool,
 }
 
 /// An active playback pipeline and its GLib-main-context bus watch.
@@ -32,6 +43,7 @@ pub struct PlaybackSession {
     /// Set by the bus watch when the stream reached EOS. The next
     /// play request then seeks back to the start instead of resuming.
     finished: Rc<Cell<bool>>,
+    external_subtitle: Option<PathBuf>,
 }
 
 impl PlaybackSession {
@@ -64,17 +76,31 @@ impl PlaybackSession {
             );
         }
 
+        let sidecar_subtitle = if kind == MediaKind::Video {
+            find_sidecar_subtitle(path)
+        } else {
+            None
+        };
+        let sidecar_uri = sidecar_subtitle.as_deref().map(|sub_path| {
+            info!(subtitle = %sub_path.display(), "Auto-loading sidecar subtitle");
+            gtk::gio::File::for_path(sub_path).uri()
+        });
+
         let uri = gtk::gio::File::for_path(path).uri();
-        let pipeline = gst::ElementFactory::make(playbin_name.as_str())
+        let mut builder = gst::ElementFactory::make(playbin_name.as_str())
             .property("uri", uri.as_str())
             .property("volume", initial_volume.clamp(0.0, 1.0))
-            .property("mute", initial_muted)
-            .build()
-            .map_err(|error| {
-                format!(
-                    "Could not create {playbin_name}. Check that the GStreamer playback plugin is installed: {error}"
-                )
-            })?;
+            .property("mute", initial_muted);
+
+        if let Some(sub_uri) = sidecar_uri.as_deref() {
+            builder = builder.property("suburi", sub_uri);
+        }
+
+        let pipeline = builder.build().map_err(|error| {
+            format!(
+                "Could not create {playbin_name}. Check that the GStreamer playback plugin is installed: {error}"
+            )
+        })?;
 
         configure_stream_flags(
             &pipeline,
@@ -181,6 +207,7 @@ impl PlaybackSession {
             pipeline,
             _bus_watch: bus_watch,
             finished,
+            external_subtitle: sidecar_subtitle,
         })
     }
 
@@ -229,6 +256,99 @@ impl PlaybackSession {
         self.pipeline.set_property("mute", muted);
     }
 
+    /// Lists available audio tracks in the current stream.
+    pub fn audio_tracks(&self) -> Vec<MediaTrack> {
+        let count = self.pipeline.property::<i32>("n-audio").max(0);
+        let current = self.pipeline.property::<i32>("current-audio");
+        (0..count)
+            .map(|index| {
+                let tags = self
+                    .pipeline
+                    .emit_by_name::<Option<gst::TagList>>("get-audio-tags", &[&index]);
+                MediaTrack {
+                    index,
+                    label: format_track_label(index, tags.as_ref(), None),
+                    active: current == index || (current < 0 && index == 0),
+                }
+            })
+            .collect()
+    }
+
+    /// Switches the active audio track by 0-based index.
+    pub fn set_audio_track(&self, index: i32) {
+        self.pipeline.set_property("current-audio", index);
+    }
+
+    /// Lists available embedded or external subtitle tracks.
+    pub fn subtitle_tracks(&self) -> Vec<MediaTrack> {
+        let count = self.pipeline.property::<i32>("n-text").max(0);
+        let current = self.pipeline.property::<i32>("current-text");
+        let external_name = self
+            .external_subtitle
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+
+        (0..count)
+            .map(|index| {
+                let tags = self
+                    .pipeline
+                    .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&index]);
+                let fallback_name = if index == count - 1 {
+                    external_name.as_deref()
+                } else {
+                    None
+                };
+                MediaTrack {
+                    index,
+                    label: format_track_label(index, tags.as_ref(), fallback_name),
+                    active: current == index,
+                }
+            })
+            .collect()
+    }
+
+    /// Selects a subtitle track (`Some(index)`), or disables subtitles (`None`).
+    pub fn set_subtitle_track(&self, index: Option<i32>) {
+        self.pipeline.set_property("current-text", index.unwrap_or(-1));
+    }
+
+    /// Loads an external subtitle file (`suburi`) and restores the current
+    /// playback position and play/pause state.
+    pub fn set_external_subtitle(&mut self, subtitle_path: &Path) -> Result<(), String> {
+        let was_playing = self.is_playing();
+        let saved_position = self.position().unwrap_or(gst::ClockTime::ZERO);
+        let sub_uri = gtk::gio::File::for_path(subtitle_path).uri();
+
+        self.pipeline
+            .set_state(gst::State::Ready)
+            .map_err(|error| format!("Could not reset pipeline for subtitle: {error:?}"))?;
+        self.pipeline.set_property("suburi", sub_uri.as_str());
+        self.external_subtitle = Some(subtitle_path.to_path_buf());
+
+        let target_state = if was_playing {
+            gst::State::Playing
+        } else {
+            gst::State::Paused
+        };
+        self.pipeline
+            .set_state(target_state)
+            .map_err(|error| format!("Could not resume playback with subtitle: {error:?}"))?;
+
+        let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
+        if saved_position > gst::ClockTime::ZERO {
+            if let Err(error) = self.seek(saved_position) {
+                warn!(%error, "Could not restore playback position after loading subtitle");
+            }
+        }
+
+        let count = self.pipeline.property::<i32>("n-text");
+        if count > 0 {
+            self.pipeline.set_property("current-text", count - 1);
+        }
+        Ok(())
+    }
+
     /// Toggles between PLAYING and PAUSED. After EOS, or after a playback
     /// error, it starts again from the beginning. Returns the new playing state.
     pub fn toggle_play_pause(&mut self) -> Result<bool, String> {
@@ -265,6 +385,81 @@ impl Drop for PlaybackSession {
         if let Err(error) = self.pipeline.set_state(gst::State::Null) {
             warn!(error = ?error, "Could not set GStreamer pipeline to NULL during teardown");
         }
+    }
+}
+
+/// Checks whether `path` has a supported external subtitle extension.
+pub fn is_subtitle_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| {
+            SUBTITLE_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
+/// Looks for a sidecar subtitle in the same folder matching `media_path`'s
+/// stem (for example `video.srt` or `video.tr.srt`).
+pub fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
+    let parent = media_path.parent()?;
+    let stem = media_path.file_stem()?.to_str()?;
+
+    for ext in SUBTITLE_EXTENSIONS {
+        let exact = parent.join(format!("{stem}.{ext}"));
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+
+    let prefix = format!("{stem}.");
+    let mut suffixed_matches: Vec<PathBuf> = std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate.is_file()
+                && is_subtitle_file(candidate)
+                && candidate
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+
+    suffixed_matches.sort();
+    suffixed_matches.into_iter().next()
+}
+
+fn format_track_label(
+    index: i32,
+    tags: Option<&gst::TagList>,
+    fallback_name: Option<&str>,
+) -> String {
+    let number = index + 1;
+    let title = tags
+        .and_then(|list| list.get::<gst::tags::Title>())
+        .map(|value| value.get().trim().to_string())
+        .filter(|text| !text.is_empty());
+    let language = tags
+        .and_then(|list| {
+            list.get::<gst::tags::LanguageName>()
+                .map(|value| value.get().trim().to_string())
+                .or_else(|| {
+                    list.get::<gst::tags::LanguageCode>()
+                        .map(|value| value.get().trim().to_string())
+                })
+        })
+        .filter(|text| !text.is_empty());
+
+    match (language, title, fallback_name) {
+        (Some(lang), Some(title), _) if !lang.eq_ignore_ascii_case(&title) => {
+            format!("Track {number} — {lang} ({title})")
+        }
+        (Some(lang), _, _) => format!("Track {number} — {lang}"),
+        (None, Some(title), _) => format!("Track {number} — {title}"),
+        (None, None, Some(file_name)) => format!("Track {number} — {file_name}"),
+        (None, None, None) => format!("Track {number}"),
     }
 }
 
@@ -324,19 +519,24 @@ fn configure_stream_flags(
         .ok_or_else(|| "The selected playbin has no introspectable flags type.".to_string())?;
     let mut builder = flags_class
         .builder_with_value(current_flags)
-        .ok_or_else(|| "Could not read the selected playbin flags.".to_string())?
-        .unset_by_nick("text");
+        .ok_or_else(|| "Could not read the selected playbin flags.".to_string())?;
 
     match kind {
         MediaKind::Audio => {
-            builder = builder.set_by_nick("audio").unset_by_nick("video");
+            builder = builder
+                .set_by_nick("audio")
+                .unset_by_nick("video")
+                .unset_by_nick("text");
         }
         MediaKind::Video => {
-            builder = builder.set_by_nick("audio").set_by_nick("video");
+            builder = builder
+                .set_by_nick("audio")
+                .set_by_nick("video")
+                .set_by_nick("text");
             if !keep_default_flags {
                 // Experiment (M4 v2): playbin enables these two software video
-                // filters by default. Dropping them is a hypothesis for lower
-                // CPU on the VA path; compare with MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1.
+                // filters by default. Dropping them lowers CPU on the VA path;
+                // compare with MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1.
                 builder = builder
                     .unset_by_nick("deinterlace")
                     .unset_by_nick("soft-colorbalance");
@@ -419,6 +619,10 @@ fn connect_decoder_logging(pipeline: &gst::Element) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_SUB_TEST_ID: AtomicUsize = AtomicUsize::new(1);
 
     /// Returns a playbin, or None when GStreamer or its playback plugin is not
     /// installed on the machine running the tests.
@@ -435,13 +639,13 @@ mod tests {
     }
 
     #[test]
-    fn video_flags_drop_software_filters_by_default() {
+    fn video_flags_enable_text_and_drop_software_filters_by_default() {
         let Some(pipeline) = playbin() else { return };
         configure_stream_flags(&pipeline, MediaKind::Video, false, false).unwrap();
 
         assert!(is_set(&pipeline, "audio"));
         assert!(is_set(&pipeline, "video"));
-        assert!(!is_set(&pipeline, "text"));
+        assert!(is_set(&pipeline, "text"));
         assert!(!is_set(&pipeline, "deinterlace"));
         assert!(!is_set(&pipeline, "soft-colorbalance"));
         assert!(!is_set(&pipeline, "force-sw-decoders"));
@@ -458,7 +662,7 @@ mod tests {
         assert_eq!(is_set(&pipeline, "deinterlace"), deinterlace_before);
         assert_eq!(is_set(&pipeline, "soft-colorbalance"), colorbalance_before);
         assert!(is_set(&pipeline, "video"));
-        assert!(!is_set(&pipeline, "text"));
+        assert!(is_set(&pipeline, "text"));
     }
 
     #[test]
@@ -468,6 +672,7 @@ mod tests {
 
         assert!(is_set(&pipeline, "audio"));
         assert!(!is_set(&pipeline, "video"));
+        assert!(!is_set(&pipeline, "text"));
         assert!(is_set(&pipeline, "force-sw-decoders"));
     }
 
@@ -494,5 +699,36 @@ mod tests {
         let muted = pipeline.property::<bool>("mute");
         assert!((volume - 0.45).abs() < 1e-6);
         assert!(muted);
+    }
+
+    #[test]
+    fn formats_track_labels_with_tags_or_fallback() {
+        assert_eq!(format_track_label(0, None, None), "Track 1");
+        assert_eq!(
+            format_track_label(1, None, Some("episode01.srt")),
+            "Track 2 — episode01.srt"
+        );
+    }
+
+    #[test]
+    fn discovers_exact_and_language_suffixed_sidecar_subtitles() {
+        let id = NEXT_SUB_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("minimal-media-sub-test-{id}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let video = dir.join("film.mkv");
+        fs::write(&video, b"dummy").unwrap();
+        assert_eq!(find_sidecar_subtitle(&video), None);
+
+        let lang_srt = dir.join("film.tr.srt");
+        fs::write(&lang_srt, b"1\n00:00:01,000 --> 00:00:02,000\nMerhaba\n").unwrap();
+        assert_eq!(find_sidecar_subtitle(&video), Some(lang_srt));
+
+        let exact_ass = dir.join("film.ass");
+        fs::write(&exact_ass, b"[Script Info]").unwrap();
+        assert_eq!(find_sidecar_subtitle(&video), Some(exact_ass));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

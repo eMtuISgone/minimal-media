@@ -1,14 +1,18 @@
 //! Playback view widgets and user controls.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
-use gtk::{Button, Label, Orientation, Scale};
+use gtk::{
+    Button, CheckButton, FileFilter, Label, MenuButton, Orientation, Popover, Scale, Separator,
+};
 use gstreamer as gst;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::session::{PlaybackSession, PlaybackStopReason};
 use crate::library::{MediaItem, MediaKind};
@@ -25,11 +29,15 @@ struct PlayerViewInner {
     play_pause_button: Button,
     seek_scale: Scale,
     time_label: Label,
+    tracks_button: MenuButton,
+    tracks_popover: Popover,
+    tracks_box: gtk::Box,
     mute_button: Button,
     volume_scale: Scale,
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
     desired_playing: Cell<bool>,
+    chrome_allowed: Cell<bool>,
     known_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
     volume: Cell<f64>,
@@ -85,6 +93,22 @@ impl PlayerView {
         let time_label = Label::new(Some(UNKNOWN_PROGRESS_TEXT));
         time_label.add_css_class("playback-time");
 
+        let tracks_box = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(8)
+            .margin_end(8)
+            .build();
+        let tracks_popover = Popover::builder().child(&tracks_box).build();
+        let tracks_button = MenuButton::builder()
+            .label("Tracks")
+            .tooltip_text("Audio & subtitle tracks")
+            .popover(&tracks_popover)
+            .build();
+        tracks_button.add_css_class("flat");
+
         let mute_button = control_button("Mute", "Mute or unmute audio (M)");
 
         let volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
@@ -97,6 +121,7 @@ impl PlayerView {
         controls.append(&play_pause_button);
         controls.append(&seek_scale);
         controls.append(&time_label);
+        controls.append(&tracks_button);
         controls.append(&mute_button);
         controls.append(&volume_scale);
         controls.set_visible(false);
@@ -109,11 +134,15 @@ impl PlayerView {
             play_pause_button,
             seek_scale,
             time_label,
+            tracks_button,
+            tracks_popover: tracks_popover.clone(),
+            tracks_box,
             mute_button,
             volume_scale,
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
             desired_playing: Cell::new(false),
+            chrome_allowed: Cell::new(true),
             known_duration: Cell::new(None),
             last_known_position: Cell::new(None),
             volume: Cell::new(1.0),
@@ -133,6 +162,13 @@ impl PlayerView {
                 inner.seek_to_seconds(value);
             }
             gtk::glib::Propagation::Proceed
+        });
+
+        let weak = Rc::downgrade(&inner);
+        tracks_popover.connect_show(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.rebuild_tracks_popover();
+            }
         });
 
         let weak = Rc::downgrade(&inner);
@@ -163,6 +199,15 @@ impl PlayerView {
 
     pub fn is_active(&self) -> bool {
         self.inner.session.borrow().is_some()
+    }
+
+    pub fn is_popover_open(&self) -> bool {
+        self.inner.tracks_popover.is_visible()
+    }
+
+    pub fn set_chrome_visible(&self, visible: bool) {
+        self.inner.chrome_allowed.set(visible);
+        self.inner.controls.set_visible(visible && self.is_active());
     }
 
     pub fn show_image(&self) {
@@ -199,9 +244,10 @@ impl PlayerViewInner {
     fn open(self: &Rc<Self>, item: &MediaItem) {
         self.stop();
         self.stack.set_visible_child_name("playback");
-        self.controls.set_visible(true);
+        self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
         self.play_pause_button.set_sensitive(true);
+        self.tracks_button.set_visible(item.kind == MediaKind::Video);
         self.reset_seek_bar();
 
         self.picture.set_visible(item.kind == MediaKind::Video);
@@ -236,6 +282,7 @@ impl PlayerViewInner {
                 self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
                 self.status.set_text(&error);
                 self.play_pause_button.set_sensitive(false);
+                self.tracks_button.set_visible(false);
                 self.desired_playing.set(false);
                 self.reset_seek_bar();
             }
@@ -276,6 +323,7 @@ impl PlayerViewInner {
         self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
         self.play_pause_button.set_label("Play");
         self.play_pause_button.set_sensitive(true);
+        self.tracks_button.set_visible(false);
         self.reset_seek_bar();
         if was_active {
             self.status.set_text("Stopped");
@@ -289,6 +337,202 @@ impl PlayerViewInner {
         match reason {
             PlaybackStopReason::Eos => self.sync_progress_to_end(),
             PlaybackStopReason::Error => self.reset_seek_bar(),
+        }
+    }
+
+    fn rebuild_tracks_popover(self: &Rc<Self>) {
+        while let Some(child) = self.tracks_box.first_child() {
+            self.tracks_box.remove(&child);
+        }
+
+        let (audio_tracks, subtitle_tracks) = {
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return;
+            };
+            (session.audio_tracks(), session.subtitle_tracks())
+        };
+
+        if !audio_tracks.is_empty() {
+            let audio_header = Label::new(Some("Audio"));
+            audio_header.set_halign(gtk::Align::Start);
+            audio_header.add_css_class("tracks-section-title");
+            self.tracks_box.append(&audio_header);
+
+            let audio_buttons: Rc<RefCell<Vec<CheckButton>>> = Rc::new(RefCell::new(Vec::new()));
+            let mut audio_group: Option<CheckButton> = None;
+            for track in audio_tracks {
+                let button = CheckButton::with_label(&track.label);
+                button.set_active(track.active);
+                if let Some(group) = audio_group.as_ref() {
+                    button.set_group(Some(group));
+                } else {
+                    audio_group = Some(button.clone());
+                }
+                audio_buttons.borrow_mut().push(button.clone());
+
+                let weak = Rc::downgrade(self);
+                let buttons_ref = Rc::clone(&audio_buttons);
+                let index = track.index;
+                button.connect_toggled(move |btn| {
+                    if btn.is_active() {
+                        if let Some(inner) = weak.upgrade() {
+                            if let Some(session) = inner.session.borrow().as_ref() {
+                                session.set_audio_track(index);
+                            }
+                        }
+                    } else {
+                        // Clicking the active radio CheckButton in GTK4 toggles it off;
+                        // keep the selected audio stream checked unless another track took over.
+                        let btn_clone = btn.clone();
+                        let buttons_clone = Rc::clone(&buttons_ref);
+                        gtk::glib::idle_add_local_once(move || {
+                            if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                                btn_clone.set_active(true);
+                            }
+                        });
+                    }
+                });
+                self.tracks_box.append(&button);
+            }
+
+            self.tracks_box.append(&Separator::new(Orientation::Horizontal));
+        }
+
+        let sub_header = Label::new(Some("Subtitles"));
+        sub_header.set_halign(gtk::Align::Start);
+        sub_header.add_css_class("tracks-section-title");
+        self.tracks_box.append(&sub_header);
+
+        let any_sub_active = subtitle_tracks.iter().any(|track| track.active);
+        let off_button = CheckButton::with_label("Off");
+        off_button.set_active(!any_sub_active);
+        let subtitle_buttons: Rc<RefCell<Vec<CheckButton>>> =
+            Rc::new(RefCell::new(vec![off_button.clone()]));
+
+        let weak_off = Rc::downgrade(self);
+        let off_buttons_ref = Rc::clone(&subtitle_buttons);
+        off_button.connect_toggled(move |btn| {
+            if btn.is_active() {
+                if let Some(inner) = weak_off.upgrade() {
+                    if let Some(session) = inner.session.borrow().as_ref() {
+                        session.set_subtitle_track(None);
+                    }
+                }
+            } else {
+                let btn_clone = btn.clone();
+                let buttons_clone = Rc::clone(&off_buttons_ref);
+                gtk::glib::idle_add_local_once(move || {
+                    if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                        btn_clone.set_active(true);
+                    }
+                });
+            }
+        });
+        self.tracks_box.append(&off_button);
+
+        for track in subtitle_tracks {
+            let button = CheckButton::with_label(&track.label);
+            button.set_group(Some(&off_button));
+            button.set_active(track.active);
+            subtitle_buttons.borrow_mut().push(button.clone());
+
+            let weak = Rc::downgrade(self);
+            let off_clone = off_button.clone();
+            let buttons_ref = Rc::clone(&subtitle_buttons);
+            let index = track.index;
+            button.connect_toggled(move |btn| {
+                if btn.is_active() {
+                    if let Some(inner) = weak.upgrade() {
+                        if let Some(session) = inner.session.borrow().as_ref() {
+                            session.set_subtitle_track(Some(index));
+                        }
+                    }
+                } else {
+                    // If the user unchecked the active subtitle directly, fall back to "Off".
+                    let off_target = off_clone.clone();
+                    let buttons_clone = Rc::clone(&buttons_ref);
+                    gtk::glib::idle_add_local_once(move || {
+                        if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
+                            off_target.set_active(true);
+                        }
+                    });
+                }
+            });
+            self.tracks_box.append(&button);
+        }
+
+        let open_sub_button = Button::with_label("Load Subtitle File…");
+        open_sub_button.add_css_class("flat");
+        let weak_open = Rc::downgrade(self);
+        open_sub_button.connect_clicked(move |_| {
+            if let Some(inner) = weak_open.upgrade() {
+                inner.open_subtitle_dialog();
+            }
+        });
+        self.tracks_box.append(&open_sub_button);
+    }
+
+    fn open_subtitle_dialog(self: &Rc<Self>) {
+        let filter = FileFilter::new();
+        filter.set_name(Some("Subtitle files (*.srt, *.ass, *.vtt)"));
+        for pattern in ["*.srt", "*.ass", "*.ssa", "*.vtt", "*.sub", "*.smi"] {
+            filter.add_pattern(pattern);
+        }
+
+        let filters = gio::ListStore::new::<FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Select subtitle file")
+            .filters(&filters)
+            .build();
+
+        let parent_window = self
+            .controls
+            .root()
+            .and_then(|root| root.downcast::<gtk::Window>().ok());
+        let weak = Rc::downgrade(self);
+        dialog.open(parent_window.as_ref(), None::<&gio::Cancellable>, move |result| {
+            if let Some(inner) = weak.upgrade() {
+                match result {
+                    Ok(file) => match file.path() {
+                        Some(path) => inner.load_external_subtitle(path),
+                        None => inner
+                            .status
+                            .set_text("Only local subtitle files are supported."),
+                    },
+                    Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
+                }
+            }
+        });
+    }
+
+    fn load_external_subtitle(self: &Rc<Self>, subtitle_path: PathBuf) {
+        let result = {
+            let mut session = self.session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return;
+            };
+            session.set_external_subtitle(&subtitle_path)
+        };
+
+        match result {
+            Ok(()) => {
+                let file_name = subtitle_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "subtitle".to_string());
+                self.status.set_text(&format!("Subtitle loaded: {file_name}"));
+                self.rebuild_tracks_popover();
+                if self.desired_playing.get() {
+                    self.start_progress_timer();
+                }
+            }
+            Err(error) => {
+                warn!(path = %subtitle_path.display(), %error, "Could not load external subtitle");
+                self.status.set_text(&error);
+            }
         }
     }
 
