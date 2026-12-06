@@ -602,10 +602,8 @@ fn run_export_pipeline(
                 gst::MessageType::Tag,
             ],
         ) {
-            if let Some(outcome) = handle_bus_message(&message, &mut collected_tags)? {
-                if outcome == BusOutcome::Eos {
-                    break;
-                }
+            if handle_bus_message(&message, &mut collected_tags)? == Some(BusOutcome::Eos) {
+                break;
             }
             // Drain any additional queued bus messages right away.
             while let Some(extra) = bus.pop_filtered(&[
@@ -613,10 +611,8 @@ fn run_export_pipeline(
                 gst::MessageType::Eos,
                 gst::MessageType::Tag,
             ]) {
-                if let Some(outcome) = handle_bus_message(&extra, &mut collected_tags)? {
-                    if outcome == BusOutcome::Eos {
-                        return Ok(());
-                    }
+                if handle_bus_message(&extra, &mut collected_tags)? == Some(BusOutcome::Eos) {
+                    return Ok(());
                 }
             }
         }
@@ -734,6 +730,7 @@ mod tests {
     use crate::trim::{TrimMode, TrimRange};
     use gstreamer as gst;
     use gst::prelude::*;
+    use gtk::gio::prelude::FileExt;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -805,10 +802,8 @@ mod tests {
             let Some(sink) = sink_weak.upgrade() else {
                 return;
             };
-            if let Some(sink_pad) = sink.static_pad("sink") {
-                if !sink_pad.is_linked() {
-                    let _ = pad.link(&sink_pad);
-                }
+            if let Some(sink_pad) = sink.static_pad("sink").filter(|p| !p.is_linked()) {
+                let _ = pad.link(&sink_pad);
             }
         });
 
