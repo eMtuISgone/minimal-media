@@ -21,7 +21,9 @@ use gst::prelude::*;
 use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
 
-use super::model::{commit_temporary_export, temporary_export_path, TrimMode, TrimRange};
+use super::model::{
+    commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode, TrimRange,
+};
 
 const BUS_POLL_MS: u64 = 25;
 
@@ -374,6 +376,7 @@ pub fn export_audio_sync(
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
 ) -> Result<PathBuf, String> {
+    validate_export_extension(&request.source, &request.destination)?;
     if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
     }
@@ -535,6 +538,7 @@ fn run_export_pipeline(
     let audio_seen = Arc::new(AtomicBool::new(false));
     let pad_blocked = Arc::new(AtomicBool::new(false));
     let no_audio_stream = Arc::new(AtomicBool::new(false));
+    let probe_progress = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
 
     let pending_for_cb = Arc::clone(&pending_pad);
     let audio_seen_for_cb = Arc::clone(&audio_seen);
@@ -623,10 +627,7 @@ fn run_export_pipeline(
             }
 
             if pad_blocked.load(Ordering::Acquire) {
-                let pending = pending_pad
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
+                let pending = pending_pad.lock().ok().and_then(|mut slot| slot.take());
 
                 if let Some(PendingAudioPad { pad, probe_id }) = pending {
                     // Drain any tags posted during header parsing before linking.
@@ -641,11 +642,12 @@ fn run_export_pipeline(
                             "Export pipeline element has no compatible sink pad.".to_string()
                         })?;
 
-                    if !request.range.is_full_duration() {
-                        // Drop pre-seek buffers, premature EOS, and FLUSH events,
-                        // and filter out any stray buffers outside [start_ns, end_ns].
-                        install_trim_range_probe(&sink_pad, request.range);
-                    }
+                    install_trim_range_probe(
+                        &sink_pad,
+                        request.range,
+                        !request.range.is_full_duration(),
+                        Arc::clone(&probe_progress),
+                    );
 
                     pad.link(&sink_pad).map_err(|error| {
                         format!("Could not link audio stream to export pipeline: {error}")
@@ -677,8 +679,15 @@ fn run_export_pipeline(
                     linked = true;
                 }
             }
-        } else if let Some(position) = guard.0.query_position::<gst::ClockTime>() {
-            let fraction = compute_export_progress(position.nseconds(), request.range);
+        } else {
+            let probe_fraction =
+                f64::from_bits(probe_progress.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            let query_fraction = guard
+                .0
+                .query_position::<gst::ClockTime>()
+                .map(|pos| compute_export_progress(pos.nseconds(), request.range))
+                .unwrap_or(0.0);
+            let fraction = probe_fraction.max(query_fraction);
             progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
         }
     }
@@ -686,15 +695,23 @@ fn run_export_pipeline(
     Ok(())
 }
 
-/// Guards `sink_pad` against pre-seek data and out-of-range frames:
-/// 1. Before `FlushStop`, drops all buffers, pre-seek segments, premature EOS,
-///    and the `FlushStart`/`FlushStop` pair so encoders/muxers/filesink only
-///    receive the post-seek stream.
-/// 2. After `FlushStop`, drops any frame completely outside `[start_ns, end_ns]`
-///    so parsers that emit an extra boundary buffer (such as `wavparse` in
-///    `parsebin`) never leak extra audio into the output.
-fn install_trim_range_probe(sink_pad: &gst::Pad, range: TrimRange) {
-    let flush_completed = AtomicBool::new(false);
+/// Guards `sink_pad` against pre-seek data and out-of-range frames while
+/// tracking export progress reliably even when downstream muxers reset output
+/// timestamps to zero:
+/// 1. When `filter_pre_seek` is true, drops all buffers, buffer lists, pre-seek
+///    segments, premature EOS, and the `FlushStart`/`FlushStop` pair until
+///    `FlushStop` arrives so encoders/muxers/filesink only see post-seek data.
+/// 2. After `FlushStop` (or immediately for full-duration exports), preserves
+///    codec `HEADER` buffers, drops non-header frames outside `[start_ns, end_ns]`,
+///    and updates `probe_progress` from accepted buffer PTS and duration.
+fn install_trim_range_probe(
+    sink_pad: &gst::Pad,
+    range: TrimRange,
+    filter_pre_seek: bool,
+    probe_progress: Arc<AtomicU64>,
+) {
+    let flush_completed = AtomicBool::new(!filter_pre_seek);
+    let accumulated_ns = AtomicU64::new(0);
     let start_ns = range.start_ns();
     let end_ns = range.end_ns();
     let mask = gst::PadProbeType::BUFFER
@@ -722,22 +739,73 @@ fn install_trim_range_probe(sink_pad: &gst::Pad, range: TrimRange) {
             };
         }
 
-        if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
-            if let Some(pts) = buffer.pts() {
-                let pts_ns = pts.nseconds();
-                if pts_ns >= end_ns {
+        match &info.data {
+            Some(gst::PadProbeData::Buffer(buffer)) => {
+                if filter_pre_seek && is_buffer_out_of_range(buffer, start_ns, end_ns) {
                     return gst::PadProbeReturn::Drop;
                 }
-                if let Some(dur) = buffer.duration() {
-                    if pts_ns.saturating_add(dur.nseconds()) <= start_ns {
-                        return gst::PadProbeReturn::Drop;
+                record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
+            }
+            Some(gst::PadProbeData::BufferList(list)) => {
+                let mut saw_any = false;
+                let mut any_kept = false;
+                for buffer in list.iter() {
+                    saw_any = true;
+                    if !filter_pre_seek || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
+                        any_kept = true;
+                        record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
                     }
                 }
+                if filter_pre_seek && saw_any && !any_kept {
+                    return gst::PadProbeReturn::Drop;
+                }
             }
+            _ => {}
         }
 
         gst::PadProbeReturn::Ok
     });
+}
+
+fn is_buffer_out_of_range(buffer: &gst::BufferRef, start_ns: u64, end_ns: u64) -> bool {
+    if buffer.flags().contains(gst::BufferFlags::HEADER) {
+        return false;
+    }
+    let Some(pts) = buffer.pts() else {
+        return false;
+    };
+    let pts_ns = pts.nseconds();
+    if pts_ns >= end_ns {
+        return true;
+    }
+    buffer
+        .duration()
+        .is_some_and(|dur| pts_ns.saturating_add(dur.nseconds()) <= start_ns)
+}
+
+fn record_buffer_progress(
+    buffer: &gst::BufferRef,
+    range: TrimRange,
+    accumulated_ns: &AtomicU64,
+    progress_bits: &AtomicU64,
+) {
+    if buffer.flags().contains(gst::BufferFlags::HEADER) {
+        return;
+    }
+    let dur_ns = buffer.duration().map_or(0, gst::ClockTime::nseconds);
+    let acc_ns = accumulated_ns
+        .fetch_add(dur_ns, Ordering::Relaxed)
+        .saturating_add(dur_ns);
+    let pts_elapsed = buffer
+        .pts()
+        .map(|pts| {
+            pts.nseconds()
+                .saturating_add(dur_ns)
+                .saturating_sub(range.start_ns())
+        })
+        .unwrap_or(0);
+    let fraction = compute_export_progress_elapsed(pts_elapsed.max(acc_ns), range);
+    progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,20 +842,24 @@ fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::TagList) {
     }
 }
 
-fn compute_export_progress(position_ns: u64, range: TrimRange) -> f64 {
+fn compute_export_progress_elapsed(elapsed_ns: u64, range: TrimRange) -> f64 {
     let selected = range.selected_duration_ns();
     if selected == 0 {
         return 1.0;
     }
-    let elapsed = position_ns.saturating_sub(range.start_ns());
-    (elapsed as f64 / selected as f64).clamp(0.0, 1.0)
+    (elapsed_ns as f64 / selected as f64).clamp(0.0, 1.0)
+}
+
+fn compute_export_progress(position_ns: u64, range: TrimRange) -> f64 {
+    compute_export_progress_elapsed(position_ns.saturating_sub(range.start_ns()), range)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_export_progress, export_audio_sync, lookup_entry, probe_audio_export_capabilities,
-        ExportRequest, ModeSpec,
+        compute_export_progress, compute_export_progress_elapsed, export_audio_sync,
+        is_buffer_out_of_range, lookup_entry, probe_audio_export_capabilities, ExportRequest,
+        ModeSpec,
     };
     use crate::trim::{TrimMode, TrimRange};
     use gstreamer as gst;
@@ -935,6 +1007,49 @@ mod tests {
         assert_eq!(compute_export_progress(2_000_000_000, range), 0.0);
         assert!((compute_export_progress(10_000_000_000, range) - 0.5).abs() < 1e-6);
         assert_eq!(compute_export_progress(18_000_000_000, range), 1.0);
+        assert!((compute_export_progress_elapsed(5_000_000_000, range) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn range_filter_preserves_header_buffers_and_drops_out_of_bounds_frames() {
+        if gst::init().is_err() {
+            return;
+        }
+        let start = 5_000_000_000;
+        let end = 10_000_000_000;
+
+        let mut header_buf = gst::Buffer::new();
+        {
+            let buf_mut = header_buf.get_mut().expect("mutable header buffer");
+            buf_mut.set_flags(gst::BufferFlags::HEADER);
+            buf_mut.set_pts(gst::ClockTime::ZERO);
+            buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
+        }
+        assert!(!is_buffer_out_of_range(&header_buf, start, end));
+
+        let mut before_buf = gst::Buffer::new();
+        {
+            let buf_mut = before_buf.get_mut().expect("mutable before buffer");
+            buf_mut.set_pts(gst::ClockTime::from_seconds(1));
+            buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
+        }
+        assert!(is_buffer_out_of_range(&before_buf, start, end));
+
+        let mut inside_buf = gst::Buffer::new();
+        {
+            let buf_mut = inside_buf.get_mut().expect("mutable inside buffer");
+            buf_mut.set_pts(gst::ClockTime::from_seconds(6));
+            buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
+        }
+        assert!(!is_buffer_out_of_range(&inside_buf, start, end));
+
+        let mut after_buf = gst::Buffer::new();
+        {
+            let buf_mut = after_buf.get_mut().expect("mutable after buffer");
+            buf_mut.set_pts(gst::ClockTime::from_seconds(10));
+            buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
+        }
+        assert!(is_buffer_out_of_range(&after_buf, start, end));
     }
 
     #[test]

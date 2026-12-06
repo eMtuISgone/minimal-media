@@ -11,7 +11,7 @@ pub use export::{
 };
 pub use model::{
     commit_temporary_export, default_output_path, format_timestamp_tenths, temporary_export_path,
-    TrimMode, TrimRange, MIN_SELECTION_NS,
+    validate_export_extension, TrimMode, TrimRange, MIN_SELECTION_NS,
 };
 pub use view::TrimPanel;
 pub use waveform::{

@@ -179,8 +179,12 @@ pub fn extract_waveform_sync(
     gst::Element::link_many([&convert, &resample, &appsink_element])
         .map_err(|error| format!("Could not link waveform audio elements: {error}"))?;
 
+    let audio_seen = Arc::new(AtomicBool::new(false));
+    let no_audio_stream = Arc::new(AtomicBool::new(false));
+
     // Link only the first decoded audio pad; ignore cover art or video streams.
     let convert_weak = convert.downgrade();
+    let audio_seen_for_pad = Arc::clone(&audio_seen);
     uridecodebin.connect_pad_added(move |_src, src_pad| {
         let Some(convert) = convert_weak.upgrade() else {
             return;
@@ -199,8 +203,17 @@ pub fn extract_waveform_sync(
         if !is_audio {
             return;
         }
-        if let Err(error) = src_pad.link(&sink_pad) {
-            warn!(%error, "Could not link waveform audio pad");
+        match src_pad.link(&sink_pad) {
+            Ok(_) => audio_seen_for_pad.store(true, Ordering::Release),
+            Err(error) => warn!(%error, "Could not link waveform audio pad"),
+        }
+    });
+
+    let audio_seen_for_nmp = Arc::clone(&audio_seen);
+    let no_audio_for_nmp = Arc::clone(&no_audio_stream);
+    uridecodebin.connect_no_more_pads(move |_src| {
+        if !audio_seen_for_nmp.load(Ordering::Acquire) {
+            no_audio_for_nmp.store(true, Ordering::Release);
         }
     });
 
@@ -222,6 +235,9 @@ pub fn extract_waveform_sync(
         if cancel.load(Ordering::Relaxed) {
             debug!(path = %path.display(), "Waveform extraction cancelled");
             return Err("Waveform extraction cancelled.".to_string());
+        }
+        if no_audio_stream.load(Ordering::Acquire) {
+            return Err("No supported audio stream was found in this file.".to_string());
         }
 
         if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {

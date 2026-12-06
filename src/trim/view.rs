@@ -20,7 +20,9 @@ use tracing::{info, warn};
 use super::export::{
     probe_audio_export_capabilities, ExportJob, ExportRequest, FormatExportCapabilities,
 };
-use super::model::{default_output_path, format_timestamp_tenths, TrimMode, TrimRange};
+use super::model::{
+    default_output_path, format_timestamp_tenths, validate_export_extension, TrimMode, TrimRange,
+};
 use super::waveform::{WaveformData, WaveformJob, DEFAULT_WAVEFORM_BUCKETS};
 use crate::playback::PlayerView;
 
@@ -28,6 +30,8 @@ const JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PLAYHEAD_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const HANDLE_HIT_RADIUS_PX: f64 = 14.0;
 const TIMELINE_PADDING_X: f64 = 8.0;
+
+type ExportedCallback = Box<dyn Fn(&Path)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragHandle {
@@ -50,7 +54,9 @@ struct TrimPanelInner {
     progress_bar: ProgressBar,
     status_label: Label,
     player: PlayerView,
-    on_exported: Box<dyn Fn(&Path)>,
+    on_exported: RefCell<Option<ExportedCallback>>,
+    open: Cell<bool>,
+    chrome_allowed: Cell<bool>,
     source_path: RefCell<Option<PathBuf>>,
     range: Cell<Option<TrimRange>>,
     capabilities: RefCell<Option<FormatExportCapabilities>>,
@@ -71,7 +77,7 @@ pub struct TrimPanel {
 }
 
 impl TrimPanel {
-    pub fn new(player: PlayerView, on_exported: impl Fn(&Path) + 'static) -> Self {
+    pub fn new(player: PlayerView) -> Self {
         let root = gtk::Box::builder()
             .orientation(Orientation::Vertical)
             .spacing(8)
@@ -178,7 +184,9 @@ impl TrimPanel {
             progress_bar,
             status_label,
             player,
-            on_exported: Box::new(on_exported),
+            on_exported: RefCell::new(None),
+            open: Cell::new(false),
+            chrome_allowed: Cell::new(true),
             source_path: RefCell::new(None),
             range: Cell::new(None),
             capabilities: RefCell::new(None),
@@ -196,12 +204,31 @@ impl TrimPanel {
         Self { inner }
     }
 
+    pub fn set_on_exported(&self, callback: impl Fn(&Path) + 'static) {
+        *self.inner.on_exported.borrow_mut() = Some(Box::new(callback));
+    }
+
     pub fn widget(&self) -> &gtk::Box {
         &self.inner.root
     }
 
     pub fn is_open(&self) -> bool {
-        self.inner.root.is_visible()
+        self.inner.open.get()
+    }
+
+    pub fn is_exporting(&self) -> bool {
+        self.inner.export_job.borrow().is_some()
+    }
+
+    pub fn set_chrome_visible(&self, visible: bool) {
+        self.inner.chrome_allowed.set(visible);
+        self.inner.update_visibility();
+        if visible && self.inner.open.get() {
+            self.inner.waveform_area.queue_draw();
+            if self.inner.player.is_playing() {
+                self.inner.ensure_playhead_timer();
+            }
+        }
     }
 
     /// Opens the trim editor for `audio_path` and starts waveform extraction.
@@ -217,6 +244,11 @@ impl TrimPanel {
 }
 
 impl TrimPanelInner {
+    fn update_visibility(&self) {
+        self.root
+            .set_visible(self.open.get() && self.chrome_allowed.get());
+    }
+
     fn install_signals(self: &Rc<Self>, close_button: &Button) {
         let weak_player = Rc::downgrade(self);
         self.player.set_on_playback_change(move || {
@@ -309,7 +341,7 @@ impl TrimPanelInner {
     }
 
     fn on_playback_changed(self: &Rc<Self>) {
-        if !self.root.is_visible() {
+        if !self.open.get() || !self.root.is_visible() {
             return;
         }
         self.waveform_area.queue_draw();
@@ -357,7 +389,8 @@ impl TrimPanelInner {
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
         self.status_label.set_text("Extracting waveform…");
-        self.root.set_visible(true);
+        self.open.set(true);
+        self.update_visibility();
         self.waveform_area.queue_draw();
 
         match WaveformJob::start(audio_path, DEFAULT_WAVEFORM_BUCKETS, duration_ns) {
@@ -374,13 +407,14 @@ impl TrimPanelInner {
             }
         }
 
-        if self.player.is_playing() {
+        if self.player.is_playing() && self.root.is_visible() {
             self.ensure_playhead_timer();
         }
     }
 
     fn close(&self) {
         self.stop_jobs_and_timers();
+        self.open.set(false);
         *self.source_path.borrow_mut() = None;
         *self.waveform.borrow_mut() = None;
         *self.capabilities.borrow_mut() = None;
@@ -389,7 +423,7 @@ impl TrimPanelInner {
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
         self.status_label.set_text("");
-        self.root.set_visible(false);
+        self.update_visibility();
     }
 
     fn stop_jobs_and_timers(&self) {
@@ -548,6 +582,14 @@ impl TrimPanelInner {
     }
 
     fn confirm_and_start_export(self: &Rc<Self>, destination: PathBuf) {
+        let Some(source) = self.source_path.borrow().clone() else {
+            return;
+        };
+        if let Err(error) = validate_export_extension(&source, &destination) {
+            self.status_label.set_text(&error);
+            return;
+        }
+
         if fs::symlink_metadata(&destination).is_ok() {
             let file_name = destination
                 .file_name()
@@ -645,8 +687,8 @@ impl TrimPanelInner {
         *self.job_poll_source.borrow_mut() = Some(source_id);
     }
 
-    fn poll_jobs(&self) -> bool {
-        if !self.root.is_visible() {
+    fn poll_jobs(self: &Rc<Self>) -> bool {
+        if !self.open.get() {
             return false;
         }
 
@@ -694,8 +736,10 @@ impl TrimPanelInner {
             if let Some(job) = job_ref.as_ref() {
                 let fraction = job.progress();
                 self.progress_bar.set_fraction(fraction);
-                self.progress_bar
-                    .set_text(Some(&format!("Exporting… {}%", (fraction * 100.0).round() as u32)));
+                self.progress_bar.set_text(Some(&format!(
+                    "Exporting… {}%",
+                    (fraction * 100.0).round() as u32
+                )));
                 job.try_recv()
             } else {
                 None
@@ -714,7 +758,17 @@ impl TrimPanelInner {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| saved_path.display().to_string());
                     self.status_label.set_text(&format!("Saved: {name}"));
-                    (self.on_exported)(&saved_path);
+                    // Defer the completion callback until after this timeout
+                    // callback returns so closing/reloading the panel cannot
+                    // remove the currently executing GLib timer source.
+                    let weak = Rc::downgrade(self);
+                    gtk::glib::idle_add_local_once(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            if let Some(callback) = inner.on_exported.borrow().as_ref() {
+                                callback(&saved_path);
+                            }
+                        }
+                    });
                 }
                 Err(error) => {
                     warn!(%error, "Audio trim export did not complete");
@@ -737,7 +791,7 @@ impl TrimPanelInner {
             let Some(inner) = weak.upgrade() else {
                 return gtk::glib::ControlFlow::Break;
             };
-            if inner.root.is_visible() && inner.player.is_playing() {
+            if inner.open.get() && inner.root.is_visible() && inner.player.is_playing() {
                 inner.waveform_area.queue_draw();
                 gtk::glib::ControlFlow::Continue
             } else {
@@ -778,7 +832,8 @@ impl TrimPanelInner {
                 cr.set_source_rgb(0.42, 0.67, 0.94);
                 for (index, peak) in peaks.iter().enumerate() {
                     let x = TIMELINE_PADDING_X + (index as f64 / count) * inner_w;
-                    let top = center_y - f64::from((peak.max / scale_amp).clamp(0.0, 1.0)) * max_half_h;
+                    let top =
+                        center_y - f64::from((peak.max / scale_amp).clamp(0.0, 1.0)) * max_half_h;
                     let bottom =
                         center_y - f64::from((peak.min / scale_amp).clamp(-1.0, 0.0)) * max_half_h;
                     let bar_h = (bottom - top).max(1.0);
