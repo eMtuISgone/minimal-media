@@ -218,6 +218,13 @@ impl TrimPanel {
 
 impl TrimPanelInner {
     fn install_signals(self: &Rc<Self>, close_button: &Button) {
+        let weak_player = Rc::downgrade(self);
+        self.player.set_on_playback_change(move || {
+            if let Some(inner) = weak_player.upgrade() {
+                inner.on_playback_changed();
+            }
+        });
+
         let weak = Rc::downgrade(self);
         close_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
@@ -299,6 +306,16 @@ impl TrimPanelInner {
             }
         });
         self.waveform_area.add_controller(drag);
+    }
+
+    fn on_playback_changed(self: &Rc<Self>) {
+        if !self.root.is_visible() {
+            return;
+        }
+        self.waveform_area.queue_draw();
+        if self.player.is_playing() {
+            self.ensure_playhead_timer();
+        }
     }
 
     fn open(self: &Rc<Self>, audio_path: PathBuf) {
