@@ -11,8 +11,8 @@ use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, FileFilter, GestureClick, Label, MenuButton, Orientation, Popover,
-    PropagationPhase, Scale, Separator,
+    Button, CheckButton, EventControllerLegacy, FileFilter, Label, MenuButton, Orientation,
+    Popover, PropagationPhase, Scale, Separator,
 };
 use tracing::{info, warn};
 
@@ -164,31 +164,41 @@ impl PlayerView {
             }
         });
 
-        // Observe primary press/release in Capture phase so holding or scrubbing
-        // the seek thumb pauses playback and commits a single clean seek on
-        // release instead of flooding GStreamer with per-pixel FLUSH seeks.
-        let scrub_gesture = GestureClick::new();
-        scrub_gesture.set_button(gdk::BUTTON_PRIMARY);
-        scrub_gesture.set_propagation_phase(PropagationPhase::Capture);
-        let weak_press = Rc::downgrade(&inner);
-        scrub_gesture.connect_pressed(move |_gesture, _n_press, _x, _y| {
-            if let Some(inner) = weak_press.upgrade() {
-                inner.begin_scrub();
+        // Use EventControllerLegacy in Capture phase instead of GestureClick:
+        // GtkScale's internal GtkRange gestures immediately claim the pointer
+        // sequence on press, which cancels external gestures and fires their
+        // `stopped` signal while the button is still held down.
+        let scrub_controller = EventControllerLegacy::new();
+        scrub_controller.set_propagation_phase(PropagationPhase::Capture);
+        let weak_scrub = Rc::downgrade(&inner);
+        scrub_controller.connect_event(move |_controller, event| {
+            if let Some(inner) = weak_scrub.upgrade() {
+                match event.event_type() {
+                    gdk::EventType::ButtonPress => {
+                        if event
+                            .downcast_ref::<gdk::ButtonEvent>()
+                            .is_some_and(|button| button.button() == gdk::BUTTON_PRIMARY)
+                        {
+                            inner.begin_scrub();
+                        }
+                    }
+                    gdk::EventType::ButtonRelease => {
+                        if event
+                            .downcast_ref::<gdk::ButtonEvent>()
+                            .is_some_and(|button| button.button() == gdk::BUTTON_PRIMARY)
+                        {
+                            inner.end_scrub();
+                        }
+                    }
+                    gdk::EventType::GrabBroken => {
+                        inner.end_scrub();
+                    }
+                    _ => {}
+                }
             }
+            gtk::glib::Propagation::Proceed
         });
-        let weak_release = Rc::downgrade(&inner);
-        scrub_gesture.connect_released(move |_gesture, _n_press, _x, _y| {
-            if let Some(inner) = weak_release.upgrade() {
-                inner.end_scrub();
-            }
-        });
-        let weak_stop = Rc::downgrade(&inner);
-        scrub_gesture.connect_stopped(move |_gesture| {
-            if let Some(inner) = weak_stop.upgrade() {
-                inner.end_scrub();
-            }
-        });
-        inner.seek_scale.add_controller(scrub_gesture);
+        inner.seek_scale.add_controller(scrub_controller);
 
         let weak = Rc::downgrade(&inner);
         inner
@@ -426,6 +436,9 @@ impl PlayerViewInner {
     }
 
     fn toggle_play_pause(self: &Rc<Self>) {
+        if self.is_scrubbing.get() {
+            return;
+        }
         let result = self
             .session
             .borrow_mut()
