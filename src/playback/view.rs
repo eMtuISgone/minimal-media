@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gstreamer as gst;
 use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
     Button, CheckButton, FileFilter, Label, MenuButton, Orientation, Popover, Scale, Separator,
 };
-use gstreamer as gst;
 use tracing::{info, warn};
 
 use super::session::{PlaybackSession, PlaybackStopReason};
@@ -157,12 +157,14 @@ impl PlayerView {
         });
 
         let weak = Rc::downgrade(&inner);
-        inner.seek_scale.connect_change_value(move |_scale, _scroll, value| {
-            if let Some(inner) = weak.upgrade() {
-                inner.seek_to_seconds(value);
-            }
-            gtk::glib::Propagation::Proceed
-        });
+        inner
+            .seek_scale
+            .connect_change_value(move |_scale, _scroll, value| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.seek_to_seconds(value);
+                }
+                gtk::glib::Propagation::Proceed
+            });
 
         let weak = Rc::downgrade(&inner);
         tracks_popover.connect_show(move |_| {
@@ -179,12 +181,14 @@ impl PlayerView {
         });
 
         let weak = Rc::downgrade(&inner);
-        inner.volume_scale.connect_change_value(move |_scale, _scroll, value| {
-            if let Some(inner) = weak.upgrade() {
-                inner.set_volume(value);
-            }
-            gtk::glib::Propagation::Proceed
-        });
+        inner
+            .volume_scale
+            .connect_change_value(move |_scale, _scroll, value| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.set_volume(value);
+                }
+                gtk::glib::Propagation::Proceed
+            });
 
         Self { inner }
     }
@@ -225,6 +229,31 @@ impl PlayerView {
 
     pub fn seek_relative(&self, delta_seconds: f64) {
         self.inner.seek_relative(delta_seconds);
+    }
+
+    pub fn play_segment(&self, start_ns: u64, end_ns: u64) {
+        self.inner.play_segment(start_ns, end_ns);
+    }
+
+    pub fn duration_ns(&self) -> Option<u64> {
+        self.inner
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(PlaybackSession::duration)
+            .filter(|&d| d > gst::ClockTime::ZERO)
+            .or_else(|| self.inner.known_duration.get())
+            .map(gst::ClockTime::nseconds)
+    }
+
+    pub fn position_ns(&self) -> Option<u64> {
+        self.inner
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(PlaybackSession::position)
+            .or_else(|| self.inner.last_known_position.get())
+            .map(gst::ClockTime::nseconds)
     }
 
     pub fn adjust_volume(&self, delta: f64) {
@@ -316,6 +345,31 @@ impl PlayerViewInner {
         }
     }
 
+    fn play_segment(self: &Rc<Self>, start_ns: u64, end_ns: u64) {
+        let start = gst::ClockTime::from_nseconds(start_ns);
+        let end = gst::ClockTime::from_nseconds(end_ns);
+        let result = self
+            .session
+            .borrow_mut()
+            .as_mut()
+            .map(|session| session.play_segment(start, end));
+
+        match result {
+            Some(Ok(())) => {
+                self.desired_playing.set(true);
+                self.play_pause_button.set_label("Pause");
+                self.last_known_position.set(Some(start));
+                self.sync_progress();
+                self.start_progress_timer();
+            }
+            Some(Err(error)) => {
+                warn!(%error, "Could not start segment preview");
+                self.status.set_text(&error);
+            }
+            None => {}
+        }
+    }
+
     fn stop(&self) {
         self.desired_playing.set(false);
         self.stop_progress_timer();
@@ -336,6 +390,7 @@ impl PlayerViewInner {
         self.play_pause_button.set_label("Play");
         match reason {
             PlaybackStopReason::Eos => self.sync_progress_to_end(),
+            PlaybackStopReason::SegmentDone => self.sync_progress(),
             PlaybackStopReason::Error => self.reset_seek_bar(),
         }
     }
@@ -396,7 +451,8 @@ impl PlayerViewInner {
                 self.tracks_box.append(&button);
             }
 
-            self.tracks_box.append(&Separator::new(Orientation::Horizontal));
+            self.tracks_box
+                .append(&Separator::new(Orientation::Horizontal));
         }
 
         let sub_header = Label::new(Some("Subtitles"));
@@ -493,19 +549,23 @@ impl PlayerViewInner {
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
         let weak = Rc::downgrade(self);
-        dialog.open(parent_window.as_ref(), None::<&gio::Cancellable>, move |result| {
-            if let Some(inner) = weak.upgrade() {
-                match result {
-                    Ok(file) => match file.path() {
-                        Some(path) => inner.load_external_subtitle(path),
-                        None => inner
-                            .status
-                            .set_text("Only local subtitle files are supported."),
-                    },
-                    Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
+        dialog.open(
+            parent_window.as_ref(),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(inner) = weak.upgrade() {
+                    match result {
+                        Ok(file) => match file.path() {
+                            Some(path) => inner.load_external_subtitle(path),
+                            None => inner
+                                .status
+                                .set_text("Only local subtitle files are supported."),
+                        },
+                        Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     fn load_external_subtitle(self: &Rc<Self>, subtitle_path: PathBuf) {
@@ -615,7 +675,11 @@ impl PlayerViewInner {
         self.apply_progress(duration, duration);
     }
 
-    fn apply_progress(&self, position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) {
+    fn apply_progress(
+        &self,
+        position: Option<gst::ClockTime>,
+        duration: Option<gst::ClockTime>,
+    ) {
         match duration {
             Some(duration) if duration > gst::ClockTime::ZERO => {
                 let duration_secs = duration.nseconds() as f64 / 1_000_000_000.0;
@@ -781,7 +845,11 @@ fn ui_volume_to_linear(volume: f64) -> f64 {
     clamped * clamped * clamped
 }
 
-fn compute_relative_seek_seconds(current_secs: f64, duration_secs: f64, delta_seconds: f64) -> f64 {
+fn compute_relative_seek_seconds(
+    current_secs: f64,
+    duration_secs: f64,
+    delta_seconds: f64,
+) -> f64 {
     let max_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
         duration_secs
     } else {
@@ -806,7 +874,10 @@ fn format_seconds(total_seconds: u64) -> String {
     format!("{minutes}:{seconds:02}")
 }
 
-fn format_progress(position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) -> String {
+fn format_progress(
+    position: Option<gst::ClockTime>,
+    duration: Option<gst::ClockTime>,
+) -> String {
     match duration {
         Some(duration) if duration > gst::ClockTime::ZERO => {
             let duration_secs = duration.seconds();
