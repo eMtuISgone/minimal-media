@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use gtk::cairo::{Context, Format, ImageSurface};
+use gtk::cairo::{Context, Filter, Format, ImageSurface};
 use gtk::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::glib::SourceId;
 use gtk::prelude::*;
@@ -328,6 +328,8 @@ impl ImageViewerInner {
         drag.connect_drag_end(move |_gesture, _offset_x, _offset_y| {
             if let Some(inner) = weak_end.upgrade() {
                 inner.view.borrow_mut().drag_start_pan = None;
+                // Re-render once with crisp downsampling after interactive pan ends.
+                inner.area.queue_draw();
             }
         });
         self.area.add_controller(drag);
@@ -362,6 +364,15 @@ impl ImageViewerInner {
             -f64::from(image.surface.height()) / 2.0,
         );
         if context.set_source_surface(&image.surface, 0.0, 0.0).is_ok() {
+            // Cairo's default Filter::Good switches to slow CPU box convolution
+            // below 0.75 scale. Use SIMD Bilinear while panning so dragging stays
+            // smooth at every zoom level, then sharpen with Filter::Good on release.
+            let filter = if view.drag_start_pan.is_some() {
+                Filter::Bilinear
+            } else {
+                Filter::Good
+            };
+            context.source().set_filter(filter);
             let _ = context.paint();
         }
         context.restore().ok();
@@ -549,7 +560,8 @@ impl ImageViewerInner {
                 if is_current && !is_stale_foreground {
                     warn!(path = %response.path.display(), %error, "Image decode failed");
                     *self.current_image.borrow_mut() = None;
-                    self.status.set_text(&format!("Could not decode image.\n{error}"));
+                    self.status
+                        .set_text(&format!("Could not decode image.\n{error}"));
                     self.status.set_visible(true);
                     self.area.queue_draw();
                 }

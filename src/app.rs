@@ -19,6 +19,9 @@ use crate::library::{MediaItem, MediaKind, MediaLibrary};
 #[cfg(feature = "playback")]
 use crate::playback::PlayerView;
 
+#[cfg(feature = "trim")]
+use crate::trim::TrimPanel;
+
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
 const FULLSCREEN_CHROME_HIDE_DELAY: Duration = Duration::from_millis(2500);
@@ -37,8 +40,7 @@ pub fn run() -> gtk::glib::ExitCode {
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    let controller_slot: Rc<RefCell<Option<Rc<AppController>>>> =
-        Rc::new(RefCell::new(None));
+    let controller_slot: Rc<RefCell<Option<Rc<AppController>>>> = Rc::new(RefCell::new(None));
 
     application.connect_startup(|_| load_application_css());
 
@@ -103,7 +105,7 @@ struct AppController {
     header_bar: HeaderBar,
     content: gtk::Box,
     viewer: ImageViewer,
-    library: RefCell<Option<MediaLibrary>>,
+    library: Rc<RefCell<Option<MediaLibrary>>>,
     previous_button: Button,
     next_button: Button,
     toolbar: ToolbarButtons,
@@ -111,6 +113,8 @@ struct AppController {
     last_pointer_pos: Cell<Option<(f64, f64)>>,
     #[cfg(feature = "playback")]
     player: PlayerView,
+    #[cfg(feature = "trim")]
+    trim_panel: TrimPanel,
 }
 
 impl AppController {
@@ -128,6 +132,10 @@ impl AppController {
         let zoom_out_button = toolbar_button("−", "Zoom out (−)");
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
         let rotate_button = toolbar_button("Rotate", "Rotate image clockwise");
+        #[cfg(feature = "trim")]
+        let trim_button = toolbar_button("Trim", "Open audio trim editor");
+        #[cfg(feature = "trim")]
+        trim_button.set_sensitive(false);
         let edit_button = toolbar_button("Edit", "Image editing is planned for Phase 3");
         edit_button.set_sensitive(false);
 
@@ -135,6 +143,8 @@ impl AppController {
         header_bar.pack_start(&previous_button);
         header_bar.pack_start(&next_button);
         header_bar.pack_end(&edit_button);
+        #[cfg(feature = "trim")]
+        header_bar.pack_end(&trim_button);
         header_bar.pack_end(&fullscreen_button);
         header_bar.pack_end(&rotate_button);
         header_bar.pack_end(&fit_button);
@@ -147,12 +157,33 @@ impl AppController {
             .vexpand(true)
             .build();
 
+        let library: Rc<RefCell<Option<MediaLibrary>>> = Rc::new(RefCell::new(None));
+
         #[cfg(feature = "playback")]
         let player = PlayerView::new(&viewer.widget());
+
+        #[cfg(feature = "trim")]
+        let trim_panel = {
+            let library_for_export = Rc::clone(&library);
+            let prev_for_export = previous_button.clone();
+            let next_for_export = next_button.clone();
+            TrimPanel::new(player.clone(), move |_saved_path| {
+                let mut lib_ref = library_for_export.borrow_mut();
+                if let Some(lib) = lib_ref.as_mut() {
+                    if let Err(error) = lib.refresh() {
+                        warn!(%error, "Could not refresh media library after trim export");
+                    }
+                    prev_for_export.set_sensitive(lib.can_go_previous());
+                    next_for_export.set_sensitive(lib.can_go_next());
+                }
+            })
+        };
 
         #[cfg(feature = "playback")]
         {
             content.append(player.stack_widget());
+            #[cfg(feature = "trim")]
+            content.append(trim_panel.widget());
             content.append(player.controls_widget());
         }
 
@@ -174,7 +205,7 @@ impl AppController {
             header_bar,
             content,
             viewer,
-            library: RefCell::new(None),
+            library,
             previous_button,
             next_button,
             toolbar: ToolbarButtons {
@@ -184,11 +215,15 @@ impl AppController {
                 zoom_out: zoom_out_button,
                 zoom_in: zoom_in_button,
                 rotate: rotate_button,
+                #[cfg(feature = "trim")]
+                trim: trim_button,
             },
             fullscreen_hide_source: RefCell::new(None),
             last_pointer_pos: Cell::new(None),
             #[cfg(feature = "playback")]
             player,
+            #[cfg(feature = "trim")]
+            trim_panel,
         };
         controller.update_navigation_buttons();
         controller
@@ -250,6 +285,16 @@ impl AppController {
                 controller.viewer.rotate_clockwise();
             }
         });
+
+        #[cfg(feature = "trim")]
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.trim.connect_clicked(move |_| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.toggle_trim_panel();
+                }
+            });
+        }
 
         let weak = Rc::downgrade(self);
         self.window.connect_fullscreened_notify(move |_| {
@@ -343,9 +388,16 @@ impl AppController {
                 return gtk::glib::Propagation::Stop;
             }
 
-            if key == gdk::Key::Escape && controller.is_fullscreen() {
-                controller.exit_fullscreen();
-                return gtk::glib::Propagation::Stop;
+            if key == gdk::Key::Escape {
+                if controller.is_fullscreen() {
+                    controller.exit_fullscreen();
+                    return gtk::glib::Propagation::Stop;
+                }
+                #[cfg(feature = "trim")]
+                if controller.trim_panel.is_open() {
+                    controller.trim_panel.close();
+                    return gtk::glib::Propagation::Stop;
+                }
             }
 
             #[cfg(feature = "playback")]
@@ -398,6 +450,32 @@ impl AppController {
         });
         self.window.add_controller(key_controller);
     }
+
+    #[cfg(feature = "trim")]
+    fn toggle_trim_panel(&self) {
+        if self.trim_panel.is_open() {
+            self.trim_panel.close();
+            return;
+        }
+        let audio_path = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .filter(|item| item.kind == MediaKind::Audio)
+            .map(|item| item.path.clone());
+        if let Some(path) = audio_path {
+            self.trim_panel.open(path);
+        }
+    }
+
+    #[cfg(feature = "trim")]
+    fn close_trim_panel(&self) {
+        self.trim_panel.close();
+    }
+
+    #[cfg(not(feature = "trim"))]
+    fn close_trim_panel(&self) {}
 
     fn is_fullscreen(&self) -> bool {
         gtk::prelude::GtkWindowExt::is_fullscreen(&self.window)
@@ -489,20 +567,25 @@ impl AppController {
     fn open_dialog(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title("Open media").build();
         let weak = Rc::downgrade(self);
-        dialog.open(Some(&self.window), None::<&gio::Cancellable>, move |result| {
-            if let Some(controller) = weak.upgrade() {
-                match result {
-                    Ok(file) => match file.path() {
-                        Some(path) => controller.open_path(path),
-                        None => controller.show_unsupported_location(),
-                    },
-                    Err(error) => info!(%error, "File selection was cancelled or failed"),
+        dialog.open(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(controller) = weak.upgrade() {
+                    match result {
+                        Ok(file) => match file.path() {
+                            Some(path) => controller.open_path(path),
+                            None => controller.show_unsupported_location(),
+                        },
+                        Err(error) => info!(%error, "File selection was cancelled or failed"),
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     fn show_unsupported_location(&self) {
+        self.close_trim_panel();
         self.stop_playback();
         *self.library.borrow_mut() = None;
         self.update_navigation_buttons();
@@ -523,16 +606,17 @@ impl AppController {
                 if let Some(item) = current {
                     self.show_item(item);
                 } else {
+                    self.close_trim_panel();
                     self.stop_playback();
                     self.window.set_title(Some(WINDOW_TITLE));
                     self.show_image_page();
-                    self.viewer.show_message(
-                        "This file type is not in the supported media list.",
-                    );
+                    self.viewer
+                        .show_message("This file type is not in the supported media list.");
                 }
             }
             Err(error) => {
                 warn!(path = %path.display(), %error, "Could not open media path");
+                self.close_trim_panel();
                 self.stop_playback();
                 *self.library.borrow_mut() = None;
                 self.update_navigation_buttons();
@@ -545,12 +629,14 @@ impl AppController {
     }
 
     fn show_item(&self, item: MediaItem) {
+        self.close_trim_panel();
         let title = item
             .path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| WINDOW_TITLE.to_string());
-        self.window.set_title(Some(&format!("{title} — {WINDOW_TITLE}")));
+        self.window
+            .set_title(Some(&format!("{title} — {WINDOW_TITLE}")));
 
         match item.kind {
             MediaKind::Image => {
@@ -575,8 +661,12 @@ impl AppController {
     #[cfg(not(feature = "playback"))]
     fn open_playback_item(&self, item: &MediaItem) {
         self.viewer.show_message(match item.kind {
-            MediaKind::Audio => "Audio playback is disabled in this build (Cargo feature: playback).",
-            MediaKind::Video => "Video playback is disabled in this build (Cargo feature: playback).",
+            MediaKind::Audio => {
+                "Audio playback is disabled in this build (Cargo feature: playback)."
+            }
+            MediaKind::Video => {
+                "Video playback is disabled in this build (Cargo feature: playback)."
+            }
             MediaKind::Image => "",
         });
     }
@@ -600,7 +690,9 @@ impl AppController {
     fn navigate_previous(&self) {
         let item = {
             let mut library = self.library.borrow_mut();
-            library.as_mut().and_then(|library| library.previous_item().cloned())
+            library
+                .as_mut()
+                .and_then(|library| library.previous_item().cloned())
         };
         if let Some(item) = item {
             self.show_item(item);
@@ -610,7 +702,9 @@ impl AppController {
     fn navigate_next(&self) {
         let item = {
             let mut library = self.library.borrow_mut();
-            library.as_mut().and_then(|library| library.next_item().cloned())
+            library
+                .as_mut()
+                .and_then(|library| library.next_item().cloned())
         };
         if let Some(item) = item {
             self.show_item(item);
@@ -623,10 +717,11 @@ impl AppController {
             .as_ref()
             .is_some_and(MediaLibrary::can_go_previous);
         let can_next = library.as_ref().is_some_and(MediaLibrary::can_go_next);
-        let has_image = library
+        let current_kind = library
             .as_ref()
             .and_then(MediaLibrary::current)
-            .is_some_and(|item| item.kind == MediaKind::Image);
+            .map(|item| item.kind);
+        let has_image = current_kind == Some(MediaKind::Image);
 
         self.previous_button.set_sensitive(can_previous);
         self.next_button.set_sensitive(can_next);
@@ -634,6 +729,10 @@ impl AppController {
         self.toolbar.zoom_out.set_sensitive(has_image);
         self.toolbar.zoom_in.set_sensitive(has_image);
         self.toolbar.rotate.set_sensitive(has_image);
+        #[cfg(feature = "trim")]
+        self.toolbar
+            .trim
+            .set_sensitive(current_kind == Some(MediaKind::Audio));
     }
 
     #[cfg(feature = "playback")]
@@ -684,6 +783,8 @@ struct ToolbarButtons {
     zoom_out: Button,
     zoom_in: Button,
     rotate: Button,
+    #[cfg(feature = "trim")]
+    trim: Button,
 }
 
 fn toolbar_button(label: &str, tooltip: &str) -> Button {
