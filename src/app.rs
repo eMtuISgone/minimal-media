@@ -284,6 +284,10 @@ impl AppController {
 
         let weak = Rc::downgrade(self);
         let key_controller = gtk::EventControllerKey::new();
+        // Capture phase ensures application shortcuts take priority over whichever
+        // toolbar button or scale widget last received focus (so Space never
+        // re-triggers Next/Mute/Open and Up/Down never scrub the seek bar).
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_controller.connect_key_pressed(move |_controller, key, _keycode, modifiers| {
             let Some(controller) = weak.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
@@ -294,6 +298,10 @@ impl AppController {
                     || focus.is::<gtk::TextView>()
                     || focus.is::<gtk::SearchEntry>()
             }) {
+                return gtk::glib::Propagation::Proceed;
+            }
+
+            if controller.is_tracks_popover_open() {
                 return gtk::glib::Propagation::Proceed;
             }
 
@@ -378,6 +386,7 @@ impl AppController {
             match key {
                 gdk::Key::Left | gdk::Key::Page_Up => controller.navigate_previous(),
                 gdk::Key::Right | gdk::Key::Page_Down => controller.navigate_next(),
+                gdk::Key::space => {}
                 _ => match key.to_unicode() {
                     Some('+') | Some('=') => controller.viewer.zoom_in(),
                     Some('-') => controller.viewer.zoom_out(),

@@ -163,7 +163,20 @@ impl ImageViewer {
         self.inner.generation.set(generation);
         *self.inner.current_path.borrow_mut() = Some(path.clone());
         *self.inner.full_res_requested_for.borrow_mut() = None;
-        *self.inner.view.borrow_mut() = ViewState::default();
+
+        let pointer_pos = self.inner.view.borrow().pointer_pos;
+        if let Some(previous) = self.inner.current_image.borrow_mut().take() {
+            if previous.path != path
+                && previous.surface.width() <= PREVIEW_MAX_WIDTH
+                && previous.surface.height() <= PREVIEW_MAX_HEIGHT
+            {
+                self.inner.insert_into_cache(previous);
+            }
+        }
+        *self.inner.view.borrow_mut() = ViewState {
+            pointer_pos,
+            ..ViewState::default()
+        };
 
         if let Some(cached) = self.inner.take_from_cache(&path) {
             *self.inner.current_image.borrow_mut() = Some(cached);
@@ -172,7 +185,6 @@ impl ImageViewer {
             return;
         }
 
-        *self.inner.current_image.borrow_mut() = None;
         self.inner.status.set_text("Loading image…");
         self.inner.status.set_visible(true);
         self.inner.area.queue_draw();

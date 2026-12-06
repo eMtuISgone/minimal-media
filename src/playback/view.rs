@@ -263,7 +263,7 @@ impl PlayerViewInner {
             item.kind,
             &self.picture,
             &self.status,
-            self.volume.get(),
+            ui_volume_to_linear(self.volume.get()),
             self.muted.get(),
             move |reason| {
                 if let Some(inner) = weak.upgrade() {
@@ -719,7 +719,7 @@ impl PlayerViewInner {
         self.volume.set(clamped);
         self.volume_scale.set_value(clamped);
         if let Some(session) = self.session.borrow().as_ref() {
-            session.set_volume(clamped);
+            session.set_volume(ui_volume_to_linear(clamped));
         }
         if clamped > 0.0 && self.muted.get() {
             self.set_muted(false);
@@ -774,6 +774,13 @@ fn clamp_volume(volume: f64) -> f64 {
     }
 }
 
+/// Maps UI volume `v` (`0.0..=1.0`) to playbin's linear amplitude with a cubic
+/// curve (`v^3`) per AGENTS.md §5.2 for perceptually smooth loudness steps.
+fn ui_volume_to_linear(volume: f64) -> f64 {
+    let clamped = clamp_volume(volume);
+    clamped * clamped * clamped
+}
+
 fn compute_relative_seek_seconds(current_secs: f64, duration_secs: f64, delta_seconds: f64) -> f64 {
     let max_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
         duration_secs
@@ -823,6 +830,7 @@ fn format_progress(position: Option<gst::ClockTime>, duration: Option<gst::Clock
 mod tests {
     use super::{
         clamp_volume, compute_relative_seek_seconds, format_progress, format_seconds,
+        ui_volume_to_linear,
     };
     use gstreamer as gst;
 
@@ -865,5 +873,15 @@ mod tests {
         assert_eq!(clamp_volume(1.5), 1.0);
         assert_eq!(clamp_volume(-0.2), 0.0);
         assert_eq!(clamp_volume(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn maps_ui_volume_with_cubic_curve() {
+        assert_eq!(ui_volume_to_linear(0.0), 0.0);
+        assert!((ui_volume_to_linear(0.5) - 0.125).abs() < 1e-6);
+        assert_eq!(ui_volume_to_linear(1.0), 1.0);
+        assert_eq!(ui_volume_to_linear(1.5), 1.0);
+        assert_eq!(ui_volume_to_linear(-0.3), 0.0);
+        assert_eq!(ui_volume_to_linear(f64::NAN), 0.0);
     }
 }
