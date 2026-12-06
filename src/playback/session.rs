@@ -581,7 +581,7 @@ fn format_track_label(
     }
 }
 
-fn initialize_gstreamer() -> Result<(), String> {
+pub(crate) fn initialize_gstreamer() -> Result<(), String> {
     let result = GST_INIT.get_or_init(|| {
         info!("Initializing GStreamer lazily for the first audio/video item");
         gst::init().map_err(|error| error.to_string())
