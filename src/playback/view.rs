@@ -6,11 +6,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gstreamer as gst;
+use gtk::gdk;
 use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, FileFilter, Label, MenuButton, Orientation, Popover, Scale, Separator,
+    Button, CheckButton, FileFilter, GestureClick, Label, MenuButton, Orientation, Popover,
+    PropagationPhase, Scale, Separator,
 };
 use tracing::{info, warn};
 
@@ -37,6 +39,9 @@ struct PlayerViewInner {
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
     desired_playing: Cell<bool>,
+    is_scrubbing: Cell<bool>,
+    resume_after_scrub: Cell<bool>,
+    scrub_target_secs: Cell<Option<f64>>,
     chrome_allowed: Cell<bool>,
     known_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
@@ -142,6 +147,9 @@ impl PlayerView {
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
             desired_playing: Cell::new(false),
+            is_scrubbing: Cell::new(false),
+            resume_after_scrub: Cell::new(false),
+            scrub_target_secs: Cell::new(None),
             chrome_allowed: Cell::new(true),
             known_duration: Cell::new(None),
             last_known_position: Cell::new(None),
@@ -156,12 +164,42 @@ impl PlayerView {
             }
         });
 
+        // Observe primary press/release in Capture phase so holding or scrubbing
+        // the seek thumb pauses playback and commits a single clean seek on
+        // release instead of flooding GStreamer with per-pixel FLUSH seeks.
+        let scrub_gesture = GestureClick::new();
+        scrub_gesture.set_button(gdk::BUTTON_PRIMARY);
+        scrub_gesture.set_propagation_phase(PropagationPhase::Capture);
+        let weak_press = Rc::downgrade(&inner);
+        scrub_gesture.connect_pressed(move |_gesture, _n_press, _x, _y| {
+            if let Some(inner) = weak_press.upgrade() {
+                inner.begin_scrub();
+            }
+        });
+        let weak_release = Rc::downgrade(&inner);
+        scrub_gesture.connect_released(move |_gesture, _n_press, _x, _y| {
+            if let Some(inner) = weak_release.upgrade() {
+                inner.end_scrub();
+            }
+        });
+        let weak_stop = Rc::downgrade(&inner);
+        scrub_gesture.connect_stopped(move |_gesture| {
+            if let Some(inner) = weak_stop.upgrade() {
+                inner.end_scrub();
+            }
+        });
+        inner.seek_scale.add_controller(scrub_gesture);
+
         let weak = Rc::downgrade(&inner);
         inner
             .seek_scale
             .connect_change_value(move |_scale, _scroll, value| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.seek_to_seconds(value);
+                    if inner.is_scrubbing.get() {
+                        inner.update_scrub_preview(value);
+                    } else {
+                        inner.seek_to_seconds(value);
+                    }
                 }
                 gtk::glib::Propagation::Proceed
             });
@@ -318,6 +356,75 @@ impl PlayerViewInner {
         }
     }
 
+    fn begin_scrub(&self) {
+        if self.session.borrow().is_none() || !self.seek_scale.is_sensitive() {
+            return;
+        }
+        if self.is_scrubbing.replace(true) {
+            return;
+        }
+
+        let was_playing = self.desired_playing.get();
+        self.resume_after_scrub.set(was_playing);
+        self.scrub_target_secs.set(None);
+        self.stop_progress_timer();
+
+        if was_playing {
+            if let Some(session) = self.session.borrow().as_ref() {
+                if let Err(error) = session.pause() {
+                    warn!(%error, "Could not pause playback while scrubbing");
+                }
+            }
+            self.play_pause_button.set_label("Play");
+        }
+    }
+
+    fn update_scrub_preview(&self, seconds: f64) {
+        let Some(duration) = self.known_duration.get() else {
+            return;
+        };
+        let clamped = clamp_seek_seconds(seconds, duration);
+        self.scrub_target_secs.set(Some(clamped));
+        let target = gst::ClockTime::from_nseconds((clamped * 1_000_000_000.0) as u64);
+        self.time_label
+            .set_text(&format_progress(Some(target), Some(duration)));
+    }
+
+    fn end_scrub(self: &Rc<Self>) {
+        if !self.is_scrubbing.replace(false) {
+            return;
+        }
+
+        let should_resume = self.resume_after_scrub.replace(false);
+        let pending_target = self.scrub_target_secs.take();
+
+        if let Some(target_secs) = pending_target {
+            self.seek_to_seconds(target_secs);
+        }
+
+        if should_resume {
+            let resume_result = self
+                .session
+                .borrow()
+                .as_ref()
+                .map(PlaybackSession::resume);
+            match resume_result {
+                Some(Ok(())) => {
+                    self.desired_playing.set(true);
+                    self.play_pause_button.set_label("Pause");
+                    self.start_progress_timer();
+                }
+                Some(Err(error)) => {
+                    warn!(%error, "Could not resume playback after scrubbing");
+                    self.desired_playing.set(false);
+                    self.play_pause_button.set_label("Play");
+                    self.status.set_text(&error);
+                }
+                None => {}
+            }
+        }
+    }
+
     fn toggle_play_pause(self: &Rc<Self>) {
         let result = self
             .session
@@ -371,6 +478,9 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        self.is_scrubbing.set(false);
+        self.resume_after_scrub.set(false);
+        self.scrub_target_secs.set(None);
         self.desired_playing.set(false);
         self.stop_progress_timer();
         let was_active = self.session.borrow_mut().take().is_some();
@@ -385,6 +495,9 @@ impl PlayerViewInner {
     }
 
     fn handle_bus_stopped(&self, reason: PlaybackStopReason) {
+        self.is_scrubbing.set(false);
+        self.resume_after_scrub.set(false);
+        self.scrub_target_secs.set(None);
         self.desired_playing.set(false);
         self.stop_progress_timer();
         self.play_pause_button.set_label("Play");
@@ -632,7 +745,8 @@ impl PlayerViewInner {
     }
 
     fn on_progress_tick(&self) -> bool {
-        if !self.desired_playing.get() || self.session.borrow().is_none() {
+        if !self.desired_playing.get() || self.is_scrubbing.get() || self.session.borrow().is_none()
+        {
             return false;
         }
         self.sync_progress();
@@ -718,12 +832,7 @@ impl PlayerViewInner {
             }
             self.known_duration.set(Some(duration));
 
-            let max_seconds = duration.nseconds() as f64 / 1_000_000_000.0;
-            let clamped = if seconds.is_finite() {
-                seconds.clamp(0.0, max_seconds)
-            } else {
-                0.0
-            };
+            let clamped = clamp_seek_seconds(seconds, duration);
             let target = gst::ClockTime::from_nseconds((clamped * 1_000_000_000.0) as u64);
             match session.seek(target) {
                 Ok(()) => Ok((target, duration, clamped)),
@@ -738,7 +847,7 @@ impl PlayerViewInner {
                 self.seek_scale.set_value(clamped);
                 self.time_label
                     .set_text(&format_progress(Some(target), Some(duration)));
-                if self.desired_playing.get() {
+                if self.desired_playing.get() && !self.is_scrubbing.get() {
                     self.start_progress_timer();
                 }
             }
@@ -830,6 +939,15 @@ fn control_button(label: &str, tooltip: &str) -> Button {
     button
 }
 
+fn clamp_seek_seconds(seconds: f64, duration: gst::ClockTime) -> f64 {
+    let max_seconds = duration.nseconds() as f64 / 1_000_000_000.0;
+    if seconds.is_finite() {
+        seconds.clamp(0.0, max_seconds)
+    } else {
+        0.0
+    }
+}
+
 fn clamp_volume(volume: f64) -> f64 {
     if volume.is_finite() {
         volume.clamp(0.0, 1.0)
@@ -900,8 +1018,8 @@ fn format_progress(
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_volume, compute_relative_seek_seconds, format_progress, format_seconds,
-        ui_volume_to_linear,
+        clamp_seek_seconds, clamp_volume, compute_relative_seek_seconds, format_progress,
+        format_seconds, ui_volume_to_linear,
     };
     use gstreamer as gst;
 
@@ -928,6 +1046,15 @@ mod tests {
         let pos = Some(gst::ClockTime::from_seconds(200));
         let dur = Some(gst::ClockTime::from_seconds(180));
         assert_eq!(format_progress(pos, dur), "3:00 / 3:00");
+    }
+
+    #[test]
+    fn clamps_seek_seconds_safely() {
+        let dur = gst::ClockTime::from_seconds(120);
+        assert_eq!(clamp_seek_seconds(45.5, dur), 45.5);
+        assert_eq!(clamp_seek_seconds(-5.0, dur), 0.0);
+        assert_eq!(clamp_seek_seconds(999.0, dur), 120.0);
+        assert_eq!(clamp_seek_seconds(f64::NAN, dur), 0.0);
     }
 
     #[test]
