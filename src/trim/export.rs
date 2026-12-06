@@ -629,6 +629,36 @@ fn run_export_pipeline(
                     .and_then(|mut slot| slot.take());
 
                 if let Some(PendingAudioPad { pad, probe_id }) = pending {
+                    // Drain any tags posted during header parsing before linking.
+                    while let Some(tag_msg) = bus.pop_filtered(&[gst::MessageType::Tag]) {
+                        let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
+                    }
+
+                    let sink_pad = tail_entry
+                        .static_pad("sink")
+                        .or_else(|| tail_entry.compatible_pad(&pad, None))
+                        .ok_or_else(|| {
+                            "Export pipeline element has no compatible sink pad.".to_string()
+                        })?;
+
+                    if !request.range.is_full_duration() {
+                        // Drop any pre-seek buffers (including the buffer currently
+                        // held at `probe_id`), premature EOS, and the FLUSH events
+                        // themselves so encoders/muxers/filesink only ever receive
+                        // the post-seek segment and buffers.
+                        install_pre_seek_drop_probe(&sink_pad);
+                    }
+
+                    pad.link(&sink_pad).map_err(|error| {
+                        format!("Could not link audio stream to export pipeline: {error}")
+                    })?;
+
+                    if collected_tags.n_tags() > 0 {
+                        apply_tags_to_tail(&tail_elements, &collected_tags);
+                    }
+
+                    pad.remove_probe(probe_id);
+
                     if !request.range.is_full_duration() {
                         let seek_event = gst::event::Seek::new(
                             1.0,
@@ -646,26 +676,6 @@ fn run_export_pipeline(
                         }
                     }
 
-                    // Drain any tags posted during header parsing/seek before linking.
-                    while let Some(tag_msg) = bus.pop_filtered(&[gst::MessageType::Tag]) {
-                        let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
-                    }
-
-                    let sink_pad = tail_entry
-                        .static_pad("sink")
-                        .or_else(|| tail_entry.compatible_pad(&pad, None))
-                        .ok_or_else(|| {
-                            "Export pipeline element has no compatible sink pad.".to_string()
-                        })?;
-                    pad.link(&sink_pad).map_err(|error| {
-                        format!("Could not link audio stream to export pipeline: {error}")
-                    })?;
-
-                    if collected_tags.n_tags() > 0 {
-                        apply_tags_to_tail(&tail_elements, &collected_tags);
-                    }
-
-                    pad.remove_probe(probe_id);
                     linked = true;
                 }
             }
@@ -676,6 +686,40 @@ fn run_export_pipeline(
     }
 
     Ok(())
+}
+
+/// Drops pre-seek buffers, pre-seek segments, premature EOS, and the FLUSH
+/// pair on `sink_pad` until `FlushStop` arrives, then removes itself so the
+/// post-seek segment and trimmed buffers pass straight into the export tail.
+fn install_pre_seek_drop_probe(sink_pad: &gst::Pad) {
+    let flush_completed = AtomicBool::new(false);
+    let mask = gst::PadProbeType::BUFFER
+        | gst::PadProbeType::BUFFER_LIST
+        | gst::PadProbeType::EVENT_DOWNSTREAM
+        | gst::PadProbeType::EVENT_FLUSH;
+
+    let _ = sink_pad.add_probe(mask, move |_pad, info| {
+        if flush_completed.load(Ordering::Acquire) {
+            return gst::PadProbeReturn::Remove;
+        }
+
+        match &info.data {
+            Some(gst::PadProbeData::Buffer(_)) | Some(gst::PadProbeData::BufferList(_)) => {
+                gst::PadProbeReturn::Drop
+            }
+            Some(gst::PadProbeData::Event(event)) => match event.view() {
+                gst::EventView::FlushStop(..) => {
+                    flush_completed.store(true, Ordering::Release);
+                    gst::PadProbeReturn::Drop
+                }
+                gst::EventView::FlushStart(..)
+                | gst::EventView::Segment(..)
+                | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
+                _ => gst::PadProbeReturn::Ok,
+            },
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
