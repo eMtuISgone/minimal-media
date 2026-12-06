@@ -43,3 +43,35 @@ window.minimal-media label.tracks-section-title {
   font-weight: 600;
   font-size: 0.85em;
 }
+
+window.minimal-media .trim-panel {
+  padding: 10px 14px;
+  border-top: 1px solid #30343d;
+  background-color: #1b1e25;
+}
+
+window.minimal-media .trim-waveform {
+  background-color: #101319;
+  border: 1px solid #30343d;
+  border-radius: 6px;
+}
+
+window.minimal-media label.trim-title {
+  font-weight: 600;
+  color: #e8eaf0;
+}
+
+window.minimal-media label.trim-range-label {
+  color: #b8becb;
+  font-variant-numeric: tabular-nums;
+}
+
+window.minimal-media label.trim-mode-note {
+  color: #9aa3b5;
+  font-size: 0.9em;
+}
+
+window.minimal-media label.trim-status {
+  color: #c7cedc;
+  font-size: 0.9em;
+}
