@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -57,6 +58,37 @@ struct CachedImage {
     is_full_res: bool,
 }
 
+#[derive(Default)]
+struct WorkerQueue {
+    foreground: Option<DecodeRequest>,
+    prefetch: Option<DecodeRequest>,
+    active: bool,
+    closed: bool,
+}
+
+impl WorkerQueue {
+    fn push(&mut self, request: DecodeRequest) {
+        if request.is_prefetch {
+            self.prefetch = Some(request);
+        } else {
+            self.foreground = Some(request);
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.foreground = None;
+        self.prefetch = None;
+    }
+
+    fn pop_next(&mut self) -> Option<DecodeRequest> {
+        self.foreground.take().or_else(|| self.prefetch.take())
+    }
+
+    fn is_busy(&self) -> bool {
+        self.active || self.foreground.is_some() || self.prefetch.is_some()
+    }
+}
+
 struct ViewState {
     zoom: f64,
     pan_x: f64,
@@ -88,9 +120,8 @@ struct ImageViewerInner {
     cache: RefCell<VecDeque<CachedImage>>,
     view: RefCell<ViewState>,
     generation: Cell<u64>,
-    in_flight: Cell<usize>,
     full_res_requested_for: RefCell<Option<PathBuf>>,
-    request_tx: Sender<DecodeRequest>,
+    worker_queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     response_rx: RefCell<Receiver<DecodeResponse>>,
     poll_source: RefCell<Option<SourceId>>,
 }
@@ -120,12 +151,13 @@ impl ImageViewer {
         status.set_wrap(true);
         overlay.add_overlay(&status);
 
-        let (request_tx, request_rx) = mpsc::channel::<DecodeRequest>();
+        let worker_queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&worker_queue);
         let (response_tx, response_rx) = mpsc::channel::<DecodeResponse>();
 
         if let Err(error) = thread::Builder::new()
             .name("image-decode-worker".to_string())
-            .spawn(move || decode_worker(request_rx, response_tx))
+            .spawn(move || decode_worker(worker_shared, response_tx))
         {
             warn!(%error, "Could not spawn image decode worker thread");
         }
@@ -139,9 +171,8 @@ impl ImageViewer {
             cache: RefCell::new(VecDeque::with_capacity(CACHE_CAPACITY)),
             view: RefCell::new(ViewState::default()),
             generation: Cell::new(0),
-            in_flight: Cell::new(0),
             full_res_requested_for: RefCell::new(None),
-            request_tx,
+            worker_queue,
             response_rx: RefCell::new(response_rx),
             poll_source: RefCell::new(None),
         });
@@ -161,6 +192,7 @@ impl ImageViewer {
     pub fn load(&self, path: PathBuf) {
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
+        self.inner.clear_pending_decodes();
         *self.inner.current_path.borrow_mut() = Some(path.clone());
         *self.inner.full_res_requested_for.borrow_mut() = None;
 
@@ -199,9 +231,7 @@ impl ImageViewer {
 
     /// Low-priority prefetch for the immediately next image item.
     pub fn prefetch(&self, path: PathBuf) {
-        if self.inner.current_path.borrow().as_ref() == Some(&path)
-            || self.inner.is_cached(&path)
-        {
+        if self.inner.current_path.borrow().as_ref() == Some(&path) || self.inner.is_cached(&path) {
             return;
         }
 
@@ -243,6 +273,7 @@ impl ImageViewer {
     pub fn show_message(&self, message: &str) {
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
+        self.inner.clear_pending_decodes();
         *self.inner.current_path.borrow_mut() = None;
         *self.inner.current_image.borrow_mut() = None;
         *self.inner.full_res_requested_for.borrow_mut() = None;
@@ -261,11 +292,12 @@ impl Default for ImageViewer {
 impl ImageViewerInner {
     fn install_drawing(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.area.set_draw_func(move |_area, context, width, height| {
-            if let Some(inner) = weak.upgrade() {
-                inner.draw(context, width, height);
-            }
-        });
+        self.area
+            .set_draw_func(move |_area, context, width, height| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.draw(context, width, height);
+                }
+            });
     }
 
     fn install_gestures(self: &Rc<Self>) {
@@ -459,11 +491,21 @@ impl ImageViewerInner {
         }
     }
 
-    fn enqueue_decode(self: &Rc<Self>, request: DecodeRequest) {
-        if self.request_tx.send(request).is_ok() {
-            self.in_flight.set(self.in_flight.get() + 1);
-            self.ensure_poll_timer();
+    fn clear_pending_decodes(&self) {
+        if let Ok(mut queue) = self.worker_queue.0.lock() {
+            queue.clear_pending();
         }
+    }
+
+    fn enqueue_decode(self: &Rc<Self>, request: DecodeRequest) {
+        if let Ok(mut queue) = self.worker_queue.0.lock() {
+            if queue.closed {
+                return;
+            }
+            queue.push(request);
+            self.worker_queue.1.notify_one();
+        }
+        self.ensure_poll_timer();
     }
 
     fn ensure_poll_timer(self: &Rc<Self>) {
@@ -487,21 +529,34 @@ impl ImageViewerInner {
     }
 
     fn drain_responses(&self) -> bool {
+        if !self.drain_available_responses() {
+            return false;
+        }
+
+        let busy = self
+            .worker_queue
+            .0
+            .lock()
+            .map(|queue| queue.is_busy())
+            .unwrap_or(false);
+        if !busy {
+            // Re-drain after observing `active == false`: the worker always sends
+            // its response before clearing `active`, so this guarantees no final
+            // response is left unread when the poll timer stops.
+            let _ = self.drain_available_responses();
+        }
+        busy
+    }
+
+    fn drain_available_responses(&self) -> bool {
         loop {
             let response = match self.response_rx.borrow().try_recv() {
                 Ok(response) => response,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.in_flight.set(0);
-                    return false;
-                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
             };
-
-            self.in_flight.set(self.in_flight.get().saturating_sub(1));
             self.handle_response(response);
         }
-
-        self.in_flight.get() > 0
     }
 
     fn handle_response(&self, response: DecodeResponse) {
@@ -596,21 +651,55 @@ impl Drop for ImageViewerInner {
         if let Some(source_id) = self.poll_source.borrow_mut().take() {
             source_id.remove();
         }
+        if let Ok(mut queue) = self.worker_queue.0.lock() {
+            queue.closed = true;
+            queue.clear_pending();
+            self.worker_queue.1.notify_one();
+        }
     }
 }
 
-fn decode_worker(request_rx: Receiver<DecodeRequest>, response_tx: Sender<DecodeResponse>) {
-    while let Ok(request) = request_rx.recv() {
+fn decode_worker(
+    shared: Arc<(Mutex<WorkerQueue>, Condvar)>,
+    response_tx: Sender<DecodeResponse>,
+) {
+    let (lock, condvar) = &*shared;
+    loop {
+        let request = {
+            let Ok(mut queue) = lock.lock() else {
+                break;
+            };
+            while !queue.closed && queue.foreground.is_none() && queue.prefetch.is_none() {
+                let Ok(guard) = condvar.wait(queue) else {
+                    return;
+                };
+                queue = guard;
+            }
+            if queue.closed {
+                break;
+            }
+            let Some(request) = queue.pop_next() else {
+                continue;
+            };
+            queue.active = true;
+            request
+        };
+
         let result = decode_image(&request);
-        if response_tx
+        let send_ok = response_tx
             .send(DecodeResponse {
                 path: request.path,
                 generation: request.generation,
                 is_prefetch: request.is_prefetch,
                 result,
             })
-            .is_err()
-        {
+            .is_ok();
+
+        if let Ok(mut queue) = lock.lock() {
+            queue.active = false;
+        }
+
+        if !send_ok {
             break;
         }
     }
@@ -639,20 +728,80 @@ fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
     let width = target_pixbuf.width();
     let height = target_pixbuf.height();
     let has_alpha = target_pixbuf.has_alpha();
-    let channels = target_pixbuf.n_channels() as usize;
-    let src_stride = target_pixbuf.rowstride() as usize;
-    let src_pixels = unsafe { target_pixbuf.pixels() };
+    let channels = target_pixbuf.n_channels();
+    let source_stride = target_pixbuf.rowstride();
+    let (pixels, stride) = {
+        // SAFETY: `target_pixbuf` is a fresh worker-local value. No other pixel
+        // slice or reference is retained, and no Pixbuf method is called while
+        // the returned slice is alive. The conversion reads without mutating it.
+        let src_pixels = unsafe { target_pixbuf.pixels() };
+        to_cairo_pixels(src_pixels, width, height, source_stride, channels, has_alpha)?
+    };
 
-    let dst_stride = width * 4;
-    let mut pixels = vec![0u8; (dst_stride * height) as usize];
+    Ok(RawImage {
+        path: request.path.clone(),
+        width,
+        height,
+        stride,
+        pixels,
+        original_width,
+        original_height,
+        is_full_res,
+    })
+}
 
-    for y in 0..height as usize {
-        let src_row = &src_pixels[y * src_stride..y * src_stride + width as usize * channels];
-        let dst_row = &mut pixels[y * dst_stride as usize..(y + 1) * dst_stride as usize];
-        for x in 0..width as usize {
+fn to_cairo_pixels(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    source_stride: i32,
+    channels: i32,
+    has_alpha: bool,
+) -> Result<(Vec<u8>, i32), String> {
+    if width <= 0 || height <= 0 || !(channels == 3 || channels == 4) {
+        return Err("The decoder returned invalid pixel dimensions or channel count.".to_string());
+    }
+
+    let width = usize::try_from(width)
+        .map_err(|_| "The decoder returned an invalid image width.".to_string())?;
+    let height = usize::try_from(height)
+        .map_err(|_| "The decoder returned an invalid image height.".to_string())?;
+    let source_stride = usize::try_from(source_stride)
+        .map_err(|_| "The decoder returned an invalid row stride.".to_string())?;
+    let channels = channels as usize;
+    let source_row_bytes = width
+        .checked_mul(channels)
+        .ok_or_else(|| "Image row is too large.".to_string())?;
+    // GdkPixbuf may omit trailing padding after the final row. Require only
+    // (height - 1) full strides plus the actual pixel bytes in the last row.
+    let source_required = source_stride
+        .checked_mul(height - 1)
+        .and_then(|bytes| bytes.checked_add(source_row_bytes))
+        .ok_or_else(|| "Image pixel buffer is too large.".to_string())?;
+    if source_stride < source_row_bytes || source.len() < source_required {
+        return Err("The decoder returned a truncated pixel buffer.".to_string());
+    }
+
+    let destination_stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "Image row is too large.".to_string())?;
+    let destination_len = destination_stride
+        .checked_mul(height)
+        .ok_or_else(|| "Image pixel buffer is too large.".to_string())?;
+    let mut destination = Vec::new();
+    destination
+        .try_reserve_exact(destination_len)
+        .map_err(|_| "Not enough memory for the decoded image.".to_string())?;
+    destination.resize(destination_len, 0u8);
+
+    let use_alpha = has_alpha && channels == 4;
+    for y in 0..height {
+        let src_row = &source[y * source_stride..y * source_stride + source_row_bytes];
+        let dst_row = &mut destination[y * destination_stride..(y + 1) * destination_stride];
+        for x in 0..width {
             let src = &src_row[x * channels..x * channels + channels];
             let dst = &mut dst_row[x * 4..x * 4 + 4];
-            if has_alpha && channels >= 4 {
+            if use_alpha {
                 let alpha = src[3];
                 dst[0] = premultiply_channel(src[2], alpha);
                 dst[1] = premultiply_channel(src[1], alpha);
@@ -667,16 +816,9 @@ fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
         }
     }
 
-    Ok(RawImage {
-        path: request.path.clone(),
-        width,
-        height,
-        stride: dst_stride,
-        pixels,
-        original_width,
-        original_height,
-        is_full_res,
-    })
+    let destination_stride = i32::try_from(destination_stride)
+        .map_err(|_| "Image row stride exceeds Cairo limits.".to_string())?;
+    Ok((destination, destination_stride))
 }
 
 fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
@@ -751,7 +893,11 @@ fn minimum_zoom_for_fit(fit: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_zoom, minimum_zoom_for_fit};
+    use super::{
+        fit_zoom, minimum_zoom_for_fit, premultiply_channel, to_cairo_pixels, DecodeRequest,
+        WorkerQueue,
+    };
+    use std::path::PathBuf;
 
     #[test]
     fn fit_zoom_keeps_an_image_inside_the_viewport() {
@@ -789,5 +935,61 @@ mod tests {
         assert!((minimum_zoom_for_fit(0.5) - 0.05).abs() < 1e-6);
         assert!((minimum_zoom_for_fit(0.05) - 0.01).abs() < 1e-6);
         assert!((minimum_zoom_for_fit(0.005) - 0.005).abs() < 1e-6);
+    }
+
+    #[test]
+    fn worker_queue_coalesces_requests_and_prioritizes_foreground() {
+        let mut queue = WorkerQueue::default();
+        queue.push(DecodeRequest {
+            path: PathBuf::from("prefetch1.png"),
+            max_size: None,
+            generation: 1,
+            is_prefetch: true,
+        });
+        queue.push(DecodeRequest {
+            path: PathBuf::from("first.png"),
+            max_size: None,
+            generation: 1,
+            is_prefetch: false,
+        });
+        queue.push(DecodeRequest {
+            path: PathBuf::from("latest.png"),
+            max_size: None,
+            generation: 2,
+            is_prefetch: false,
+        });
+
+        let first_popped = queue.pop_next().expect("foreground request first");
+        assert_eq!(first_popped.path, PathBuf::from("latest.png"));
+        let second_popped = queue.pop_next().expect("prefetch request second");
+        assert_eq!(second_popped.path, PathBuf::from("prefetch1.png"));
+        assert!(queue.pop_next().is_none());
+    }
+
+    #[test]
+    fn converts_rgb_and_rgba_pixels_safely_for_cairo() {
+        let (rgb, stride) =
+            to_cairo_pixels(&[10, 20, 30], 1, 1, 3, 3, false).expect("convert rgb");
+        assert_eq!(stride, 4);
+        assert_eq!(rgb, vec![30, 20, 10, 255]);
+
+        let (rgba, stride) =
+            to_cairo_pixels(&[200, 100, 50, 128], 1, 1, 4, 4, true).expect("convert rgba");
+        assert_eq!(stride, 4);
+        assert_eq!(rgba, vec![25, 50, 100, 128]);
+        assert_eq!(premultiply_channel(200, 128), 100);
+    }
+
+    #[test]
+    fn accepts_omitted_last_row_padding_and_rejects_truncated_buffers() {
+        let source = [10, 20, 30, 0, 40, 50, 60];
+        let (pixels, stride) =
+            to_cairo_pixels(&source, 1, 2, 4, 3, false).expect("omitted last-row padding");
+        assert_eq!(stride, 4);
+        assert_eq!(pixels, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+        assert!(to_cairo_pixels(&[10, 20], 1, 1, 3, 3, false).is_err());
+        assert!(to_cairo_pixels(&[10, 20, 30], 0, 1, 3, 3, false).is_err());
+        assert!(to_cairo_pixels(&[10, 20, 30], 1, 1, 3, 2, false).is_err());
     }
 }
