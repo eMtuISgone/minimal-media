@@ -23,6 +23,8 @@ const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const UNKNOWN_PROGRESS_TEXT: &str = "0:00 / --:--";
 const DEFAULT_UNMUTE_VOLUME: f64 = 0.5;
 
+type PlaybackChangeCallback = Box<dyn Fn()>;
+
 struct PlayerViewInner {
     stack: gtk::Stack,
     picture: gtk::Picture,
@@ -38,6 +40,7 @@ struct PlayerViewInner {
     volume_scale: Scale,
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
+    on_playback_change: RefCell<Option<PlaybackChangeCallback>>,
     desired_playing: Cell<bool>,
     is_scrubbing: Cell<bool>,
     resume_after_scrub: Cell<bool>,
@@ -146,6 +149,7 @@ impl PlayerView {
             volume_scale,
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
+            on_playback_change: RefCell::new(None),
             desired_playing: Cell::new(false),
             is_scrubbing: Cell::new(false),
             resume_after_scrub: Cell::new(false),
@@ -241,6 +245,12 @@ impl PlayerView {
         Self { inner }
     }
 
+    /// Registers a listener invoked whenever playback starts, pauses, seeks,
+    /// scrubs, or stops (used by the trim panel to keep its playhead synced).
+    pub fn set_on_playback_change(&self, callback: impl Fn() + 'static) {
+        *self.inner.on_playback_change.borrow_mut() = Some(Box::new(callback));
+    }
+
     pub fn stack_widget(&self) -> &gtk::Stack {
         &self.inner.stack
     }
@@ -254,7 +264,7 @@ impl PlayerView {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.inner.desired_playing.get() && self.is_active()
+        self.inner.desired_playing.get() && !self.inner.is_scrubbing.get() && self.is_active()
     }
 
     pub fn is_popover_open(&self) -> bool {
@@ -299,6 +309,11 @@ impl PlayerView {
     }
 
     pub fn position_ns(&self) -> Option<u64> {
+        if self.inner.is_scrubbing.get() {
+            if let Some(secs) = self.inner.scrub_target_secs.get() {
+                return Some((secs * 1_000_000_000.0) as u64);
+            }
+        }
         self.inner
             .session
             .borrow()
@@ -322,6 +337,12 @@ impl PlayerView {
 }
 
 impl PlayerViewInner {
+    fn notify_playback_change(&self) {
+        if let Some(callback) = self.on_playback_change.borrow().as_ref() {
+            callback();
+        }
+    }
+
     fn open(self: &Rc<Self>, item: &MediaItem) {
         self.stop();
         self.stack.set_visible_child_name("playback");
@@ -357,6 +378,7 @@ impl PlayerViewInner {
                 self.desired_playing.set(true);
                 self.sync_progress();
                 self.start_progress_timer();
+                self.notify_playback_change();
             }
             Err(error) => {
                 warn!(path = %item.path.display(), %error, "Could not start media playback");
@@ -366,6 +388,7 @@ impl PlayerViewInner {
                 self.tracks_button.set_visible(false);
                 self.desired_playing.set(false);
                 self.reset_seek_bar();
+                self.notify_playback_change();
             }
         }
     }
@@ -391,6 +414,7 @@ impl PlayerViewInner {
             }
             self.play_pause_button.set_label("Play");
         }
+        self.notify_playback_change();
     }
 
     fn update_scrub_preview(&self, seconds: f64) {
@@ -402,6 +426,7 @@ impl PlayerViewInner {
         let target = gst::ClockTime::from_nseconds((clamped * 1_000_000_000.0) as u64);
         self.time_label
             .set_text(&format_progress(Some(target), Some(duration)));
+        self.notify_playback_change();
     }
 
     fn end_scrub(self: &Rc<Self>) {
@@ -437,6 +462,7 @@ impl PlayerViewInner {
                 None => {}
             }
         }
+        self.notify_playback_change();
     }
 
     fn toggle_play_pause(self: &Rc<Self>) {
@@ -460,6 +486,7 @@ impl PlayerViewInner {
                 } else {
                     self.stop_progress_timer();
                 }
+                self.notify_playback_change();
             }
             Some(Err(error)) => {
                 warn!(%error, "Could not toggle playback");
@@ -485,6 +512,7 @@ impl PlayerViewInner {
                 self.last_known_position.set(Some(start));
                 self.sync_progress();
                 self.start_progress_timer();
+                self.notify_playback_change();
             }
             Some(Err(error)) => {
                 warn!(%error, "Could not start segment preview");
@@ -509,6 +537,7 @@ impl PlayerViewInner {
         if was_active {
             self.status.set_text("Stopped");
         }
+        self.notify_playback_change();
     }
 
     fn handle_bus_stopped(&self, reason: PlaybackStopReason) {
@@ -523,6 +552,7 @@ impl PlayerViewInner {
             PlaybackStopReason::SegmentDone => self.sync_progress(),
             PlaybackStopReason::Error => self.reset_seek_bar(),
         }
+        self.notify_playback_change();
     }
 
     fn rebuild_tracks_popover(self: &Rc<Self>) {
@@ -867,6 +897,7 @@ impl PlayerViewInner {
                 if self.desired_playing.get() && !self.is_scrubbing.get() {
                     self.start_progress_timer();
                 }
+                self.notify_playback_change();
             }
             Err(error) => {
                 warn!(%error, "Could not seek playback");
