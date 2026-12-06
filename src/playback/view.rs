@@ -28,6 +28,9 @@ type PlaybackChangeCallback = Box<dyn Fn()>;
 struct PlayerViewInner {
     stack: gtk::Stack,
     picture: gtk::Picture,
+    audio_card: gtk::Box,
+    audio_title: Label,
+    audio_duration_label: Label,
     status: Label,
     controls: gtk::Box,
     play_pause_button: Button,
@@ -47,13 +50,14 @@ struct PlayerViewInner {
     scrub_target_secs: Cell<Option<f64>>,
     chrome_allowed: Cell<bool>,
     known_duration: Cell<Option<gst::ClockTime>>,
+    seek_scale_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
     volume: Cell<f64>,
     muted: Cell<bool>,
 }
 
-/// Owns the playback stack page, video picture, status label, bottom control
-/// bar, and active [`PlaybackSession`].
+/// Owns the playback stack page, video picture, audio card, status label,
+/// bottom control bar, and active [`PlaybackSession`].
 #[derive(Clone)]
 pub struct PlayerView {
     inner: Rc<PlayerViewInner>,
@@ -76,10 +80,36 @@ impl PlayerView {
         picture.set_can_shrink(true);
         picture.set_hexpand(true);
         picture.set_vexpand(true);
+
+        let audio_card = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .spacing(6)
+            .build();
+        audio_card.add_css_class("audio-view");
+        audio_card.set_visible(false);
+
+        let audio_title = Label::new(None);
+        audio_title.add_css_class("audio-title");
+        audio_title.set_halign(gtk::Align::Center);
+        audio_title.set_justify(gtk::Justification::Center);
+        audio_title.set_wrap(true);
+
+        let audio_duration_label = Label::new(None);
+        audio_duration_label.add_css_class("audio-duration");
+        audio_duration_label.set_halign(gtk::Align::Center);
+
+        audio_card.append(&audio_title);
+        audio_card.append(&audio_duration_label);
+
         let status = Label::new(Some("Open an audio or video file to test playback."));
         status.set_halign(gtk::Align::Center);
         status.set_wrap(true);
         playback_page.append(&picture);
+        playback_page.append(&audio_card);
         playback_page.append(&status);
         stack.add_named(&playback_page, Some("playback"));
 
@@ -137,6 +167,9 @@ impl PlayerView {
         let inner = Rc::new(PlayerViewInner {
             stack,
             picture,
+            audio_card,
+            audio_title,
+            audio_duration_label,
             status,
             controls,
             play_pause_button,
@@ -156,6 +189,7 @@ impl PlayerView {
             scrub_target_secs: Cell::new(None),
             chrome_allowed: Cell::new(true),
             known_duration: Cell::new(None),
+            seek_scale_duration: Cell::new(None),
             last_known_position: Cell::new(None),
             volume: Cell::new(1.0),
             muted: Cell::new(false),
@@ -352,7 +386,19 @@ impl PlayerViewInner {
         self.tracks_button.set_visible(item.kind == MediaKind::Video);
         self.reset_seek_bar();
 
+        let is_audio = item.kind == MediaKind::Audio;
         self.picture.set_visible(item.kind == MediaKind::Video);
+        self.audio_card.set_visible(is_audio);
+        if is_audio {
+            let file_name = item
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.display().to_string());
+            self.audio_title.set_text(&file_name);
+            self.audio_duration_label.set_text("Audio");
+        }
+
         self.status.set_text(match item.kind {
             MediaKind::Audio => "Starting audio playback…",
             MediaKind::Video => "Starting video playback…",
@@ -530,6 +576,9 @@ impl PlayerViewInner {
         self.stop_progress_timer();
         let was_active = self.session.borrow_mut().take().is_some();
         self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+        self.audio_card.set_visible(false);
+        self.audio_title.set_text("");
+        self.audio_duration_label.set_text("");
         self.play_pause_button.set_label("Play");
         self.play_pause_button.set_sensitive(true);
         self.tracks_button.set_visible(false);
@@ -743,8 +792,9 @@ impl PlayerViewInner {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "subtitle".to_string());
-                self.status.set_text(&format!("Subtitle loaded: {file_name}"));
-                self.rebuild_tracks_popover();
+                self.status
+                    .set_text(&format!("Subtitle loaded: {file_name}"));
+                self.tracks_popover.popdown();
                 if self.desired_playing.get() {
                     self.start_progress_timer();
                 }
@@ -758,6 +808,7 @@ impl PlayerViewInner {
 
     fn reset_seek_bar(&self) {
         self.known_duration.set(None);
+        self.seek_scale_duration.set(None);
         self.last_known_position.set(None);
         self.seek_scale.set_sensitive(false);
         self.seek_scale.set_range(0.0, 1.0);
@@ -847,14 +898,23 @@ impl PlayerViewInner {
                 let position_secs = position.map_or(0.0, |pos| {
                     (pos.nseconds() as f64 / 1_000_000_000.0).clamp(0.0, duration_secs)
                 });
-                self.seek_scale.set_range(0.0, duration_secs);
+                if self.seek_scale_duration.get() != Some(duration) {
+                    self.seek_scale.set_range(0.0, duration_secs);
+                    self.seek_scale_duration.set(Some(duration));
+                    if self.audio_card.is_visible() {
+                        self.audio_duration_label
+                            .set_text(&format!("Duration: {}", format_seconds(duration.seconds())));
+                    }
+                }
                 self.seek_scale.set_value(position_secs);
                 self.seek_scale.set_sensitive(true);
             }
             _ => {
-                self.seek_scale.set_sensitive(false);
-                self.seek_scale.set_range(0.0, 1.0);
-                self.seek_scale.set_value(0.0);
+                if self.seek_scale_duration.take().is_some() || self.seek_scale.is_sensitive() {
+                    self.seek_scale.set_sensitive(false);
+                    self.seek_scale.set_range(0.0, 1.0);
+                    self.seek_scale.set_value(0.0);
+                }
             }
         }
         self.time_label

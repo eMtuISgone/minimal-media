@@ -37,6 +37,17 @@ pub struct MediaTrack {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingSubtitleRestore {
+    position: gst::ClockTime,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingSegmentSeek {
+    start: gst::ClockTime,
+    end: gst::ClockTime,
+}
+
 /// An active playback pipeline and its GLib-main-context bus watch.
 pub struct PlaybackSession {
     pipeline: gst::Element,
@@ -46,6 +57,10 @@ pub struct PlaybackSession {
     finished: Rc<Cell<bool>>,
     /// True while the pipeline has an active segment-preview stop boundary.
     segment_active: Rc<Cell<bool>>,
+    /// Deferred restore applied on `AsyncDone` after loading an external subtitle.
+    pending_subtitle_restore: Rc<Cell<Option<PendingSubtitleRestore>>>,
+    /// Deferred segment seek applied on `AsyncDone` when prerolling from `Null`/`Ready`.
+    pending_segment_seek: Rc<Cell<Option<PendingSegmentSeek>>>,
     external_subtitle: Option<PathBuf>,
 }
 
@@ -111,6 +126,7 @@ impl PlaybackSession {
             kind,
             force_software && playbin_name == "playbin",
             keep_default_flags_requested(),
+            sidecar_subtitle.is_some(),
         )?;
 
         if kind == MediaKind::Video {
@@ -137,6 +153,11 @@ impl PlaybackSession {
         let finished = Rc::new(Cell::new(false));
         let finished_for_bus = Rc::clone(&finished);
         let segment_active = Rc::new(Cell::new(false));
+        let segment_active_for_bus = Rc::clone(&segment_active);
+        let pending_subtitle_restore = Rc::new(Cell::new(None::<PendingSubtitleRestore>));
+        let pending_subtitle_for_bus = Rc::clone(&pending_subtitle_restore);
+        let pending_segment_seek = Rc::new(Cell::new(None::<PendingSegmentSeek>));
+        let pending_segment_for_bus = Rc::clone(&pending_segment_seek);
         // A weak reference avoids a pipeline -> bus -> watch -> pipeline cycle.
         let weak_pipeline = pipeline.downgrade();
         let bus_watch = bus
@@ -151,6 +172,9 @@ impl PlaybackSession {
                             .unwrap_or_default();
                         let message = format!("Playback error: {}{detail}", error.error());
                         warn!(message = %message, "GStreamer playback error");
+                        pending_subtitle_for_bus.set(None);
+                        pending_segment_for_bus.set(None);
+                        segment_active_for_bus.set(false);
                         // Release decoders and sinks right away; a later Play
                         // request starts the pipeline again from NULL.
                         if let Some(pipeline) = weak_pipeline.upgrade() {
@@ -184,6 +208,61 @@ impl PlaybackSession {
                         }
                         status_for_bus.set_text("Preview finished");
                         on_stopped(PlaybackStopReason::SegmentDone);
+                    }
+                    MessageView::AsyncDone(..) => {
+                        if let Some(restore) = pending_subtitle_for_bus.take() {
+                            if let Some(pipeline) = weak_pipeline.upgrade() {
+                                set_text_flag(&pipeline, true);
+                                let count = pipeline.property::<i32>("n-text");
+                                if count > 0 {
+                                    pipeline.set_property("current-text", count - 1);
+                                }
+                                if restore.position > gst::ClockTime::ZERO {
+                                    if let Err(error) = pipeline.seek_simple(
+                                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                                        restore.position,
+                                    ) {
+                                        warn!(
+                                            %error,
+                                            "Could not restore playback position after loading subtitle"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(segment) = pending_segment_for_bus.take() {
+                            if let Some(pipeline) = weak_pipeline.upgrade() {
+                                if let Err(error) = pipeline.seek(
+                                    1.0,
+                                    gst::SeekFlags::FLUSH
+                                        | gst::SeekFlags::ACCURATE
+                                        | gst::SeekFlags::SEGMENT,
+                                    gst::SeekType::Set,
+                                    Some(segment.start),
+                                    gst::SeekType::Set,
+                                    Some(segment.end),
+                                ) {
+                                    warn!(%error, "Could not apply deferred segment seek");
+                                    status_for_bus
+                                        .set_text(&format!("Could not seek preview segment: {error}"));
+                                    on_stopped(PlaybackStopReason::Error);
+                                } else {
+                                    segment_active_for_bus.set(true);
+                                    if let Err(state_error) =
+                                        pipeline.set_state(gst::State::Playing)
+                                    {
+                                        warn!(
+                                            error = ?state_error,
+                                            "Could not start deferred segment preview"
+                                        );
+                                        status_for_bus.set_text(&format!(
+                                            "Could not start segment preview: {state_error:?}"
+                                        ));
+                                        on_stopped(PlaybackStopReason::Error);
+                                    }
+                                }
+                            }
+                        }
                     }
                     MessageView::Warning(warning) => {
                         warn!(
@@ -226,6 +305,8 @@ impl PlaybackSession {
             _bus_watch: bus_watch,
             finished,
             segment_active,
+            pending_subtitle_restore,
+            pending_segment_seek,
             external_subtitle: sidecar_subtitle,
         })
     }
@@ -273,6 +354,7 @@ impl PlaybackSession {
     /// If a segment preview was previously active, clears the stop boundary
     /// so playback continues through the rest of the stream.
     pub fn seek(&self, position: gst::ClockTime) -> Result<(), String> {
+        self.pending_segment_seek.set(None);
         if self.segment_active.replace(false) {
             self.pipeline
                 .seek(
@@ -308,12 +390,18 @@ impl PlaybackSession {
 
         let (_, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
         if matches!(current, gst::State::Null | gst::State::Ready) {
+            // Preroll asynchronously and apply the segment seek on `AsyncDone`
+            // so the GTK main thread never blocks waiting for GStreamer.
+            self.finished.set(false);
+            self.pending_segment_seek
+                .set(Some(PendingSegmentSeek { start, end }));
             self.pipeline
                 .set_state(gst::State::Paused)
                 .map_err(|error| format!("Could not prepare pipeline for preview: {error:?}"))?;
-            let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
+            return Ok(());
         }
 
+        self.pending_segment_seek.set(None);
         self.pipeline
             .seek(
                 1.0,
@@ -371,6 +459,7 @@ impl PlaybackSession {
     pub fn subtitle_tracks(&self) -> Vec<MediaTrack> {
         let count = self.pipeline.property::<i32>("n-text").max(0);
         let current = self.pipeline.property::<i32>("current-text");
+        let text_enabled = is_text_flag_enabled(&self.pipeline);
         let external_name = self
             .external_subtitle
             .as_ref()
@@ -390,57 +479,65 @@ impl PlaybackSession {
                 MediaTrack {
                     index,
                     label: format_track_label(index, tags.as_ref(), fallback_name),
-                    active: current == index,
+                    active: text_enabled && (current == index || (current < 0 && index == 0)),
                 }
             })
             .collect()
     }
 
-    /// Selects a subtitle track (`Some(index)`), or disables subtitles (`None`).
+    /// Selects a subtitle track (`Some(index)`), or disables subtitles (`None`)
+    /// by unsetting playbin's `text` flag.
     pub fn set_subtitle_track(&self, index: Option<i32>) {
-        self.pipeline.set_property("current-text", index.unwrap_or(-1));
+        match index {
+            Some(track_index) => {
+                set_text_flag(&self.pipeline, true);
+                self.pipeline.set_property("current-text", track_index);
+            }
+            None => {
+                set_text_flag(&self.pipeline, false);
+            }
+        }
     }
 
     /// Loads an external subtitle file (`suburi`) and restores the current
-    /// playback position and play/pause state.
+    /// playback position and play/pause state asynchronously on `AsyncDone`.
     pub fn set_external_subtitle(&mut self, subtitle_path: &Path) -> Result<(), String> {
         let was_playing = self.is_playing();
         let saved_position = self.position().unwrap_or(gst::ClockTime::ZERO);
         let sub_uri = gtk::gio::File::for_path(subtitle_path).uri();
 
+        self.pending_segment_seek.set(None);
+        self.segment_active.set(false);
         self.pipeline
             .set_state(gst::State::Ready)
             .map_err(|error| format!("Could not reset pipeline for subtitle: {error:?}"))?;
         self.pipeline.set_property("suburi", sub_uri.as_str());
+        set_text_flag(&self.pipeline, true);
         self.external_subtitle = Some(subtitle_path.to_path_buf());
-        self.segment_active.set(false);
+        self.pending_subtitle_restore
+            .set(Some(PendingSubtitleRestore {
+                position: saved_position,
+            }));
 
         let target_state = if was_playing {
             gst::State::Playing
         } else {
             gst::State::Paused
         };
-        self.pipeline
-            .set_state(target_state)
-            .map_err(|error| format!("Could not resume playback with subtitle: {error:?}"))?;
-
-        let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
-        if saved_position > gst::ClockTime::ZERO {
-            if let Err(error) = self.seek(saved_position) {
-                warn!(%error, "Could not restore playback position after loading subtitle");
-            }
+        if let Err(error) = self.pipeline.set_state(target_state) {
+            self.pending_subtitle_restore.set(None);
+            return Err(format!(
+                "Could not resume playback with subtitle: {error:?}"
+            ));
         }
 
-        let count = self.pipeline.property::<i32>("n-text");
-        if count > 0 {
-            self.pipeline.set_property("current-text", count - 1);
-        }
         Ok(())
     }
 
     /// Toggles between PLAYING and PAUSED. After EOS, or after a playback
     /// error, it starts again from the beginning. Returns the new playing state.
     pub fn toggle_play_pause(&mut self) -> Result<bool, String> {
+        self.pending_segment_seek.set(None);
         if self.finished.get() {
             self.segment_active.set(false);
             self.pipeline
@@ -626,11 +723,36 @@ fn describe_flags(value: &gst::glib::Value) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn is_text_flag_enabled(pipeline: &gst::Element) -> bool {
+    let flags = pipeline.property_value("flags");
+    gst::glib::FlagsClass::with_type(flags.type_())
+        .is_some_and(|class| class.is_set_by_nick(&flags, "text"))
+}
+
+fn set_text_flag(pipeline: &gst::Element, enabled: bool) {
+    let current_flags = pipeline.property_value("flags");
+    let Some(flags_class) = gst::glib::FlagsClass::with_type(current_flags.type_()) else {
+        return;
+    };
+    let Some(builder) = flags_class.builder_with_value(current_flags) else {
+        return;
+    };
+    let builder = if enabled {
+        builder.set_by_nick("text")
+    } else {
+        builder.unset_by_nick("text")
+    };
+    if let Some(flags) = builder.build() {
+        pipeline.set_property_from_value("flags", &flags);
+    }
+}
+
 fn configure_stream_flags(
     pipeline: &gst::Element,
     kind: MediaKind,
     force_software: bool,
     keep_default_flags: bool,
+    enable_text: bool,
 ) -> Result<(), String> {
     let current_flags = pipeline.property_value("flags");
     let flags_class = gst::glib::FlagsClass::with_type(current_flags.type_())
@@ -647,10 +769,12 @@ fn configure_stream_flags(
                 .unset_by_nick("text");
         }
         MediaKind::Video => {
-            builder = builder
-                .set_by_nick("audio")
-                .set_by_nick("video")
-                .set_by_nick("text");
+            builder = builder.set_by_nick("audio").set_by_nick("video");
+            builder = if enable_text {
+                builder.set_by_nick("text")
+            } else {
+                builder.unset_by_nick("text")
+            };
             if !keep_default_flags {
                 // Experiment (M4 v2): playbin enables these two software video
                 // filters by default. Dropping them lowers CPU on the VA path;
@@ -757,16 +881,29 @@ mod tests {
     }
 
     #[test]
-    fn video_flags_enable_text_and_drop_software_filters_by_default() {
+    fn video_flags_drop_software_filters_and_default_text_off() {
         let Some(pipeline) = playbin() else { return };
-        configure_stream_flags(&pipeline, MediaKind::Video, false, false).unwrap();
+        configure_stream_flags(&pipeline, MediaKind::Video, false, false, false).unwrap();
 
         assert!(is_set(&pipeline, "audio"));
         assert!(is_set(&pipeline, "video"));
-        assert!(is_set(&pipeline, "text"));
+        assert!(!is_set(&pipeline, "text"));
         assert!(!is_set(&pipeline, "deinterlace"));
         assert!(!is_set(&pipeline, "soft-colorbalance"));
         assert!(!is_set(&pipeline, "force-sw-decoders"));
+    }
+
+    #[test]
+    fn video_flags_enable_text_when_sidecar_requested_and_toggle_cleanly() {
+        let Some(pipeline) = playbin() else { return };
+        configure_stream_flags(&pipeline, MediaKind::Video, false, false, true).unwrap();
+        assert!(is_text_flag_enabled(&pipeline));
+
+        set_text_flag(&pipeline, false);
+        assert!(!is_text_flag_enabled(&pipeline));
+
+        set_text_flag(&pipeline, true);
+        assert!(is_text_flag_enabled(&pipeline));
     }
 
     #[test]
@@ -775,18 +912,18 @@ mod tests {
         let deinterlace_before = is_set(&pipeline, "deinterlace");
         let colorbalance_before = is_set(&pipeline, "soft-colorbalance");
 
-        configure_stream_flags(&pipeline, MediaKind::Video, false, true).unwrap();
+        configure_stream_flags(&pipeline, MediaKind::Video, false, true, false).unwrap();
 
         assert_eq!(is_set(&pipeline, "deinterlace"), deinterlace_before);
         assert_eq!(is_set(&pipeline, "soft-colorbalance"), colorbalance_before);
         assert!(is_set(&pipeline, "video"));
-        assert!(is_set(&pipeline, "text"));
+        assert!(!is_set(&pipeline, "text"));
     }
 
     #[test]
     fn audio_flags_disable_video_and_software_mode_sets_its_flag() {
         let Some(pipeline) = playbin() else { return };
-        configure_stream_flags(&pipeline, MediaKind::Audio, true, false).unwrap();
+        configure_stream_flags(&pipeline, MediaKind::Audio, true, false, true).unwrap();
 
         assert!(is_set(&pipeline, "audio"));
         assert!(!is_set(&pipeline, "video"));
@@ -797,7 +934,7 @@ mod tests {
     #[test]
     fn images_are_rejected() {
         let Some(pipeline) = playbin() else { return };
-        assert!(configure_stream_flags(&pipeline, MediaKind::Image, false, false).is_err());
+        assert!(configure_stream_flags(&pipeline, MediaKind::Image, false, false, false).is_err());
     }
 
     #[test]
