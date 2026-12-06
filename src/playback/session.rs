@@ -242,6 +242,22 @@ impl PlaybackSession {
         effective == gst::State::Playing
     }
 
+    /// Pauses the pipeline without tearing down decoders or sinks.
+    pub fn pause(&self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::State::Paused)
+            .map(|_| ())
+            .map_err(|error| format!("Could not pause playback: {error:?}"))
+    }
+
+    /// Resumes the pipeline into `PLAYING` state.
+    pub fn resume(&self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map(|_| ())
+            .map_err(|error| format!("Could not resume playback: {error:?}"))
+    }
+
     /// Queries the current stream position, if available.
     pub fn position(&self) -> Option<gst::ClockTime> {
         self.pipeline.query_position::<gst::ClockTime>()
