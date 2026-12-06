@@ -642,11 +642,9 @@ fn run_export_pipeline(
                         })?;
 
                     if !request.range.is_full_duration() {
-                        // Drop any pre-seek buffers (including the buffer currently
-                        // held at `probe_id`), premature EOS, and the FLUSH events
-                        // themselves so encoders/muxers/filesink only ever receive
-                        // the post-seek segment and buffers.
-                        install_pre_seek_drop_probe(&sink_pad);
+                        // Drop pre-seek buffers, premature EOS, and FLUSH events,
+                        // and filter out any stray buffers outside [start_ns, end_ns].
+                        install_trim_range_probe(&sink_pad, request.range);
                     }
 
                     pad.link(&sink_pad).map_err(|error| {
@@ -688,37 +686,57 @@ fn run_export_pipeline(
     Ok(())
 }
 
-/// Drops pre-seek buffers, pre-seek segments, premature EOS, and the FLUSH
-/// pair on `sink_pad` until `FlushStop` arrives, then removes itself so the
-/// post-seek segment and trimmed buffers pass straight into the export tail.
-fn install_pre_seek_drop_probe(sink_pad: &gst::Pad) {
+/// Guards `sink_pad` against pre-seek data and out-of-range frames:
+/// 1. Before `FlushStop`, drops all buffers, pre-seek segments, premature EOS,
+///    and the `FlushStart`/`FlushStop` pair so encoders/muxers/filesink only
+///    receive the post-seek stream.
+/// 2. After `FlushStop`, drops any frame completely outside `[start_ns, end_ns]`
+///    so parsers that emit an extra boundary buffer (such as `wavparse` in
+///    `parsebin`) never leak extra audio into the output.
+fn install_trim_range_probe(sink_pad: &gst::Pad, range: TrimRange) {
     let flush_completed = AtomicBool::new(false);
+    let start_ns = range.start_ns();
+    let end_ns = range.end_ns();
     let mask = gst::PadProbeType::BUFFER
         | gst::PadProbeType::BUFFER_LIST
         | gst::PadProbeType::EVENT_DOWNSTREAM
         | gst::PadProbeType::EVENT_FLUSH;
 
     let _ = sink_pad.add_probe(mask, move |_pad, info| {
-        if flush_completed.load(Ordering::Acquire) {
-            return gst::PadProbeReturn::Remove;
-        }
-
-        match &info.data {
-            Some(gst::PadProbeData::Buffer(_)) | Some(gst::PadProbeData::BufferList(_)) => {
-                gst::PadProbeReturn::Drop
-            }
-            Some(gst::PadProbeData::Event(event)) => match event.view() {
-                gst::EventView::FlushStop(..) => {
-                    flush_completed.store(true, Ordering::Release);
+        if !flush_completed.load(Ordering::Acquire) {
+            return match &info.data {
+                Some(gst::PadProbeData::Buffer(_)) | Some(gst::PadProbeData::BufferList(_)) => {
                     gst::PadProbeReturn::Drop
                 }
-                gst::EventView::FlushStart(..)
-                | gst::EventView::Segment(..)
-                | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
+                Some(gst::PadProbeData::Event(event)) => match event.view() {
+                    gst::EventView::FlushStop(..) => {
+                        flush_completed.store(true, Ordering::Release);
+                        gst::PadProbeReturn::Drop
+                    }
+                    gst::EventView::FlushStart(..)
+                    | gst::EventView::Segment(..)
+                    | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
+                    _ => gst::PadProbeReturn::Ok,
+                },
                 _ => gst::PadProbeReturn::Ok,
-            },
-            _ => gst::PadProbeReturn::Ok,
+            };
         }
+
+        if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
+            if let Some(pts) = buffer.pts() {
+                let pts_ns = pts.nseconds();
+                if pts_ns >= end_ns {
+                    return gst::PadProbeReturn::Drop;
+                }
+                if let Some(dur) = buffer.duration() {
+                    if pts_ns.saturating_add(dur.nseconds()) <= start_ns {
+                        return gst::PadProbeReturn::Drop;
+                    }
+                }
+            }
+        }
+
+        gst::PadProbeReturn::Ok
     });
 }
 
