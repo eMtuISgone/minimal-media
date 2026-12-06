@@ -120,6 +120,23 @@ pub fn default_output_path(source: &Path) -> PathBuf {
     parent.join(file_name)
 }
 
+/// Verifies that `destination` preserves `source`'s extension (ASCII
+/// case-insensitively) when `source` has one, preventing mismatched containers
+/// such as writing MP3 audio into a `.wav` filename.
+pub fn validate_export_extension(source: &Path, destination: &Path) -> Result<(), String> {
+    let Some(source_ext) = source.extension().and_then(|ext| ext.to_str()) else {
+        return Ok(());
+    };
+    let dest_ext = destination.extension().and_then(|ext| ext.to_str());
+    if dest_ext.is_some_and(|ext| ext.eq_ignore_ascii_case(source_ext)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Destination filename must end with .{source_ext} to match the source format."
+        ))
+    }
+}
+
 /// Returns a unique temporary file path in the same directory as `destination`
 /// so the final rename is atomic on the same filesystem.
 pub fn temporary_export_path(destination: &Path) -> Result<PathBuf, String> {
@@ -175,7 +192,7 @@ pub fn format_timestamp_tenths(ns: u64) -> String {
 mod tests {
     use super::{
         commit_temporary_export, default_output_path, format_timestamp_tenths,
-        temporary_export_path, TrimRange, MIN_SELECTION_NS,
+        temporary_export_path, validate_export_extension, TrimRange, MIN_SELECTION_NS,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -273,6 +290,30 @@ mod tests {
     }
 
     #[test]
+    fn validates_matching_and_mismatched_export_extensions() {
+        assert!(validate_export_extension(
+            Path::new("/music/song.mp3"),
+            Path::new("/music/song_trimmed.MP3"),
+        )
+        .is_ok());
+        assert!(validate_export_extension(
+            Path::new("/music/song.mp3"),
+            Path::new("/music/song_trimmed.wav"),
+        )
+        .is_err());
+        assert!(validate_export_extension(
+            Path::new("/music/song.flac"),
+            Path::new("/music/song_trimmed"),
+        )
+        .is_err());
+        assert!(validate_export_extension(
+            Path::new("/music/recording"),
+            Path::new("/music/recording_trimmed"),
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn creates_unique_sibling_temp_paths_and_commits_safely() {
         let dir = TestDir::new();
         let destination = dir.path().join("song_trimmed.flac");
@@ -285,7 +326,10 @@ mod tests {
         fs::write(&temp_a, b"trimmed-audio").expect("write temp file");
         commit_temporary_export(&temp_a, &destination, false).expect("commit export");
         assert!(!temp_a.exists());
-        assert_eq!(fs::read(&destination).expect("read destination"), b"trimmed-audio");
+        assert_eq!(
+            fs::read(&destination).expect("read destination"),
+            b"trimmed-audio"
+        );
     }
 
     #[test]
@@ -302,8 +346,7 @@ mod tests {
         assert!(error.contains("already exists"));
         assert_eq!(fs::read(&destination).expect("original intact"), b"original");
 
-        commit_temporary_export(&temp, &destination, true)
-            .expect("confirmed overwrite succeeds");
+        commit_temporary_export(&temp, &destination, true).expect("confirmed overwrite succeeds");
         assert_eq!(fs::read(&destination).expect("overwritten"), b"replacement");
     }
 

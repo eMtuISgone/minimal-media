@@ -1,6 +1,8 @@
 //! GTK application shell, active media state and image/player integration.
 
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "trim")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -105,7 +107,7 @@ struct AppController {
     header_bar: HeaderBar,
     content: gtk::Box,
     viewer: ImageViewer,
-    library: Rc<RefCell<Option<MediaLibrary>>>,
+    library: RefCell<Option<MediaLibrary>>,
     previous_button: Button,
     next_button: Button,
     toolbar: ToolbarButtons,
@@ -157,27 +159,11 @@ impl AppController {
             .vexpand(true)
             .build();
 
-        let library: Rc<RefCell<Option<MediaLibrary>>> = Rc::new(RefCell::new(None));
-
         #[cfg(feature = "playback")]
         let player = PlayerView::new(&viewer.widget());
 
         #[cfg(feature = "trim")]
-        let trim_panel = {
-            let library_for_export = Rc::clone(&library);
-            let prev_for_export = previous_button.clone();
-            let next_for_export = next_button.clone();
-            TrimPanel::new(player.clone(), move |_saved_path| {
-                let mut lib_ref = library_for_export.borrow_mut();
-                if let Some(lib) = lib_ref.as_mut() {
-                    if let Err(error) = lib.refresh() {
-                        warn!(%error, "Could not refresh media library after trim export");
-                    }
-                    prev_for_export.set_sensitive(lib.can_go_previous());
-                    next_for_export.set_sensitive(lib.can_go_next());
-                }
-            })
-        };
+        let trim_panel = TrimPanel::new(player.clone());
 
         #[cfg(feature = "playback")]
         {
@@ -205,7 +191,7 @@ impl AppController {
             header_bar,
             content,
             viewer,
-            library,
+            library: RefCell::new(None),
             previous_button,
             next_button,
             toolbar: ToolbarButtons {
@@ -292,6 +278,13 @@ impl AppController {
             self.toolbar.trim.connect_clicked(move |_| {
                 if let Some(controller) = weak.upgrade() {
                     controller.toggle_trim_panel();
+                }
+            });
+
+            let weak = Rc::downgrade(self);
+            self.trim_panel.set_on_exported(move |saved_path| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.on_trim_exported(saved_path);
                 }
             });
         }
@@ -470,12 +463,77 @@ impl AppController {
     }
 
     #[cfg(feature = "trim")]
+    fn on_trim_exported(&self, saved_path: &Path) {
+        let reload_item = {
+            let mut lib_ref = self.library.borrow_mut();
+            if let Some(lib) = lib_ref.as_mut() {
+                if let Err(error) = lib.refresh() {
+                    warn!(%error, "Could not refresh media library after trim export");
+                }
+                lib.current()
+                    .filter(|item| paths_match(&item.path, saved_path))
+                    .cloned()
+            } else {
+                None
+            }
+        };
+        self.update_navigation_buttons();
+
+        if let Some(item) = reload_item {
+            info!(
+                path = %item.path.display(),
+                "Reloading overwritten audio file after trim export"
+            );
+            self.show_item(item);
+        }
+    }
+
+    #[cfg(feature = "trim")]
     fn close_trim_panel(&self) {
         self.trim_panel.close();
     }
 
     #[cfg(not(feature = "trim"))]
     fn close_trim_panel(&self) {}
+
+    #[cfg(feature = "trim")]
+    fn set_trim_chrome_visible(&self, visible: bool) {
+        self.trim_panel.set_chrome_visible(visible);
+    }
+
+    #[cfg(not(feature = "trim"))]
+    fn set_trim_chrome_visible(&self, _visible: bool) {}
+
+    #[cfg(feature = "trim")]
+    fn confirm_if_trim_exporting(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
+        if !self.trim_panel.is_exporting() {
+            on_confirmed(self);
+            return;
+        }
+
+        let alert = gtk::AlertDialog::builder()
+            .message("Export in progress")
+            .detail("Switching media will cancel the running audio export.")
+            .modal(true)
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        alert.set_buttons(&["Keep Exporting", "Cancel Export"]);
+
+        let weak = Rc::downgrade(self);
+        alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
+            if matches!(choice, Ok(1)) {
+                if let Some(controller) = weak.upgrade() {
+                    on_confirmed(&controller);
+                }
+            }
+        });
+    }
+
+    #[cfg(not(feature = "trim"))]
+    fn confirm_if_trim_exporting(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
+        on_confirmed(self);
+    }
 
     fn is_fullscreen(&self) -> bool {
         gtk::prelude::GtkWindowExt::is_fullscreen(&self.window)
@@ -529,6 +587,7 @@ impl AppController {
 
     fn set_fullscreen_chrome_visible(&self, visible: bool) {
         self.header_bar.set_visible(visible);
+        self.set_trim_chrome_visible(visible);
         self.set_player_chrome_visible(visible);
         if visible || !self.is_fullscreen() {
             self.content.set_cursor(None);
@@ -565,6 +624,10 @@ impl AppController {
     }
 
     fn open_dialog(self: &Rc<Self>) {
+        self.confirm_if_trim_exporting(|controller| controller.open_dialog_now());
+    }
+
+    fn open_dialog_now(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title("Open media").build();
         let weak = Rc::downgrade(self);
         dialog.open(
@@ -687,7 +750,19 @@ impl AppController {
         (item.kind == MediaKind::Image).then(|| item.path.clone())
     }
 
-    fn navigate_previous(&self) {
+    fn navigate_previous(self: &Rc<Self>) {
+        let can_previous = self
+            .library
+            .borrow()
+            .as_ref()
+            .is_some_and(MediaLibrary::can_go_previous);
+        if !can_previous {
+            return;
+        }
+        self.confirm_if_trim_exporting(|controller| controller.navigate_previous_now());
+    }
+
+    fn navigate_previous_now(&self) {
         let item = {
             let mut library = self.library.borrow_mut();
             library
@@ -699,7 +774,19 @@ impl AppController {
         }
     }
 
-    fn navigate_next(&self) {
+    fn navigate_next(self: &Rc<Self>) {
+        let can_next = self
+            .library
+            .borrow()
+            .as_ref()
+            .is_some_and(MediaLibrary::can_go_next);
+        if !can_next {
+            return;
+        }
+        self.confirm_if_trim_exporting(|controller| controller.navigate_next_now());
+    }
+
+    fn navigate_next_now(&self) {
         let item = {
             let mut library = self.library.borrow_mut();
             library
@@ -792,4 +879,15 @@ fn toolbar_button(label: &str, tooltip: &str) -> Button {
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
     button
+}
+
+#[cfg(feature = "trim")]
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
