@@ -1,0 +1,1089 @@
+//! Table-driven GStreamer audio trim export engine (Fast Cut and Accurate Cut).
+//!
+//! Supported container/codec combinations are defined declaratively in
+//! [`AUDIO_EXPORT_TABLE`]. Unsupported combinations or missing system plugins
+//! report a clear user-facing reason so the UI can disable them cleanly.
+//!
+//! Exports always write to a sibling temporary file and atomically rename into
+//! place only after EOS succeeds and the pipeline has reached `NULL`.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use gstreamer as gst;
+use gst::prelude::*;
+use gtk::gio::prelude::*;
+use tracing::{debug, info, warn};
+
+use super::model::{commit_temporary_export, temporary_export_path, TrimMode, TrimRange};
+
+const BUS_POLL_MS: u64 = 25;
+
+/// Availability status and explanation for one trim mode (`FastCut` / `AccurateCut`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeAvailability {
+    pub supported: bool,
+    pub reason: String,
+}
+
+impl ModeAvailability {
+    fn available(note: &str) -> Self {
+        Self {
+            supported: true,
+            reason: note.to_string(),
+        }
+    }
+
+    fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            supported: false,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Export capabilities for a specific source audio file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatExportCapabilities {
+    pub format_label: &'static str,
+    pub fast_cut: ModeAvailability,
+    pub accurate_cut: ModeAvailability,
+}
+
+impl FormatExportCapabilities {
+    pub fn for_mode(&self, mode: TrimMode) -> &ModeAvailability {
+        match mode {
+            TrimMode::FastCut => &self.fast_cut,
+            TrimMode::AccurateCut => &self.accurate_cut,
+        }
+    }
+
+    pub fn any_supported(&self) -> bool {
+        self.fast_cut.supported || self.accurate_cut.supported
+    }
+}
+
+/// Parameters for a single audio trim export operation.
+#[derive(Debug, Clone)]
+pub struct ExportRequest {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub range: TrimRange,
+    pub mode: TrimMode,
+    pub allow_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ModeSpec {
+    Pipeline {
+        /// Ordered tail element stages before `filesink`. Each inner slice
+        /// lists candidate GStreamer factory names in priority order.
+        stages: &'static [&'static [&'static str]],
+        /// Optional capsfilter placed right before `filesink`.
+        output_caps: Option<&'static str>,
+        /// Required input-side factories checked when probing capability.
+        required_input_factories: &'static [&'static str],
+        note: &'static str,
+    },
+    Unsupported(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AudioExportEntry {
+    extensions: &'static [&'static str],
+    format_label: &'static str,
+    accurate_cut: ModeSpec,
+    fast_cut: ModeSpec,
+}
+
+/// Declarative container/codec export table for supported audio formats.
+const AUDIO_EXPORT_TABLE: &[AudioExportEntry] = &[
+    AudioExportEntry {
+        extensions: &["mp3"],
+        format_label: "MP3",
+        accurate_cut: ModeSpec::Pipeline {
+            stages: &[&["lamemp3enc"], &["id3v2mux", "id3mux"]],
+            output_caps: None,
+            required_input_factories: &["uridecodebin", "audioconvert", "audioresample"],
+            note: "Exact cut (re-encodes MP3 and preserves ID3 tags and cover art).",
+        },
+        fast_cut: ModeSpec::Pipeline {
+            stages: &[&["id3v2mux", "id3mux"]],
+            output_caps: None,
+            required_input_factories: &["filesrc", "parsebin", "mpegaudioparse"],
+            note: "No re-encoding (cuts at MP3 frame boundaries and preserves ID3 tags).",
+        },
+    },
+    AudioExportEntry {
+        extensions: &["flac"],
+        format_label: "FLAC",
+        accurate_cut: ModeSpec::Pipeline {
+            stages: &[&["flacenc"]],
+            output_caps: None,
+            required_input_factories: &["uridecodebin", "audioconvert", "audioresample"],
+            note: "Exact lossless cut (preserves tags and embedded cover art).",
+        },
+        fast_cut: ModeSpec::Unsupported(
+            "Fast Cut is not available for native FLAC; use Accurate Cut (lossless).",
+        ),
+    },
+    AudioExportEntry {
+        extensions: &["wav"],
+        format_label: "WAV",
+        accurate_cut: ModeSpec::Pipeline {
+            stages: &[&["wavenc"]],
+            output_caps: None,
+            required_input_factories: &["uridecodebin", "audioconvert", "audioresample"],
+            note: "Exact uncompressed PCM cut.",
+        },
+        fast_cut: ModeSpec::Pipeline {
+            stages: &[&["wavenc"]],
+            output_caps: None,
+            required_input_factories: &["filesrc", "parsebin", "wavparse"],
+            note: "Direct PCM remux without sample conversion.",
+        },
+    },
+    AudioExportEntry {
+        extensions: &["ogg"],
+        format_label: "Ogg",
+        accurate_cut: ModeSpec::Pipeline {
+            stages: &[&["vorbisenc"], &["oggmux"]],
+            output_caps: None,
+            required_input_factories: &["uridecodebin", "audioconvert", "audioresample"],
+            note: "Exact cut (re-encodes to Ogg Vorbis and preserves tags).",
+        },
+        fast_cut: ModeSpec::Pipeline {
+            stages: &[&["oggmux"]],
+            output_caps: None,
+            required_input_factories: &["filesrc", "parsebin", "oggdemux"],
+            note: "No re-encoding (remuxes Ogg packets at frame boundaries).",
+        },
+    },
+    AudioExportEntry {
+        extensions: &["aac"],
+        format_label: "AAC",
+        accurate_cut: ModeSpec::Pipeline {
+            stages: &[&["avenc_aac", "fdkaacenc", "faac"], &["aacparse"]],
+            output_caps: Some("audio/mpeg,mpegversion=4,stream-format=adts"),
+            required_input_factories: &["uridecodebin", "audioconvert", "audioresample"],
+            note: "Exact cut (re-encodes AAC ADTS stream).",
+        },
+        fast_cut: ModeSpec::Pipeline {
+            stages: &[],
+            output_caps: Some("audio/mpeg,stream-format=adts"),
+            required_input_factories: &["filesrc", "parsebin", "aacparse"],
+            note: "No re-encoding (cuts at AAC ADTS frame boundaries).",
+        },
+    },
+];
+
+/// Probes which trim export modes are supported for `path` given the
+/// declarative table and the GStreamer plugins installed on this machine.
+pub fn probe_audio_export_capabilities(path: &Path) -> FormatExportCapabilities {
+    let Some(entry) = lookup_entry(path) else {
+        let message = "Audio export is not supported for this file format.";
+        return FormatExportCapabilities {
+            format_label: "Unsupported",
+            fast_cut: ModeAvailability::unavailable(message),
+            accurate_cut: ModeAvailability::unavailable(message),
+        };
+    };
+
+    if let Err(error) = crate::playback::initialize_gstreamer() {
+        let message = format!("GStreamer is unavailable: {error}");
+        return FormatExportCapabilities {
+            format_label: entry.format_label,
+            fast_cut: ModeAvailability::unavailable(message.clone()),
+            accurate_cut: ModeAvailability::unavailable(message),
+        };
+    }
+
+    FormatExportCapabilities {
+        format_label: entry.format_label,
+        fast_cut: probe_mode_spec(entry.fast_cut),
+        accurate_cut: probe_mode_spec(entry.accurate_cut),
+    }
+}
+
+fn lookup_entry(path: &Path) -> Option<&'static AudioExportEntry> {
+    let ext = path.extension().and_then(OsStr::to_str)?;
+    AUDIO_EXPORT_TABLE.iter().find(|entry| {
+        entry
+            .extensions
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+    })
+}
+
+fn resolve_factory(candidates: &[&'static str]) -> Option<&'static str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|name| gst::ElementFactory::find(name).is_some())
+}
+
+fn probe_mode_spec(spec: ModeSpec) -> ModeAvailability {
+    match spec {
+        ModeSpec::Unsupported(reason) => ModeAvailability::unavailable(reason),
+        ModeSpec::Pipeline {
+            stages,
+            output_caps,
+            required_input_factories,
+            note,
+        } => {
+            if gst::ElementFactory::find("filesink").is_none() {
+                return ModeAvailability::unavailable("Missing GStreamer element: filesink.");
+            }
+            if output_caps.is_some() && gst::ElementFactory::find("capsfilter").is_none() {
+                return ModeAvailability::unavailable("Missing GStreamer element: capsfilter.");
+            }
+            for &factory in required_input_factories {
+                if gst::ElementFactory::find(factory).is_none() {
+                    return ModeAvailability::unavailable(format!(
+                        "Missing GStreamer plugin element: {factory}."
+                    ));
+                }
+            }
+            for stage in stages {
+                if resolve_factory(stage).is_none() {
+                    return ModeAvailability::unavailable(format!(
+                        "Missing GStreamer plugin element: {}.",
+                        stage.join(" or ")
+                    ));
+                }
+            }
+            ModeAvailability::available(note)
+        }
+    }
+}
+
+/// Cancellable background audio trim export handle.
+///
+/// Dropping this handle cancels the export, tears down its GStreamer pipeline,
+/// and deletes any incomplete temporary file.
+pub struct ExportJob {
+    cancel: Arc<AtomicBool>,
+    progress_bits: Arc<AtomicU64>,
+    result_rx: Receiver<Result<PathBuf, String>>,
+}
+
+impl ExportJob {
+    /// Starts an asynchronous audio export on a single short-lived worker thread.
+    pub fn start(request: ExportRequest) -> Result<Self, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let progress_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let worker_progress = Arc::clone(&progress_bits);
+        let (result_tx, result_rx) = mpsc::channel();
+
+        thread::Builder::new()
+            .name("mm-audio-export".to_string())
+            .spawn(move || {
+                let result = export_audio_sync(&request, &worker_cancel, &worker_progress);
+                let _ = result_tx.send(result);
+            })
+            .map_err(|error| format!("Could not start export worker thread: {error}"))?;
+
+        Ok(Self {
+            cancel,
+            progress_bits,
+            result_rx,
+        })
+    }
+
+    /// Requests cancellation; the worker stops the pipeline and deletes the temp file.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns the latest export progress in `0.0..=1.0`.
+    pub fn progress(&self) -> f64 {
+        f64::from_bits(self.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// Non-blocking completion poll from the GTK main thread.
+    pub fn try_recv(&self) -> Option<Result<PathBuf, String>> {
+        match self.result_rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("Export worker exited unexpectedly.".to_string()))
+            }
+        }
+    }
+}
+
+impl Drop for ExportJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Ensures the export pipeline is always set to `NULL` before dropping.
+struct PipelineGuard(gst::Pipeline);
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.set_state(gst::State::Null) {
+            warn!(error = ?error, "Could not set export pipeline to NULL during teardown");
+        }
+    }
+}
+
+/// Deletes the temporary output file automatically on error or cancellation.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            if let Err(error) = fs::remove_file(&self.path) {
+                warn!(path = %self.path.display(), %error, "Could not remove temporary export file");
+            }
+        }
+    }
+}
+
+struct PendingAudioPad {
+    pad: gst::Pad,
+    probe_id: gst::PadProbeId,
+}
+
+/// Runs a synchronous audio trim export to a sibling temp file, then atomically
+/// renames it into `request.destination` after EOS succeeds.
+pub fn export_audio_sync(
+    request: &ExportRequest,
+    cancel: &AtomicBool,
+    progress_bits: &AtomicU64,
+) -> Result<PathBuf, String> {
+    if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
+        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
+    }
+
+    let entry = lookup_entry(&request.source)
+        .ok_or_else(|| "Audio export is not supported for this file format.".to_string())?;
+    crate::playback::initialize_gstreamer()?;
+
+    let spec = match request.mode {
+        TrimMode::FastCut => entry.fast_cut,
+        TrimMode::AccurateCut => entry.accurate_cut,
+    };
+    let availability = probe_mode_spec(spec);
+    if !availability.supported {
+        return Err(availability.reason);
+    }
+
+    let ModeSpec::Pipeline {
+        stages,
+        output_caps,
+        ..
+    } = spec
+    else {
+        return Err(availability.reason);
+    };
+
+    let temp_path = temporary_export_path(&request.destination)?;
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+
+    info!(
+        source = %request.source.display(),
+        destination = %request.destination.display(),
+        mode = ?request.mode,
+        start_ns = request.range.start_ns(),
+        end_ns = request.range.end_ns(),
+        "Starting audio trim export"
+    );
+
+    run_export_pipeline(
+        request,
+        &temp_path,
+        stages,
+        output_caps,
+        cancel,
+        progress_bits,
+    )?;
+
+    commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
+    temp_guard.disarm();
+    progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
+
+    info!(
+        destination = %request.destination.display(),
+        "Completed audio trim export"
+    );
+    Ok(request.destination.clone())
+}
+
+fn run_export_pipeline(
+    request: &ExportRequest,
+    temp_path: &Path,
+    stages: &[&[&'static str]],
+    output_caps: Option<&str>,
+    cancel: &AtomicBool,
+    progress_bits: &AtomicU64,
+) -> Result<(), String> {
+    let pipeline = gst::Pipeline::with_name("mm-audio-export");
+
+    // Build source / parser front-end.
+    let dynamic_source = match request.mode {
+        TrimMode::AccurateCut => {
+            let uri = gtk::gio::File::for_path(&request.source).uri();
+            let uridecodebin = gst::ElementFactory::make("uridecodebin")
+                .property("uri", uri.as_str())
+                .build()
+                .map_err(|error| format!("Could not create uridecodebin: {error}"))?;
+            pipeline
+                .add(&uridecodebin)
+                .map_err(|error| format!("Could not add uridecodebin to export pipeline: {error}"))?;
+            uridecodebin
+        }
+        TrimMode::FastCut => {
+            let filesrc = gst::ElementFactory::make("filesrc")
+                .property("location", &request.source)
+                .build()
+                .map_err(|error| format!("Could not create filesrc: {error}"))?;
+            let parsebin = gst::ElementFactory::make("parsebin")
+                .build()
+                .map_err(|error| format!("Could not create parsebin: {error}"))?;
+            pipeline
+                .add_many([&filesrc, &parsebin])
+                .map_err(|error| format!("Could not add fast-cut input elements: {error}"))?;
+            filesrc
+                .link(&parsebin)
+                .map_err(|error| format!("Could not link filesrc to parsebin: {error}"))?;
+            parsebin
+        }
+    };
+
+    // Build tail elements: [audioconvert, audioresample,] <stages...>, [capsfilter], filesink.
+    let mut tail_elements: Vec<gst::Element> = Vec::new();
+    if request.mode == TrimMode::AccurateCut {
+        let convert = gst::ElementFactory::make("audioconvert")
+            .build()
+            .map_err(|error| format!("Could not create audioconvert: {error}"))?;
+        let resample = gst::ElementFactory::make("audioresample")
+            .build()
+            .map_err(|error| format!("Could not create audioresample: {error}"))?;
+        tail_elements.push(convert);
+        tail_elements.push(resample);
+    }
+
+    for stage in stages {
+        let factory = resolve_factory(stage).ok_or_else(|| {
+            format!("Missing GStreamer plugin element: {}.", stage.join(" or "))
+        })?;
+        let element = gst::ElementFactory::make(factory)
+            .build()
+            .map_err(|error| format!("Could not create {factory}: {error}"))?;
+        tail_elements.push(element);
+    }
+
+    if let Some(caps_str) = output_caps {
+        let caps = gst::Caps::from_str(caps_str)
+            .map_err(|error| format!("Invalid output caps '{caps_str}': {error}"))?;
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .map_err(|error| format!("Could not create capsfilter: {error}"))?;
+        tail_elements.push(capsfilter);
+    }
+
+    // `async=false` lets the pipeline start without waiting on a blocked tail;
+    // `sync=false` runs export as fast as CPU/IO allows.
+    let filesink = gst::ElementFactory::make("filesink")
+        .property("location", temp_path)
+        .property("sync", false)
+        .property("async", false)
+        .build()
+        .map_err(|error| format!("Could not create filesink: {error}"))?;
+    tail_elements.push(filesink);
+
+    let tail_refs: Vec<&gst::Element> = tail_elements.iter().collect();
+    pipeline
+        .add_many(&tail_refs)
+        .map_err(|error| format!("Could not add export tail elements: {error}"))?;
+    gst::Element::link_many(&tail_refs)
+        .map_err(|error| format!("Could not link export tail elements: {error}"))?;
+
+    let tail_entry = tail_elements
+        .first()
+        .cloned()
+        .ok_or_else(|| "Export pipeline has no output elements.".to_string())?;
+
+    // Block the first discovered audio pad before linking to `tail_entry` so
+    // the worker thread can seek `[start_ns, end_ns]` without ever pushing
+    // pre-trim buffers or FLUSH events into encoders/muxers/filesink.
+    let pending_pad: Arc<Mutex<Option<PendingAudioPad>>> = Arc::new(Mutex::new(None));
+    let audio_seen = Arc::new(AtomicBool::new(false));
+    let pad_blocked = Arc::new(AtomicBool::new(false));
+    let no_audio_stream = Arc::new(AtomicBool::new(false));
+
+    let pending_for_cb = Arc::clone(&pending_pad);
+    let audio_seen_for_cb = Arc::clone(&audio_seen);
+    let pad_blocked_for_cb = Arc::clone(&pad_blocked);
+    dynamic_source.connect_pad_added(move |_src, src_pad| {
+        let is_audio = src_pad
+            .current_caps()
+            .or_else(|| Some(src_pad.query_caps(None)))
+            .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("audio/")))
+            .unwrap_or(false);
+        if !is_audio || audio_seen_for_cb.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let blocked_flag = Arc::clone(&pad_blocked_for_cb);
+        let probe_id = src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
+            blocked_flag.store(true, Ordering::Release);
+            gst::PadProbeReturn::Ok
+        });
+
+        if let Some(probe_id) = probe_id {
+            if let Ok(mut slot) = pending_for_cb.lock() {
+                *slot = Some(PendingAudioPad {
+                    pad: src_pad.clone(),
+                    probe_id,
+                });
+            }
+        }
+    });
+
+    let audio_seen_for_nmp = Arc::clone(&audio_seen);
+    let no_audio_for_nmp = Arc::clone(&no_audio_stream);
+    dynamic_source.connect_no_more_pads(move |_src| {
+        if !audio_seen_for_nmp.load(Ordering::Acquire) {
+            no_audio_for_nmp.store(true, Ordering::Release);
+        }
+    });
+
+    let guard = PipelineGuard(pipeline);
+    let bus = guard
+        .0
+        .bus()
+        .ok_or_else(|| "Export pipeline did not provide a message bus.".to_string())?;
+
+    guard
+        .0
+        .set_state(gst::State::Playing)
+        .map_err(|error| format!("Could not start export pipeline: {error:?}"))?;
+
+    let mut collected_tags = gst::TagList::new();
+    let mut linked = false;
+    let poll_timeout = gst::ClockTime::from_mseconds(BUS_POLL_MS);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            debug!(source = %request.source.display(), "Audio trim export cancelled");
+            return Err("Export cancelled.".to_string());
+        }
+
+        if let Some(message) = bus.timed_pop_filtered(
+            Some(poll_timeout),
+            &[
+                gst::MessageType::Error,
+                gst::MessageType::Eos,
+                gst::MessageType::Tag,
+            ],
+        ) {
+            if let Some(outcome) = handle_bus_message(&message, &mut collected_tags)? {
+                if outcome == BusOutcome::Eos {
+                    break;
+                }
+            }
+            // Drain any additional queued bus messages right away.
+            while let Some(extra) = bus.pop_filtered(&[
+                gst::MessageType::Error,
+                gst::MessageType::Eos,
+                gst::MessageType::Tag,
+            ]) {
+                if let Some(outcome) = handle_bus_message(&extra, &mut collected_tags)? {
+                    if outcome == BusOutcome::Eos {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if !linked {
+            if no_audio_stream.load(Ordering::Acquire) {
+                return Err("No supported audio stream was found in this file.".to_string());
+            }
+
+            if pad_blocked.load(Ordering::Acquire) {
+                let pending = pending_pad
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+
+                if let Some(PendingAudioPad { pad, probe_id }) = pending {
+                    if !request.range.is_full_duration() {
+                        let seek_event = gst::event::Seek::new(
+                            1.0,
+                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                            gst::SeekType::Set,
+                            gst::ClockTime::from_nseconds(request.range.start_ns()),
+                            gst::SeekType::Set,
+                            gst::ClockTime::from_nseconds(request.range.end_ns()),
+                        );
+                        if !pad.send_event(seek_event) {
+                            return Err(
+                                "Could not seek source audio to the selected trim range."
+                                    .to_string(),
+                            );
+                        }
+                    }
+
+                    // Drain any tags posted during header parsing/seek before linking.
+                    while let Some(tag_msg) = bus.pop_filtered(&[gst::MessageType::Tag]) {
+                        let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
+                    }
+
+                    let sink_pad = tail_entry
+                        .static_pad("sink")
+                        .or_else(|| tail_entry.compatible_pad(&pad, None))
+                        .ok_or_else(|| {
+                            "Export pipeline element has no compatible sink pad.".to_string()
+                        })?;
+                    pad.link(&sink_pad).map_err(|error| {
+                        format!("Could not link audio stream to export pipeline: {error}")
+                    })?;
+
+                    if collected_tags.n_tags() > 0 {
+                        apply_tags_to_tail(&tail_elements, &collected_tags);
+                    }
+
+                    pad.remove_probe(probe_id);
+                    linked = true;
+                }
+            }
+        } else if let Some(position) = guard.0.query_position::<gst::ClockTime>() {
+            let fraction = compute_export_progress(position.nseconds(), request.range);
+            progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusOutcome {
+    Eos,
+}
+
+fn handle_bus_message(
+    message: &gst::Message,
+    collected_tags: &mut gst::TagList,
+) -> Result<Option<BusOutcome>, String> {
+    match message.view() {
+        gst::MessageView::Error(error) => {
+            let detail = error
+                .debug()
+                .map(|debug| format!("\n{debug}"))
+                .unwrap_or_default();
+            Err(format!("Export failed: {}{detail}", error.error()))
+        }
+        gst::MessageView::Eos(..) => Ok(Some(BusOutcome::Eos)),
+        gst::MessageView::Tag(tag_msg) => {
+            *collected_tags = collected_tags.merge(&tag_msg.tags(), gst::TagMergeMode::Keep);
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::TagList) {
+    for element in tail_elements {
+        if let Some(setter) = element.dynamic_cast_ref::<gst::TagSetter>() {
+            setter.merge_tags(tags, gst::TagMergeMode::Keep);
+        }
+    }
+}
+
+fn compute_export_progress(position_ns: u64, range: TrimRange) -> f64 {
+    let selected = range.selected_duration_ns();
+    if selected == 0 {
+        return 1.0;
+    }
+    let elapsed = position_ns.saturating_sub(range.start_ns());
+    (elapsed as f64 / selected as f64).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compute_export_progress, export_audio_sync, lookup_entry, probe_audio_export_capabilities,
+        ExportRequest, ModeSpec,
+    };
+    use crate::trim::{TrimMode, TrimRange};
+    use gstreamer as gst;
+    use gst::prelude::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static NEXT_EXPORT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let id = NEXT_EXPORT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "minimal-media-export-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create export test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_test_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
+        let data_bytes = (samples.len() * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * 2;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for &sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(path, bytes).expect("write test wav");
+    }
+
+    fn inspect_audio_file_tags_and_duration(path: &Path) -> Option<(gst::TagList, Option<u64>)> {
+        let uri = gtk::gio::File::for_path(path).uri();
+        let pipeline = gst::Pipeline::with_name("mm-export-inspect");
+        let decode = gst::ElementFactory::make("uridecodebin")
+            .property("uri", uri.as_str())
+            .build()
+            .ok()?;
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .ok()?;
+        pipeline.add_many([&decode, &sink]).ok()?;
+        let sink_weak = sink.downgrade();
+        decode.connect_pad_added(move |_src, pad| {
+            let Some(sink) = sink_weak.upgrade() else {
+                return;
+            };
+            if let Some(sink_pad) = sink.static_pad("sink") {
+                if !sink_pad.is_linked() {
+                    let _ = pad.link(&sink_pad);
+                }
+            }
+        });
+
+        let bus = pipeline.bus()?;
+        pipeline.set_state(gst::State::Playing).ok()?;
+        let mut tags = gst::TagList::new();
+        let mut duration = None;
+        while let Some(msg) = bus.timed_pop_filtered(
+            Some(gst::ClockTime::from_seconds(5)),
+            &[
+                gst::MessageType::Tag,
+                gst::MessageType::Eos,
+                gst::MessageType::Error,
+            ],
+        ) {
+            match msg.view() {
+                gst::MessageView::Tag(t) => {
+                    tags = tags.merge(&t.tags(), gst::TagMergeMode::Keep);
+                    if duration.is_none() {
+                        duration = pipeline
+                            .query_duration::<gst::ClockTime>()
+                            .map(gst::ClockTime::nseconds);
+                    }
+                }
+                gst::MessageView::Eos(..) => {
+                    if duration.is_none() {
+                        duration = pipeline
+                            .query_duration::<gst::ClockTime>()
+                            .map(gst::ClockTime::nseconds);
+                    }
+                    break;
+                }
+                gst::MessageView::Error(..) => break,
+                _ => {}
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        Some((tags, duration))
+    }
+
+    #[test]
+    fn export_table_covers_all_supported_audio_extensions() {
+        for ext in ["mp3", "MP3", "flac", "wav", "ogg", "aac"] {
+            assert!(
+                lookup_entry(Path::new(&format!("sample.{ext}"))).is_some(),
+                "expected table entry for .{ext}"
+            );
+        }
+        assert!(lookup_entry(Path::new("video.mkv")).is_none());
+        assert!(lookup_entry(Path::new("notes.txt")).is_none());
+
+        let flac = lookup_entry(Path::new("song.flac")).expect("flac entry");
+        assert!(matches!(flac.fast_cut, ModeSpec::Unsupported(_)));
+
+        let unsupported = probe_audio_export_capabilities(Path::new("notes.txt"));
+        assert!(!unsupported.any_supported());
+        assert!(!unsupported.fast_cut.reason.is_empty());
+        assert!(!unsupported.accurate_cut.reason.is_empty());
+    }
+
+    #[test]
+    fn computes_export_progress_fraction_safely() {
+        let mut range = TrimRange::new(20_000_000_000).expect("valid range");
+        range.set_start_ns(5_000_000_000);
+        range.set_end_ns(15_000_000_000);
+
+        assert_eq!(compute_export_progress(2_000_000_000, range), 0.0);
+        assert!((compute_export_progress(10_000_000_000, range) - 0.5).abs() < 1e-6);
+        assert_eq!(compute_export_progress(18_000_000_000, range), 1.0);
+    }
+
+    #[test]
+    fn exports_trimmed_wav_in_accurate_and_fast_modes_when_plugins_exist() {
+        if gst::init().is_err() {
+            return;
+        }
+        let dir = TestDir::new();
+        let source = dir.path().join("tone.wav");
+        let caps = probe_audio_export_capabilities(&source);
+        if !caps.accurate_cut.supported || !caps.fast_cut.supported {
+            return;
+        }
+
+        // 1.0 second of 8 kHz mono PCM (16,000 bytes of audio + 44-byte header).
+        let samples: Vec<i16> = (0..8_000)
+            .map(|i| if (i / 10) % 2 == 0 { 12_000 } else { -12_000 })
+            .collect();
+        write_test_wav(&source, 8_000, &samples);
+
+        let mut range = TrimRange::new(1_000_000_000).expect("1s range");
+        range.set_start_ns(250_000_000);
+        range.set_end_ns(750_000_000);
+
+        for (mode, name) in [
+            (TrimMode::AccurateCut, "tone_accurate.wav"),
+            (TrimMode::FastCut, "tone_fast.wav"),
+        ] {
+            let destination = dir.path().join(name);
+            let cancel = AtomicBool::new(false);
+            let progress = AtomicU64::new(0);
+            let request = ExportRequest {
+                source: source.clone(),
+                destination: destination.clone(),
+                range,
+                mode,
+                allow_overwrite: false,
+            };
+
+            export_audio_sync(&request, &cancel, &progress).expect("wav export succeeds");
+            assert!(destination.is_file());
+            let size = fs::metadata(&destination).expect("output metadata").len();
+            // 0.5 s at 8 kHz * 2 bytes = ~8044 bytes; allow small framing variance.
+            assert!(
+                (7_000..=9_500).contains(&size),
+                "unexpected {mode:?} wav output size: {size}"
+            );
+            assert_eq!(f64::from_bits(progress.load(Ordering::Relaxed)), 1.0);
+        }
+    }
+
+    #[test]
+    fn flac_export_preserves_tags_and_cover_art_when_plugins_exist() {
+        if gst::init().is_err() {
+            return;
+        }
+        for factory in [
+            "audiotestsrc",
+            "capsfilter",
+            "flacenc",
+            "filesink",
+            "uridecodebin",
+            "audioconvert",
+            "audioresample",
+            "fakesink",
+        ] {
+            if gst::ElementFactory::find(factory).is_none() {
+                return;
+            }
+        }
+
+        let dir = TestDir::new();
+        let source = dir.path().join("tagged.flac");
+
+        // Build a valid 1x1 PNG in memory via GdkPixbuf (works headless).
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(
+            gtk::gdk_pixbuf::Colorspace::Rgb,
+            false,
+            8,
+            1,
+            1,
+        )
+        .expect("create 1x1 pixbuf");
+        let cover_png = pixbuf
+            .save_to_bufferv("png", &[])
+            .expect("encode 1x1 cover png");
+
+        // Generate a ~1.0 s FLAC file containing Title, Artist, and PNG cover art.
+        let gen_pipeline = gst::Pipeline::with_name("mm-gen-flac");
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("num-buffers", 44i32)
+            .build()
+            .expect("audiotestsrc");
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("rate", 44_100i32)
+            .field("channels", 1i32)
+            .build();
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .expect("capsfilter");
+        let flacenc = gst::ElementFactory::make("flacenc")
+            .build()
+            .expect("flacenc");
+        let sink = gst::ElementFactory::make("filesink")
+            .property("location", &source)
+            .property("sync", false)
+            .build()
+            .expect("filesink");
+
+        gen_pipeline
+            .add_many([&src, &filter, &flacenc, &sink])
+            .expect("add gen elements");
+        gst::Element::link_many([&src, &filter, &flacenc, &sink]).expect("link gen elements");
+
+        let mut cover_buf = gst::Buffer::with_size(cover_png.len()).expect("alloc cover buffer");
+        cover_buf
+            .get_mut()
+            .expect("mutable cover buffer")
+            .copy_from_slice(0, &cover_png)
+            .expect("copy cover png");
+        let cover_caps = gst::Caps::builder("image/png").build();
+        let cover_sample = gst::Sample::builder()
+            .buffer(&cover_buf)
+            .caps(&cover_caps)
+            .build();
+
+        let mut tags = gst::TagList::new();
+        tags.make_mut()
+            .add::<gst::tags::Title>(&"Minimal Media Test", gst::TagMergeMode::Replace);
+        tags.make_mut()
+            .add::<gst::tags::Artist>(&"Tester", gst::TagMergeMode::Replace);
+        tags.make_mut()
+            .add::<gst::tags::Image>(&cover_sample, gst::TagMergeMode::Replace);
+        flacenc
+            .dynamic_cast_ref::<gst::TagSetter>()
+            .expect("flacenc implements TagSetter")
+            .merge_tags(&tags, gst::TagMergeMode::Replace);
+
+        let bus = gen_pipeline.bus().expect("gen bus");
+        gen_pipeline
+            .set_state(gst::State::Playing)
+            .expect("start gen flac");
+        while let Some(msg) = bus.timed_pop_filtered(
+            Some(gst::ClockTime::from_seconds(5)),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        ) {
+            if matches!(
+                msg.view(),
+                gst::MessageView::Eos(..) | gst::MessageView::Error(..)
+            ) {
+                break;
+            }
+        }
+        let _ = gen_pipeline.set_state(gst::State::Null);
+
+        let destination = dir.path().join("tagged_trimmed.flac");
+        let mut range = TrimRange::new(1_000_000_000).expect("1s range");
+        range.set_start_ns(200_000_000);
+        range.set_end_ns(700_000_000);
+
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        export_audio_sync(
+            &ExportRequest {
+                source,
+                destination: destination.clone(),
+                range,
+                mode: TrimMode::AccurateCut,
+                allow_overwrite: false,
+            },
+            &cancel,
+            &progress,
+        )
+        .expect("flac trim export succeeds");
+
+        let (out_tags, out_duration) = inspect_audio_file_tags_and_duration(&destination)
+            .expect("inspect exported flac");
+        assert_eq!(
+            out_tags
+                .get::<gst::tags::Title>()
+                .map(|v| v.get().to_string()),
+            Some("Minimal Media Test".to_string())
+        );
+        assert_eq!(
+            out_tags
+                .get::<gst::tags::Artist>()
+                .map(|v| v.get().to_string()),
+            Some("Tester".to_string())
+        );
+        let out_cover = out_tags
+            .get::<gst::tags::Image>()
+            .expect("cover art image tag survived");
+        let out_cover_sample = out_cover.get();
+        let out_cover_map = out_cover_sample
+            .buffer()
+            .expect("cover buffer")
+            .map_readable()
+            .expect("map cover buffer");
+        assert_eq!(out_cover_map.as_slice(), cover_png.as_slice());
+
+        if let Some(dur_ns) = out_duration {
+            assert!(
+                (350_000_000..=650_000_000).contains(&dur_ns),
+                "expected ~500ms trimmed FLAC duration, got {dur_ns} ns"
+            );
+        }
+    }
+}
