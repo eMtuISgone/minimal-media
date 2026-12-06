@@ -329,3 +329,66 @@ Written after the M4 review; no new feature, no new dependency.
   `cargo check --no-default-features` all passed; interactive image panning,
   video scrubbing, waveform playhead sync, and Fast/Accurate Cut audio export
   verified with minimal resource usage.
+
+## Milestone 6 (retrospective log) — fullscreen, fit scaling, tracks, and Capture shortcuts
+
+Recorded after PR #2 and PR #3 were merged so the decision history stays complete:
+
+- **Fullscreen mode (`src/app.rs`).** Added a Fullscreen header-bar button,
+  `F`/`F11`, double-click, and `Esc` exit with 2.5 s pointer-inactivity chrome
+  and cursor auto-hiding.
+- **Landscape preview fit scaling (`src/image.rs`).** Preview decode renders
+  from `Pixbuf::from_file` downscaled to `2560x1440` and `fit_zoom` allows the
+  preview buffer to fill the viewport up to true 1:1 original resolution
+  (eliminating excessive margins on large images). Retaining full-file decode
+  before downscaling is an intentional maintainer preference for crisp scaling.
+- **Audio & subtitle track selection (`src/playback/`).** Added a `Tracks`
+  popover with audio stream switching, subtitle stream selection, sidecar
+  auto-discovery (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.smi`), and manual
+  external subtitle loading.
+- **Capture-phase shortcuts & cubic volume (PR #3).** Moved window key handling
+  to `PropagationPhase::Capture` so focused buttons/scales cannot hijack `Space`
+  or arrows, mapped UI volume to playbin amplitude with `v^3`, and retained the
+  previous preview surface in the 3-item cache on navigation.
+
+## Post-M7 stabilization — code review bug fixes and hardening (2026-12-06)
+
+Applied directly on `main` per maintainer instruction before starting M8:
+
+- **Coalescing image decode queue & safe pixel conversion (`src/image.rs`).**
+  Replaced the unbounded request `mpsc::channel` with a single-foreground /
+  single-prefetch `WorkerQueue` (`Mutex + Condvar`) so rapid navigation never
+  builds up stale background decodes, and restored checked arithmetic plus
+  `try_reserve_exact` in `to_cairo_pixels` (while intentionally keeping
+  `Pixbuf::from_file` + `scale_simple` to `2560x1440`).
+- **Subtitle `text` flag & non-blocking `AsyncDone` restores (`src/playback/session.rs`).**
+  Unsetting subtitles (`None`) now clears playbin's `text` flag (previously
+  setting `current-text = -1` left playbin in auto-select mode), embedded
+  subtitles default to off unless a sidecar file is found, and external
+  subtitle position/track restoration plus `Null`/`Ready` segment preview
+  preroll now run asynchronously on `MessageView::AsyncDone` instead of
+  blocking the GTK main thread for up to 500 ms.
+- **Audio-only view & seek-range deduplication (`src/playback/view.rs`, `data/style.css`).**
+  Added a centered audio card showing filename and duration during audio
+  playback and avoided redundant `seek_scale.set_range` calls on every 250 ms
+  tick when duration has not changed.
+- **Trim export progress, header preservation, extension guard, and waveform EOF (`src/trim/`, `src/app.rs`).**
+  - Export progress is now measured from accepted buffers in the tail pad probe
+    (using both PTS offset and accumulated duration), preventing stuck 0% bars
+    when muxers reset output timestamps to 0 after seek.
+  - `install_trim_range_probe` now always preserves `gst::BufferFlags::HEADER`
+    buffers and inspects `PadProbeData::BufferList` as well as single buffers.
+  - Added `validate_export_extension` so mismatched extensions (e.g. saving MP3
+    data as `.wav`) are rejected in both the dialog and export engine.
+  - Added `no-more-pads` detection in `src/trim/waveform.rs` so files without
+    an audio stream fail promptly instead of polling indefinitely.
+  - Synced `TrimPanel` visibility with fullscreen chrome hiding, deferred
+    `on_exported` via `idle_add_local_once` to avoid removing an active GLib
+    timer source, reloaded the active audio item automatically if the user
+    overwrites the open source file, and added an `AlertDialog` confirmation
+    before switching media while an export is running.
+- **Verification status.** Changes were pushed without a local Rust/GTK
+  toolchain in the editing environment; target-machine verification (`cargo fmt
+  --check`, `cargo check --all-targets`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test` expecting 61 tests, `cargo check --no-default-features`,
+  and interactive checklist) is pending on the CachyOS/Sway laptop.
