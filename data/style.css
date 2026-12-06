@@ -23,6 +23,21 @@ window.minimal-media label.viewer-status {
   border-radius: 8px;
 }
 
+window.minimal-media .audio-view {
+  padding: 24px;
+}
+
+window.minimal-media label.audio-title {
+  font-size: 1.35em;
+  font-weight: 600;
+  color: #e8eaf0;
+}
+
+window.minimal-media label.audio-duration {
+  color: #9aa3b5;
+  font-variant-numeric: tabular-nums;
+}
+
 window.minimal-media .playback-controls {
   padding: 6px 12px;
   border-top: 1px solid #30343d;
