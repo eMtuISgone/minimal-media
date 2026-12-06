@@ -253,6 +253,10 @@ impl PlayerView {
         self.inner.session.borrow().is_some()
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.inner.desired_playing.get() && self.is_active()
+    }
+
     pub fn is_popover_open(&self) -> bool {
         self.inner.tracks_popover.is_visible()
     }

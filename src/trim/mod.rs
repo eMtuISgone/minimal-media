@@ -2,6 +2,7 @@
 
 mod export;
 mod model;
+mod view;
 mod waveform;
 
 pub use export::{
@@ -12,6 +13,7 @@ pub use model::{
     commit_temporary_export, default_output_path, format_timestamp_tenths, temporary_export_path,
     TrimMode, TrimRange, MIN_SELECTION_NS,
 };
+pub use view::TrimPanel;
 pub use waveform::{
     extract_waveform_sync, WaveformData, WaveformJob, WaveformPeak, DEFAULT_WAVEFORM_BUCKETS,
 };
