@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gtk::gio::prelude::*;
 use gstreamer as gst;
 use gst::prelude::*;
+use gtk::gio::prelude::*;
 use tracing::{info, warn};
 
 use crate::library::MediaKind;
@@ -25,6 +25,7 @@ const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "smi"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStopReason {
     Eos,
+    SegmentDone,
     Error,
 }
 
@@ -43,6 +44,8 @@ pub struct PlaybackSession {
     /// Set by the bus watch when the stream reached EOS. The next
     /// play request then seeks back to the start instead of resuming.
     finished: Rc<Cell<bool>>,
+    /// True while the pipeline has an active segment-preview stop boundary.
+    segment_active: Rc<Cell<bool>>,
     external_subtitle: Option<PathBuf>,
 }
 
@@ -52,8 +55,9 @@ impl PlaybackSession {
     /// This is the only entry point that initializes GStreamer. Image-only
     /// sessions never call this function and therefore never call `gst::init`.
     ///
-    /// `on_stopped` runs on the GTK main thread when the stream ends (EOS) or
-    /// fails, so the caller can bring its controls back to a coherent state.
+    /// `on_stopped` runs on the GTK main thread when the stream ends (EOS),
+    /// reaches a segment preview boundary, or fails, so the caller can bring
+    /// its controls back to a coherent state.
     pub fn open(
         path: &Path,
         kind: MediaKind,
@@ -132,6 +136,7 @@ impl PlaybackSession {
         let status_for_bus = status.clone();
         let finished = Rc::new(Cell::new(false));
         let finished_for_bus = Rc::clone(&finished);
+        let segment_active = Rc::new(Cell::new(false));
         // A weak reference avoids a pipeline -> bus -> watch -> pipeline cycle.
         let weak_pipeline = pipeline.downgrade();
         let bus_watch = bus
@@ -166,6 +171,19 @@ impl PlaybackSession {
                         finished_for_bus.set(true);
                         status_for_bus.set_text("Playback finished");
                         on_stopped(PlaybackStopReason::Eos);
+                    }
+                    MessageView::SegmentDone(..) => {
+                        info!("GStreamer playback reached end of preview segment");
+                        if let Some(pipeline) = weak_pipeline.upgrade() {
+                            if let Err(state_error) = pipeline.set_state(gst::State::Paused) {
+                                warn!(
+                                    error = ?state_error,
+                                    "Could not pause the pipeline after segment preview"
+                                );
+                            }
+                        }
+                        status_for_bus.set_text("Preview finished");
+                        on_stopped(PlaybackStopReason::SegmentDone);
                     }
                     MessageView::Warning(warning) => {
                         warn!(
@@ -207,6 +225,7 @@ impl PlaybackSession {
             pipeline,
             _bus_watch: bus_watch,
             finished,
+            segment_active,
             external_subtitle: sidecar_subtitle,
         })
     }
@@ -234,14 +253,67 @@ impl PlaybackSession {
     }
 
     /// Seeks to the exact `position` with a flushing accurate seek.
+    ///
+    /// If a segment preview was previously active, clears the stop boundary
+    /// so playback continues through the rest of the stream.
     pub fn seek(&self, position: gst::ClockTime) -> Result<(), String> {
-        self.pipeline
-            .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                position,
-            )
-            .map_err(|error| format!("Could not seek playback: {error}"))?;
+        if self.segment_active.replace(false) {
+            self.pipeline
+                .seek(
+                    1.0,
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    Some(position),
+                    gst::SeekType::Set,
+                    Option::<gst::ClockTime>::None,
+                )
+                .map_err(|error| format!("Could not seek playback: {error}"))?;
+        } else {
+            self.pipeline
+                .seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    position,
+                )
+                .map_err(|error| format!("Could not seek playback: {error}"))?;
+        }
         self.finished.set(false);
+        Ok(())
+    }
+
+    /// Plays only the `[start, end]` region using a flushing, accurate segment
+    /// seek. When playback reaches `end`, GStreamer emits `SegmentDone` on the
+    /// bus and the pipeline pauses automatically.
+    pub fn play_segment(
+        &mut self,
+        start: gst::ClockTime,
+        end: gst::ClockTime,
+    ) -> Result<(), String> {
+        validate_segment_bounds(start, end)?;
+
+        let (_, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
+        if matches!(current, gst::State::Null | gst::State::Ready) {
+            self.pipeline
+                .set_state(gst::State::Paused)
+                .map_err(|error| format!("Could not prepare pipeline for preview: {error:?}"))?;
+            let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
+        }
+
+        self.pipeline
+            .seek(
+                1.0,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE | gst::SeekFlags::SEGMENT,
+                gst::SeekType::Set,
+                Some(start),
+                gst::SeekType::Set,
+                Some(end),
+            )
+            .map_err(|error| format!("Could not seek preview segment: {error}"))?;
+
+        self.finished.set(false);
+        self.segment_active.set(true);
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|error| format!("Could not start segment preview: {error:?}"))?;
         Ok(())
     }
 
@@ -325,6 +397,7 @@ impl PlaybackSession {
             .map_err(|error| format!("Could not reset pipeline for subtitle: {error:?}"))?;
         self.pipeline.set_property("suburi", sub_uri.as_str());
         self.external_subtitle = Some(subtitle_path.to_path_buf());
+        self.segment_active.set(false);
 
         let target_state = if was_playing {
             gst::State::Playing
@@ -353,8 +426,16 @@ impl PlaybackSession {
     /// error, it starts again from the beginning. Returns the new playing state.
     pub fn toggle_play_pause(&mut self) -> Result<bool, String> {
         if self.finished.get() {
+            self.segment_active.set(false);
             self.pipeline
-                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::ClockTime::ZERO)
+                .seek(
+                    1.0,
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    Some(gst::ClockTime::ZERO),
+                    gst::SeekType::Set,
+                    Option::<gst::ClockTime>::None,
+                )
                 .map_err(|error| format!("Could not restart playback: {error}"))?;
             self.pipeline
                 .set_state(gst::State::Playing)
@@ -364,6 +445,20 @@ impl PlaybackSession {
         }
 
         let was_playing = self.is_playing();
+        if !was_playing && self.segment_active.replace(false) {
+            let resume_pos = self.position().unwrap_or(gst::ClockTime::ZERO);
+            self.pipeline
+                .seek(
+                    1.0,
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    Some(resume_pos),
+                    gst::SeekType::Set,
+                    Option::<gst::ClockTime>::None,
+                )
+                .map_err(|error| format!("Could not clear preview segment boundary: {error}"))?;
+        }
+
         let next_state = if was_playing {
             gst::State::Paused
         } else {
@@ -386,6 +481,13 @@ impl Drop for PlaybackSession {
             warn!(error = ?error, "Could not set GStreamer pipeline to NULL during teardown");
         }
     }
+}
+
+fn validate_segment_bounds(start: gst::ClockTime, end: gst::ClockTime) -> Result<(), String> {
+    if end <= start {
+        return Err("Preview end position must be after the start position.".to_string());
+    }
+    Ok(())
 }
 
 /// Checks whether `path` has a supported external subtitle extension.
@@ -699,6 +801,15 @@ mod tests {
         let muted = pipeline.property::<bool>("mute");
         assert!((volume - 0.45).abs() < 1e-6);
         assert!(muted);
+    }
+
+    #[test]
+    fn validates_segment_preview_bounds() {
+        let start = gst::ClockTime::from_seconds(5);
+        let end = gst::ClockTime::from_seconds(12);
+        assert!(validate_segment_bounds(start, end).is_ok());
+        assert!(validate_segment_bounds(start, start).is_err());
+        assert!(validate_segment_bounds(end, start).is_err());
     }
 
     #[test]
