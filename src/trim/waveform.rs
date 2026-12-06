@@ -328,8 +328,8 @@ impl PeakReducer {
     }
 
     fn push_s16le_bytes(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in bytes.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(chunk);
             self.push_sample(normalize_i16(sample));
         }
     }
