@@ -1,0 +1,316 @@
+//! Shared trim range model and safe output-path helpers for audio and video.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Minimum allowed span between start and end markers (100 ms).
+pub const MIN_SELECTION_NS: u64 = 100_000_000;
+
+static NEXT_TEMP_EXPORT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Export strategy for trimming media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimMode {
+    /// Parse and remux without re-encoding (cuts at frame/keyframe boundaries).
+    FastCut,
+    /// Decode, re-encode, and mux for exact cut points.
+    AccurateCut,
+}
+
+/// A validated `[start_ns, end_ns]` trim selection within a media duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimRange {
+    duration_ns: u64,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+impl TrimRange {
+    /// Creates a full-duration range for a media item. Returns `None` if
+    /// `duration_ns` is zero.
+    pub fn new(duration_ns: u64) -> Option<Self> {
+        if duration_ns == 0 {
+            return None;
+        }
+        Some(Self {
+            duration_ns,
+            start_ns: 0,
+            end_ns: duration_ns,
+        })
+    }
+
+    pub fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
+
+    pub fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+
+    pub fn end_ns(&self) -> u64 {
+        self.end_ns
+    }
+
+    pub fn selected_duration_ns(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+
+    pub fn is_full_duration(&self) -> bool {
+        self.start_ns == 0 && self.end_ns == self.duration_ns
+    }
+
+    /// Moves the start marker, clamped so at least `MIN_SELECTION_NS` (or the
+    /// full duration for shorter clips) remains before the end marker.
+    pub fn set_start_ns(&mut self, start_ns: u64) {
+        let min_span = MIN_SELECTION_NS.min(self.duration_ns);
+        let max_start = self.end_ns.saturating_sub(min_span);
+        self.start_ns = start_ns.min(max_start);
+    }
+
+    /// Moves the end marker, clamped within `[start + min_span, duration]`.
+    pub fn set_end_ns(&mut self, end_ns: u64) {
+        let min_span = MIN_SELECTION_NS.min(self.duration_ns);
+        let min_end = self.start_ns.saturating_add(min_span).min(self.duration_ns);
+        self.end_ns = end_ns.clamp(min_end, self.duration_ns);
+    }
+
+    /// Resets the selection back to the full media duration.
+    pub fn reset(&mut self) {
+        self.start_ns = 0;
+        self.end_ns = self.duration_ns;
+    }
+
+    pub fn start_fraction(&self) -> f64 {
+        self.start_ns as f64 / self.duration_ns as f64
+    }
+
+    pub fn end_fraction(&self) -> f64 {
+        self.end_ns as f64 / self.duration_ns as f64
+    }
+
+    /// Converts a normalized `0.0..=1.0` timeline fraction into nanoseconds.
+    pub fn position_from_fraction(&self, fraction: f64) -> u64 {
+        let clamped = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ((clamped * self.duration_ns as f64).round() as u64).min(self.duration_ns)
+    }
+}
+
+/// Builds the default non-destructive export path (`original_trimmed.ext`) in
+/// the same directory as `source`.
+pub fn default_output_path(source: &Path) -> PathBuf {
+    let parent = source.parent().unwrap_or(Path::new(""));
+    let stem = source
+        .file_stem()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("trimmed"));
+
+    let mut file_name = stem;
+    file_name.push("_trimmed");
+    if let Some(ext) = source.extension() {
+        file_name.push(".");
+        file_name.push(ext);
+    }
+
+    parent.join(file_name)
+}
+
+/// Returns a unique temporary file path in the same directory as `destination`
+/// so the final rename is atomic on the same filesystem.
+pub fn temporary_export_path(destination: &Path) -> Result<PathBuf, String> {
+    let file_name = destination
+        .file_name()
+        .ok_or_else(|| "Destination path does not contain a filename.".to_string())?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let id = NEXT_TEMP_EXPORT_ID.fetch_add(1, Ordering::Relaxed);
+
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".mm-tmp-{}-{id}", std::process::id()));
+    Ok(parent.join(temp_name))
+}
+
+/// Atomically moves a completed temporary export into `destination`.
+///
+/// Refuses to overwrite an existing file or symlink unless `allow_overwrite`
+/// was explicitly confirmed in the UI.
+pub fn commit_temporary_export(
+    temp_path: &Path,
+    destination: &Path,
+    allow_overwrite: bool,
+) -> Result<(), String> {
+    if !allow_overwrite && fs::symlink_metadata(destination).is_ok() {
+        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
+    }
+    fs::rename(temp_path, destination)
+        .map_err(|error| format!("Could not move trimmed file into place: {error}"))
+}
+
+/// Formats a nanosecond timestamp as `m:ss.d` (or `h:mm:ss.d` for >= 1 hour).
+pub fn format_timestamp_tenths(ns: u64) -> String {
+    let total_tenths = ns / 100_000_000;
+    let tenths = total_tenths % 10;
+    let total_seconds = total_tenths / 10;
+    let seconds = total_seconds % 60;
+    let total_minutes = total_seconds / 60;
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}.{tenths}")
+    } else {
+        format!("{minutes}:{seconds:02}.{tenths}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        commit_temporary_export, default_output_path, format_timestamp_tenths,
+        temporary_export_path, TrimRange, MIN_SELECTION_NS,
+    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let id = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "minimal-media-trim-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create trim test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_zero_duration() {
+        assert_eq!(TrimRange::new(0), None);
+    }
+
+    #[test]
+    fn clamps_start_and_end_with_minimum_selection_span() {
+        let mut range = TrimRange::new(10_000_000_000).expect("valid range");
+        assert!(range.is_full_duration());
+        assert_eq!(range.selected_duration_ns(), 10_000_000_000);
+
+        range.set_start_ns(9_950_000_000);
+        assert_eq!(range.start_ns(), 10_000_000_000 - MIN_SELECTION_NS);
+        assert!(!range.is_full_duration());
+
+        range.set_start_ns(2_000_000_000);
+        range.set_end_ns(2_010_000_000);
+        assert_eq!(range.end_ns(), 2_000_000_000 + MIN_SELECTION_NS);
+
+        range.set_end_ns(25_000_000_000);
+        assert_eq!(range.end_ns(), 10_000_000_000);
+
+        range.reset();
+        assert!(range.is_full_duration());
+    }
+
+    #[test]
+    fn handles_durations_shorter_than_minimum_span() {
+        let mut range = TrimRange::new(50_000_000).expect("short clip");
+        range.set_start_ns(25_000_000);
+        assert_eq!(range.start_ns(), 0);
+        range.set_end_ns(10_000_000);
+        assert_eq!(range.end_ns(), 50_000_000);
+    }
+
+    #[test]
+    fn converts_fractions_and_handles_non_finite_values() {
+        let mut range = TrimRange::new(20_000_000_000).expect("valid range");
+        range.set_start_ns(5_000_000_000);
+        range.set_end_ns(15_000_000_000);
+
+        assert!((range.start_fraction() - 0.25).abs() < 1e-6);
+        assert!((range.end_fraction() - 0.75).abs() < 1e-6);
+        assert_eq!(range.position_from_fraction(0.5), 10_000_000_000);
+        assert_eq!(range.position_from_fraction(-1.0), 0);
+        assert_eq!(range.position_from_fraction(2.0), 20_000_000_000);
+        assert_eq!(range.position_from_fraction(f64::NAN), 0);
+    }
+
+    #[test]
+    fn builds_default_trimmed_output_paths() {
+        assert_eq!(
+            default_output_path(Path::new("/music/song.flac")),
+            PathBuf::from("/music/song_trimmed.flac")
+        );
+        assert_eq!(
+            default_output_path(Path::new("/music/take.01.mp3")),
+            PathBuf::from("/music/take.01_trimmed.mp3")
+        );
+        assert_eq!(
+            default_output_path(Path::new("/music/recording")),
+            PathBuf::from("/music/recording_trimmed")
+        );
+    }
+
+    #[test]
+    fn creates_unique_sibling_temp_paths_and_commits_safely() {
+        let dir = TestDir::new();
+        let destination = dir.path().join("song_trimmed.flac");
+        let temp_a = temporary_export_path(&destination).expect("temp path a");
+        let temp_b = temporary_export_path(&destination).expect("temp path b");
+
+        assert_eq!(temp_a.parent(), Some(dir.path()));
+        assert_ne!(temp_a, temp_b);
+
+        fs::write(&temp_a, b"trimmed-audio").expect("write temp file");
+        commit_temporary_export(&temp_a, &destination, false).expect("commit export");
+        assert!(!temp_a.exists());
+        assert_eq!(fs::read(&destination).expect("read destination"), b"trimmed-audio");
+    }
+
+    #[test]
+    fn refuses_overwrite_without_explicit_confirmation() {
+        let dir = TestDir::new();
+        let destination = dir.path().join("existing.mp3");
+        fs::write(&destination, b"original").expect("write original");
+
+        let temp = temporary_export_path(&destination).expect("temp path");
+        fs::write(&temp, b"replacement").expect("write replacement");
+
+        let error = commit_temporary_export(&temp, &destination, false)
+            .expect_err("must refuse unconfirmed overwrite");
+        assert!(error.contains("already exists"));
+        assert_eq!(fs::read(&destination).expect("original intact"), b"original");
+
+        commit_temporary_export(&temp, &destination, true)
+            .expect("confirmed overwrite succeeds");
+        assert_eq!(fs::read(&destination).expect("overwritten"), b"replacement");
+    }
+
+    #[test]
+    fn formats_timestamps_with_tenths_of_a_second() {
+        assert_eq!(format_timestamp_tenths(0), "0:00.0");
+        assert_eq!(format_timestamp_tenths(65_400_000_000), "1:05.4");
+        assert_eq!(format_timestamp_tenths(3_723_900_000_000), "1:02:03.9");
+    }
+}

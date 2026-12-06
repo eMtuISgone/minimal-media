@@ -271,3 +271,61 @@ Written after the M4 review; no new feature, no new dependency.
   session. During active playback, `Left`/`Right` seek ±10 seconds, while
   `Alt+Left`/`Alt+Right`, `Page Up`/`Page Down`, and the header bar buttons
   navigate previous/next files in the folder.
+
+## Milestone 7 — shared trim model, audio waveform, and table-driven audio export
+
+- **Module structure (`src/trim/`).** Replaced the flat `src/trim.rs`
+  placeholder with `src/trim/{mod.rs,model.rs,waveform.rs,export.rs,view.rs}`
+  behind the `trim` Cargo feature (`trim = ["playback", "dep:gstreamer-app"]`).
+  `--no-default-features` continues to compile with no GStreamer linkage.
+- **Approved dependency.** Added `gstreamer-app = "=0.25.2"` (latest `0.25.x`
+  release matching `gstreamer = "=0.25.4"`) for typed `AppSink` waveform
+  extraction. No extra system packages are required (`gst-plugins-base` already
+  provides `libgstapp`).
+- **Shared trim model (`model.rs`).** `TrimRange`, `TrimMode` (`FastCut` /
+  `AccurateCut`), `default_output_path` (`original_trimmed.ext`), sibling
+  `temporary_export_path`, and `commit_temporary_export` (atomic rename with
+  explicit overwrite guard) are shared between audio trim (M7) and upcoming
+  video trim (M8).
+- **Segment preview (`playback/session.rs`, `playback/view.rs`).** Added
+  `PlaybackSession::play_segment(start, end)` using
+  `SeekFlags::FLUSH | ACCURATE | SEGMENT` and `MessageView::SegmentDone`
+  handling. Subsequent normal seeks or play/pause clear the segment stop
+  boundary so regular playback is never trapped at the preview end.
+- **Streaming waveform (`waveform.rs`).** Runs a dedicated short-lived
+  `uridecodebin -> audioconvert -> audioresample -> appsink` (`sync=false`,
+  mono 4 kHz `S16LE`) pipeline only when the trim panel opens. `PeakReducer`
+  folds samples directly into bounded `(min, max)` buckets (default 600 peaks)
+  without retaining decoded PCM in RAM; `PipelineGuard` guarantees `NULL`
+  teardown on completion, error, or cancellation.
+- **Table-driven export (`export.rs`).** `AUDIO_EXPORT_TABLE` defines Fast Cut
+  and Accurate Cut pipelines for `mp3`, `flac`, `wav`, `ogg`, and `aac`.
+  `probe_audio_export_capabilities` inspects installed GStreamer factories so
+  unavailable modes (such as Fast Cut for native FLAC or missing encoder
+  plugins) disable cleanly with an explanation. A pad probe on the export tail
+  drops pre-seek buffers, `FlushStart`/`FlushStop`, and out-of-range boundary
+  frames; collected `TagList` metadata (including embedded cover art) is
+  forwarded to `gst::TagSetter` elements; temp files are deleted on cancel or
+  failure and atomically renamed only after EOS.
+- **Interactive UI (`view.rs`, `app.rs`, `data/style.css`).** Added a
+  collapsible `TrimPanel` above the bottom controls with Cairo waveform
+  rendering, draggable Start/End handles, live playhead synced via
+  `PlayerView::set_on_playback_change`, `Preview Selection`, `Reset`, mode
+  toggles, `Export…` with overwrite confirmation `AlertDialog`, progress bar,
+  and `Cancel`. All workers and timers stop when closed or paused.
+- **Interactive fixes folded into M7.**
+  - `src/image.rs`: switched Cairo source filter to `Filter::Bilinear` during
+    interactive drag panning and back to `Filter::Good` on drag release,
+    eliminating CPU box-convolution lag when panning zoomed-out images below
+    0.75 scale.
+  - `src/playback/view.rs`: replaced `GestureClick` on `seek_scale` with
+    `EventControllerLegacy` in Capture phase so `GtkRange` does not cancel
+    scrub-pause; holding/scrubbing the seek bar now cleanly pauses playback and
+    commits a single accurate seek on release.
+- **Target-machine validation (CachyOS/Sway, 2026-12-06).** Confirmed by user:
+  `cargo fmt --check`, `cargo check --all-targets`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test` (55/55, including
+  WAV Fast/Accurate Cut and FLAC tag + cover-art preservation tests), and
+  `cargo check --no-default-features` all passed; interactive image panning,
+  video scrubbing, waveform playhead sync, and Fast/Accurate Cut audio export
+  verified with minimal resource usage.
