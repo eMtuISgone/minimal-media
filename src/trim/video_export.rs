@@ -689,11 +689,11 @@ fn run_video_fast_cut_pipeline(
                     apply_tags_to_tail(std::slice::from_ref(&muxer), &collected_tags);
                 }
 
-                video_pending.pad.remove_probe(video_pending.probe_id);
-                if let Some(audio_pending) = linked_audio {
-                    audio_pending.pad.remove_probe(audio_pending.probe_id);
-                }
-
+                // For Fast Cut, keep the source pads blocked while sending the
+                // flushing keyframe seek so `parsebin`'s demuxer flushes the
+                // pre-seek queues and delivers a fresh post-seek `Segment`
+                // event downstream before any post-seek buffers flow into the
+                // queues/muxer.
                 if filter_pre_seek {
                     let seek_event = gst::event::Seek::new(
                         1.0,
@@ -711,6 +711,11 @@ fn run_video_fast_cut_pipeline(
                                 .to_string(),
                         );
                     }
+                }
+
+                video_pending.pad.remove_probe(video_pending.probe_id);
+                if let Some(audio_pending) = linked_audio {
+                    audio_pending.pad.remove_probe(audio_pending.probe_id);
                 }
 
                 linked = true;
@@ -826,9 +831,10 @@ fn attach_fast_cut_queue(
 }
 
 /// Guards the Fast Cut video stream: drops pre-seek data until `FlushStop`,
-/// skips any stray non-keyframe delta frames before the first keyframe,
-/// preserves `HEADER` buffers, respects B-frame DTS at `end_ns`, and records
-/// exact `[actual_start_ns, actual_end_ns]` bounds.
+/// lets the post-seek `Segment` event reach the queue/muxer, skips any stray
+/// non-keyframe delta frames before the first keyframe, preserves `HEADER`
+/// buffers, respects B-frame DTS at `end_ns`, and records exact
+/// `[actual_start_ns, actual_end_ns]` bounds.
 fn install_fast_cut_video_probe(
     sink_pad: &gst::Pad,
     range: TrimRange,
