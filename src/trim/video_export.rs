@@ -708,9 +708,10 @@ fn run_video_fast_cut_pipeline(
                         gst::SeekType::Set,
                         gst::ClockTime::from_nseconds(request.range.end_ns()),
                     );
-                    if !guard.0.send_event(seek_event.clone())
-                        && !video_pending.pad.send_event(seek_event)
-                    {
+                    // Issue a single upstream seek on the video source pad so
+                    // `parsebin`'s demuxer seeks the container once instead of
+                    // racing duplicate flushes across video and audio branches.
+                    if !video_pending.pad.send_event(seek_event) {
                         return Err(
                             "Could not seek source video for Fast Cut (try Accurate Cut)."
                                 .to_string(),
@@ -797,8 +798,9 @@ fn connect_av_discovery(
     });
 }
 
-/// Inserts a `queue` linked to the exact compatible request pad (`video_%u` /
-/// `audio_%u`) on `muxer` based on `source_pad`'s negotiated stream caps.
+/// Inserts an unbounded `queue` linked to the exact compatible request pad
+/// (`video_%u` / `audio_%u`) on `muxer` based on `source_pad`'s negotiated
+/// stream caps.
 fn attach_fast_cut_queue(
     pipeline: &gst::Pipeline,
     muxer: &gst::Element,
@@ -812,7 +814,13 @@ fn attach_fast_cut_queue(
         )
     })?;
 
+    // Unbounded queue capacity prevents single-threaded demuxers (such as
+    // `qtdemux`) from blocking on a full 1 s video queue before pushing audio
+    // packets needed by the muxer.
     let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 0u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
         .build()
         .map_err(|error| format!("Could not create queue: {error}"))?;
     pipeline
