@@ -65,7 +65,7 @@ config file yet. No animations. No libadwaita, Electron or web UI.
    changed lines to finish one step.
 10. **Do not commit to `main` directly** unless the human explicitly instructs
     you to do so. Work on a branch named after the milestone (for example
-    `m9-image-edit`), commit once per step with a short imperative message,
+    `m10-desktop`), commit once per step with a short imperative message,
     and never force-push. The human merges after testing.
 
 ## 3. Verification chain and definition of done
@@ -78,6 +78,7 @@ cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo check --no-default-features     # image-only build: GStreamer must not be needed
+cargo check --no-default-features --features image-edit
 ```
 
 Notes:
@@ -85,7 +86,7 @@ Notes:
 - The code is formatted with the maintainer's `cargo fmt`. A newer rustfmt can
   disagree on some files; do not reformat untouched code. In CI, the format
   check is informational only.
-- Current test count: 64. A step that adds logic adds tests. Tests that need
+- Current test count: 73. A step that adds logic adds tests. Tests that need
   GStreamer must return early when it or the element is missing.
 - The CI workflow in `.github/workflows/ci.yml` repeats this chain on push and
   pull request.
@@ -94,14 +95,18 @@ A step is **done** only when: the chain passes, behaviour that needs a display
 has a clear test checklist for the human, the relevant docs are updated
 (section 9), and the human has confirmed the checklist on the laptop.
 
-## 4. Code map (state after M8)
+## 4. Code map (state after M9)
 
 ```
 src/main.rs             tracing setup, calls minimal_media::app::run()
 src/lib.rs              module declarations (playback/trim behind features)
 src/app.rs              GTK application, window, header bar, Capture-phase shortcuts, fullscreen chrome, AppController
 src/library.rs          MediaKind, MediaItem, MediaLibrary: scan, natural sort, navigation
-src/image.rs            ImageViewer widget: coalescing worker queue, cache, zoom/pan/rotate
+src/image/mod.rs        image module exports (`ImageViewer`, feature-gated `ImageEditor`, `edit_model`, `edit_render`)
+src/image/viewer.rs     ImageViewer widget: coalescing worker queue, cache, zoom/pan/rotate
+src/image/edit_model.rs Non-destructive EditOp list, EditDocument (Undo/Redo/Reset), CropRect, safe atomic save-path helpers
+src/image/edit_render.rs Cairo operation renderer (Rotate, Crop, Rect, Ellipse, Arrow, Freehand, Text) & GdkPixbuf atomic saver
+src/image/edit_view.rs  ImageEditor: single top bar, collapsible Draw right rail with vector icons, floating pills, safe Save UI
 src/playback/mod.rs     playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
 src/playback/session.rs PlaybackSession: playbin pipeline, flags, bus watch, seek/segment, audio & subtitle tracks
 src/playback/view.rs    PlayerView: stack, video picture, audio-only view, scrub-pause seek bar, cubic volume, tracks popover
@@ -141,28 +146,32 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
   supported but empty/corrupt file stays in the collection and shows a decode
   error.
 
-### Image viewer (`src/image.rs`)
+### Image viewer & editor (`src/image/`)
 
-- GdkPixbuf decodes on **one** named worker thread (`image-decode-worker`)
-  backed by a coalescing `WorkerQueue` (one foreground slot + one prefetch
-  slot) so rapid navigation drops superseded requests without decoding them.
-  Only plain Cairo ARgb32 pixel buffers cross the channel; Cairo surfaces and
-  cache changes stay on the GTK main thread. The result-polling timer exists
-  only while a decode is active or queued.
-- Preview decodes from full file via `Pixbuf::from_file` + EXIF orientation
-  and scales down to `2560x1440` with `InterpType::Bilinear` (intentional user
-  preference for crisp landscape fit scaling — do not change without asking).
-  Full resolution is requested once explicit zoom reaches `1.05x`.
-- `to_cairo_pixels` validates dimensions, row strides, and uses checked
-  arithmetic plus `try_reserve_exact`.
-- Cache holds at most 3 preview surfaces. One low-priority prefetch of the
-  next item, only if it is an image.
-- Zoom: fit allows a preview surface to fill the viewport up to true 1:1
-  original size without upscaling small images; minimum is one tenth of fit
-  scale (0.01 absolute floor, capped at fit scale); maximum 16.0.
-- Drag pans with `Filter::Bilinear` during drag and sharpens with
-  `Filter::Good` on release. Wheel zooms around the pointer, `0`/Fit refits,
-  Rotate turns 90 degrees clockwise.
+- `viewer.rs`: GdkPixbuf decodes on **one** named worker thread
+  (`image-decode-worker`) backed by a coalescing `WorkerQueue` (one foreground
+  slot + one prefetch slot) so rapid navigation drops superseded requests
+  without decoding them. Preview decodes from `Pixbuf::from_file` + EXIF
+  orientation and scales down to `2560x1440` with `InterpType::Bilinear`
+  (intentional maintainer preference for crisp landscape fit scaling). Full
+  resolution is requested at `1.05x` zoom. Cache holds at most 3 preview
+  surfaces; `invalidate_cache` drops overwritten files.
+- `edit_model.rs` / `edit_render.rs` / `edit_view.rs` (`#[cfg(feature = "image-edit")]`):
+  - Non-destructive `EditDocument` operation list (`Rotate90Cw`, `Crop`,
+    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`) over the untouched
+    full-resolution `ImageSurface`. `Flip H`, `Flip V`, and `Resize` were
+    intentionally removed per maintainer preference for a lean UI.
+  - Compact single-bar UI (hides the main `HeaderBar` while editing):
+    `Pan | Crop | Draw | Rotate | Undo | Redo | Reset | Fullscreen | Save… | Done`.
+  - Selecting `Draw` opens a compact right rail with custom Cairo vector icons
+    (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`), 2×3 color palette, and
+    `Stroke` / `Font` steppers. Tool buttons are ungrouped: Draw starts with no
+    tool selected (panning works like `Pan` mode), and clicking an active draw
+    tool unselects it back to pan behavior without closing the rail.
+  - Saving queries `Pixbuf::formats()` (`is_writable()`) at runtime, defaults
+    to `original_edited.ext` (falling back to `.png` for non-writable formats
+    such as WebP), writes to a sibling temp file, and atomically renames after
+    explicit overwrite confirmation when needed.
 
 ### Playback (`src/playback/`)
 
@@ -220,14 +229,16 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
 
 - `NON_UNIQUE | HANDLES_OPEN`: each launch is its own process/window.
 - Header bar: Open, Previous, Next, Zoom In, Zoom Out, Fit, Rotate, Fullscreen,
-  Trim (audio & video files), Edit (disabled until M9).
-- Fullscreen (`F`, `F11`, double-click, button; `Esc` exits) auto-hides the
-  header bar, trim panel, playback controls, and cursor after 2.5 s of pointer
-  inactivity.
-- Shortcuts run in `PropagationPhase::Capture` (skipped when a text input has
-  focus or the Tracks popover is open). Active trim exports ask confirmation
-  before switching media, and overwriting the currently open media file reloads
-  it automatically.
+  Trim (audio & video files), Edit (image files). Hidden while `ImageEditor` is
+  open so only one top bar appears.
+- Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
+  Sway's `Mod+F` and text inputs never conflict) auto-hides the header bar,
+  trim panel, playback controls, and cursor after 2.5 s of pointer inactivity
+  (disabled while `ImageEditor` is active).
+- Shortcuts run in `PropagationPhase::Capture` (skipped when `gtk::Text`,
+  `Entry`, `TextView`, `SearchEntry`, or `SpinButton` has focus, or when a
+  popover is open). Active trim exports and unsaved image edits ask
+  confirmation before switching media.
 
 ## 5. Decisions already made (do not revisit without asking)
 
@@ -244,8 +255,10 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
   deprecated GTK dark-theme setting. Extend the stylesheet for new widgets.
 - Extension-only media detection; natural sort as described above.
 - Automatic decoder selection stays the default; software decoding is a fallback.
-- Full-file decode before downscaling to `2560x1440` preview in `src/image.rs`
+- Full-file decode before downscaling to `2560x1440` preview in `src/image/viewer.rs`
   is an intentional maintainer preference for crisp landscape fit scaling.
+- No `F`/`F11` fullscreen keyboard shortcut (Sway `Mod+F` and the Fullscreen
+  button handle fullscreen).
 - Pixelation in dark-to-bright transitions was also reproduced in mpv on the
   same file, so it comes from the source video. Do not change the colour
   pipeline for it.
@@ -263,6 +276,7 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
 | M6 polish & tracks | done | Fullscreen mode with auto-hiding chrome, landscape fit scaling, audio & subtitle track selection, Capture-phase shortcuts |
 | M7 audio trim | done | Shared trim model, streaming Cairo waveform, segment preview, table-driven Fast/Accurate Cut export with tag & cover-art preservation, post-M7 stabilization |
 | M8 video trim | done | Table-driven video Accurate Cut (`mp4`, `mkv`, `mov`, `avi`) for A/V & silent clips, lightweight video timeline with live frame scrubbing, sink-synced Preview Selection; GStreamer Fast Cut spiked and disabled by maintainer decision |
+| M9 image edit | done | Non-destructive Cairo/GdkPixbuf editor (`image-edit` feature): single top bar, collapsible Draw right rail with Cairo vector icons and unfocused pan-ready toggle state, Rotate/Crop/Freehand/Rect/Ellipse/Arrow/Text, Undo/Redo/Reset, runtime-probed atomic Save |
 
 Still pending from earlier milestones: formal cold-start timing,
 `VmRSS`/`VmHWM`/`smaps_rollup` numbers, and the 200-media-switch RSS stability
@@ -281,14 +295,6 @@ test in `docs/PERF.md`.
   `grep -E '^(Rss|Pss|Pss_Anon)' /proc/$pid/smaps_rollup`.
 
 ## 8. Remaining roadmap
-
-### Phase 3: image editing
-
-**M9: annotation editor** (`image-edit` feature). Cairo and GdkPixbuf only:
-resize, crop, rotate, flip, text, arrows, rectangles, freehand, save. Keep an
-operation list over the untouched original with live preview. Default name
-`original_edited.ext`; overwriting needs explicit confirmation. Check which
-formats GdkPixbuf can save on this system and report limits (for example WebP).
 
 ### Finish
 
@@ -320,6 +326,8 @@ you could not verify, and what the human must test.
 
 - `Picture::set_paintable(None)` needs a typed `None`:
   `None::<&gtk::gdk::Paintable>` (otherwise error E0283).
+- In GTK4, `gtk::Entry` delegates focus to its internal `gtk::Text` widget;
+  always check `focus.is::<gtk::Text>()` in Capture-phase key handlers.
 - Bus watch closures must capture a **weak** pipeline reference
   (`pipeline.downgrade()`), never a strong one.
 - Always set a pipeline to `NULL` before dropping it, including on error paths.
@@ -328,9 +336,9 @@ you could not verify, and what the human must test.
 - GTK widgets and Cairo surfaces live on the main thread only; workers pass
   plain data over channels.
 - Do not call `gst::init()` anywhere except the lazy `initialize_gstreamer()`.
-- Keep `#[cfg(feature = "playback")]` and `#[cfg(feature = "trim")]` code
-  behind their features and make sure `cargo check --no-default-features` still
-  passes.
+- Keep `#[cfg(feature = "playback")]`, `#[cfg(feature = "trim")]`, and
+  `#[cfg(feature = "image-edit")]` code behind their features and make sure
+  `cargo check --no-default-features` still passes.
 - Test environment variables: `MINIMAL_MEDIA_PLAYBIN` (`playbin` or
   `playbin3`), `MINIMAL_MEDIA_FORCE_SW_DECODERS=1`,
   `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`.
