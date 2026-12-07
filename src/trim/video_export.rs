@@ -593,8 +593,8 @@ fn run_video_fast_cut_pipeline(
 
     guard
         .0
-        .set_state(gst::State::Playing)
-        .map_err(|error| format!("Could not start video Fast Cut pipeline: {error:?}"))?;
+        .set_state(gst::State::Paused)
+        .map_err(|error| format!("Could not preroll video Fast Cut pipeline: {error:?}"))?;
 
     let mut collected_tags = gst::TagList::new();
     let mut linked = false;
@@ -689,11 +689,14 @@ fn run_video_fast_cut_pipeline(
                     apply_tags_to_tail(std::slice::from_ref(&muxer), &collected_tags);
                 }
 
-                // For Fast Cut, keep the source pads blocked while sending the
-                // flushing keyframe seek so `parsebin`'s demuxer flushes the
-                // pre-seek queues and delivers a fresh post-seek `Segment`
-                // event downstream before any post-seek buffers flow into the
-                // queues/muxer.
+                // Unblock source pads before issuing the flushing seek so
+                // `parsebin`'s internal multiqueue/demuxer cannot deadlock on
+                // downstream pad stream locks while flushing.
+                video_pending.pad.remove_probe(video_pending.probe_id);
+                if let Some(audio_pending) = linked_audio {
+                    audio_pending.pad.remove_probe(audio_pending.probe_id);
+                }
+
                 if filter_pre_seek {
                     let seek_event = gst::event::Seek::new(
                         1.0,
@@ -705,7 +708,9 @@ fn run_video_fast_cut_pipeline(
                         gst::SeekType::Set,
                         gst::ClockTime::from_nseconds(request.range.end_ns()),
                     );
-                    if !video_pending.pad.send_event(seek_event) {
+                    if !guard.0.send_event(seek_event.clone())
+                        && !video_pending.pad.send_event(seek_event)
+                    {
                         return Err(
                             "Could not seek source video for Fast Cut (try Accurate Cut)."
                                 .to_string(),
@@ -713,10 +718,10 @@ fn run_video_fast_cut_pipeline(
                     }
                 }
 
-                video_pending.pad.remove_probe(video_pending.probe_id);
-                if let Some(audio_pending) = linked_audio {
-                    audio_pending.pad.remove_probe(audio_pending.probe_id);
-                }
+                guard
+                    .0
+                    .set_state(gst::State::Playing)
+                    .map_err(|error| format!("Could not start video Fast Cut pipeline: {error:?}"))?;
 
                 linked = true;
             }
@@ -830,11 +835,11 @@ fn attach_fast_cut_queue(
     Ok(queue_sink)
 }
 
-/// Guards the Fast Cut video stream: drops pre-seek data until `FlushStop`,
-/// lets the post-seek `Segment` event reach the queue/muxer, skips any stray
-/// non-keyframe delta frames before the first keyframe, preserves `HEADER`
-/// buffers, respects B-frame DTS at `end_ns`, and records exact
-/// `[actual_start_ns, actual_end_ns]` bounds.
+/// Guards the Fast Cut video stream: drops pre-seek buffers until `FlushStop`,
+/// forwards `FlushStart`/`FlushStop` so `queue` and `muxer` reset cleanly for
+/// the post-seek `Segment` event, skips any stray non-keyframe delta frames
+/// before the first keyframe, preserves `HEADER` buffers, respects B-frame DTS
+/// at `end_ns`, and records exact `[actual_start_ns, actual_end_ns]` bounds.
 fn install_fast_cut_video_probe(
     sink_pad: &gst::Pad,
     range: TrimRange,
@@ -858,13 +863,14 @@ fn install_fast_cut_video_probe(
                     gst::PadProbeReturn::Drop
                 }
                 Some(gst::PadProbeData::Event(event)) => match event.view() {
+                    gst::EventView::FlushStart(..) => gst::PadProbeReturn::Ok,
                     gst::EventView::FlushStop(..) => {
                         flush_completed.store(true, Ordering::Release);
+                        gst::PadProbeReturn::Ok
+                    }
+                    gst::EventView::Segment(..) | gst::EventView::Eos(..) => {
                         gst::PadProbeReturn::Drop
                     }
-                    gst::EventView::FlushStart(..)
-                    | gst::EventView::Segment(..)
-                    | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
@@ -978,9 +984,11 @@ fn record_fast_cut_video_buffer(
     }
 }
 
-/// Guards the Fast Cut audio stream: drops pre-seek data until `FlushStop`,
-/// keeps all post-seek audio from the snapped video keyframe so A/V stays in
-/// sync, preserves `HEADER` buffers, and drops audio frames past `end_ns`.
+/// Guards the Fast Cut audio stream: drops pre-seek buffers until `FlushStop`,
+/// forwards `FlushStart`/`FlushStop` so `queue` and `muxer` reset cleanly for
+/// the post-seek `Segment` event, keeps all post-seek audio from the snapped
+/// video keyframe so A/V stays in sync, preserves `HEADER` buffers, and drops
+/// audio frames past `end_ns`.
 fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pre_seek: bool) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
     let end_ns = range.end_ns();
@@ -996,13 +1004,14 @@ fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pr
                     gst::PadProbeReturn::Drop
                 }
                 Some(gst::PadProbeData::Event(event)) => match event.view() {
+                    gst::EventView::FlushStart(..) => gst::PadProbeReturn::Ok,
                     gst::EventView::FlushStop(..) => {
                         flush_completed.store(true, Ordering::Release);
+                        gst::PadProbeReturn::Ok
+                    }
+                    gst::EventView::Segment(..) | gst::EventView::Eos(..) => {
                         gst::PadProbeReturn::Drop
                     }
-                    gst::EventView::FlushStart(..)
-                    | gst::EventView::Segment(..)
-                    | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
