@@ -345,6 +345,13 @@ impl AppController {
                     controller.finish_close_image_editor();
                 }
             });
+
+            let weak = Rc::downgrade(self);
+            self.image_editor.set_on_fullscreen_requested(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.toggle_fullscreen();
+                }
+            });
         }
 
         let weak = Rc::downgrade(self);
@@ -428,6 +435,15 @@ impl AppController {
                             return gtk::glib::Propagation::Stop;
                         }
                     }
+                }
+                if !control_pressed
+                    && (key == gdk::Key::F11
+                        || key
+                            .to_unicode()
+                            .is_some_and(|character| character.eq_ignore_ascii_case(&'f')))
+                {
+                    controller.toggle_fullscreen();
+                    return gtk::glib::Propagation::Stop;
                 }
                 if key == gdk::Key::Escape {
                     if controller.is_fullscreen() {
@@ -552,6 +568,14 @@ impl AppController {
     }
 
     #[cfg(feature = "image-edit")]
+    fn set_editor_fullscreen_state(&self, active: bool) {
+        self.image_editor.set_fullscreen_active(active);
+    }
+
+    #[cfg(not(feature = "image-edit"))]
+    fn set_editor_fullscreen_state(&self, _active: bool) {}
+
+    #[cfg(feature = "image-edit")]
     fn toggle_image_editor(&self) {
         if self.is_image_editor_open() {
             self.image_editor.request_close();
@@ -567,7 +591,11 @@ impl AppController {
         if let Some(path) = image_path {
             match self.image_editor.open(path.clone()) {
                 Ok(()) => {
+                    self.image_editor
+                        .set_fullscreen_active(self.is_fullscreen());
                     self.image_stack.set_visible_child_name("edit");
+                    self.header_bar.set_visible(false);
+                    self.content.set_cursor(None);
                     self.update_navigation_buttons();
                 }
                 Err(error) => {
@@ -582,6 +610,7 @@ impl AppController {
     #[cfg(feature = "image-edit")]
     fn finish_close_image_editor(&self) {
         self.image_stack.set_visible_child_name("view");
+        self.header_bar.set_visible(!self.is_fullscreen());
         self.update_navigation_buttons();
     }
 
@@ -590,6 +619,7 @@ impl AppController {
         if self.is_image_editor_open() {
             self.image_editor.close_and_clear();
             self.image_stack.set_visible_child_name("view");
+            self.header_bar.set_visible(!self.is_fullscreen());
         }
     }
 
@@ -748,7 +778,9 @@ impl AppController {
     }
 
     fn on_fullscreen_changed(self: &Rc<Self>) {
-        if self.is_fullscreen() {
+        let fullscreen = self.is_fullscreen();
+        self.set_editor_fullscreen_state(fullscreen);
+        if fullscreen {
             self.toolbar.fullscreen.set_label("Exit Fullscreen");
             self.toolbar
                 .fullscreen
@@ -771,7 +803,7 @@ impl AppController {
         };
         self.last_pointer_pos.set(Some((x, y)));
 
-        if !moved || !self.is_fullscreen() {
+        if !moved || !self.is_fullscreen() || self.is_image_editor_open() {
             return;
         }
 
@@ -780,10 +812,11 @@ impl AppController {
     }
 
     fn set_fullscreen_chrome_visible(&self, visible: bool) {
-        self.header_bar.set_visible(visible);
+        let editing = self.is_image_editor_open();
+        self.header_bar.set_visible(visible && !editing);
         self.set_trim_chrome_visible(visible);
         self.set_player_chrome_visible(visible);
-        if visible || !self.is_fullscreen() {
+        if visible || editing || !self.is_fullscreen() {
             self.content.set_cursor(None);
         } else {
             self.content.set_cursor_from_name(Some("none"));
@@ -797,7 +830,7 @@ impl AppController {
             let Some(controller) = weak.upgrade() else {
                 return gtk::glib::ControlFlow::Break;
             };
-            if !controller.is_fullscreen() {
+            if !controller.is_fullscreen() || controller.is_image_editor_open() {
                 *controller.fullscreen_hide_source.borrow_mut() = None;
                 return gtk::glib::ControlFlow::Break;
             }
@@ -1020,12 +1053,7 @@ impl AppController {
             .trim
             .set_sensitive(matches!(current_kind, Some(MediaKind::Audio | MediaKind::Video)));
         #[cfg(feature = "image-edit")]
-        {
-            self.toolbar.edit.set_sensitive(has_image);
-            self.toolbar
-                .edit
-                .set_label(if editing { "Close Edit" } else { "Edit" });
-        }
+        self.toolbar.edit.set_sensitive(has_image);
     }
 
     #[cfg(feature = "playback")]
@@ -1055,10 +1083,6 @@ impl AppController {
     fn is_any_popover_open(&self) -> bool {
         #[cfg(feature = "playback")]
         if self.player.is_popover_open() {
-            return true;
-        }
-        #[cfg(feature = "image-edit")]
-        if self.image_editor.is_popover_open() {
             return true;
         }
         false

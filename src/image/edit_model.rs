@@ -11,10 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Minimum allowed width or height (in pixels) for crop and resize operations.
+/// Minimum allowed width or height (in pixels) for crop operations.
 pub const MIN_IMAGE_DIMENSION: i32 = 1;
-/// Maximum allowed width or height (in pixels) for resize operations.
-pub const MAX_RESIZE_DIMENSION: i32 = 16_384;
 
 static NEXT_TEMP_SAVE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -105,14 +103,16 @@ impl CropRect {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Rotate90Cw,
-    FlipHorizontal,
-    FlipVertical,
     Crop(CropRect),
-    Resize {
-        width: i32,
-        height: i32,
-    },
     Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        color: EditColor,
+        line_width: f64,
+    },
+    Ellipse {
         x: f64,
         y: f64,
         width: f64,
@@ -223,16 +223,8 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
                 width = rect.width.clamp(MIN_IMAGE_DIMENSION, width - x);
                 height = rect.height.clamp(MIN_IMAGE_DIMENSION, height - y);
             }
-            EditOp::Resize {
-                width: target_w,
-                height: target_h,
-            } => {
-                width = target_w.clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-                height = target_h.clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-            }
-            EditOp::FlipHorizontal
-            | EditOp::FlipVertical
-            | EditOp::Rect { .. }
+            EditOp::Rect { .. }
+            | EditOp::Ellipse { .. }
             | EditOp::Arrow { .. }
             | EditOp::Freehand { .. }
             | EditOp::Text { .. } => {}
@@ -240,24 +232,6 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
     }
 
     (width, height)
-}
-
-/// Computes the proportional height for `new_width` while keeping the aspect
-/// ratio of `(current_width, current_height)`.
-pub fn aspect_locked_height(current_width: i32, current_height: i32, new_width: i32) -> i32 {
-    let cw = f64::from(current_width.max(MIN_IMAGE_DIMENSION));
-    let ch = f64::from(current_height.max(MIN_IMAGE_DIMENSION));
-    let nw = f64::from(new_width.clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION));
-    ((nw * ch / cw).round() as i32).clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION)
-}
-
-/// Computes the proportional width for `new_height` while keeping the aspect
-/// ratio of `(current_width, current_height)`.
-pub fn aspect_locked_width(current_width: i32, current_height: i32, new_height: i32) -> i32 {
-    let cw = f64::from(current_width.max(MIN_IMAGE_DIMENSION));
-    let ch = f64::from(current_height.max(MIN_IMAGE_DIMENSION));
-    let nh = f64::from(new_height.clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION));
-    ((nh * cw / ch).round() as i32).clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION)
 }
 
 /// Builds the default non-destructive edited output path (`original_edited.ext`)
@@ -323,9 +297,8 @@ pub fn commit_temporary_save(
 #[cfg(test)]
 mod tests {
     use super::{
-        aspect_locked_height, aspect_locked_width, commit_temporary_save,
-        default_edited_output_path, temporary_save_path, CanvasPoint, CropRect, EditColor,
-        EditDocument, EditOp,
+        commit_temporary_save, default_edited_output_path, temporary_save_path, CanvasPoint,
+        CropRect, EditColor, EditDocument, EditOp,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -377,11 +350,21 @@ mod tests {
         );
 
         assert_eq!(
-            CropRect::from_points(CanvasPoint::new(10.0, 10.0), CanvasPoint::new(10.0, 50.0), 100, 100),
+            CropRect::from_points(
+                CanvasPoint::new(10.0, 10.0),
+                CanvasPoint::new(10.0, 50.0),
+                100,
+                100,
+            ),
             None
         );
         assert_eq!(
-            CropRect::from_points(CanvasPoint::new(f64::NAN, 0.0), CanvasPoint::new(50.0, 50.0), 100, 100),
+            CropRect::from_points(
+                CanvasPoint::new(f64::NAN, 0.0),
+                CanvasPoint::new(50.0, 50.0),
+                100,
+                100,
+            ),
             None
         );
     }
@@ -403,14 +386,17 @@ mod tests {
         }));
         assert_eq!(doc.current_dimensions(), (500, 600));
 
-        doc.push(EditOp::Resize {
-            width: 250,
-            height: 300,
+        doc.push(EditOp::Ellipse {
+            x: 20.0,
+            y: 30.0,
+            width: 120.0,
+            height: 80.0,
+            color: EditColor::BLUE,
+            line_width: 3.0,
         });
-        assert_eq!(doc.current_dimensions(), (250, 300));
+        assert_eq!(doc.current_dimensions(), (500, 600));
 
         assert!(doc.undo());
-        assert_eq!(doc.current_dimensions(), (500, 600));
         assert!(doc.can_redo());
 
         // Pushing a new op clears the redo stack.
@@ -430,13 +416,6 @@ mod tests {
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
-    }
-
-    #[test]
-    fn computes_aspect_locked_resize_dimensions() {
-        assert_eq!(aspect_locked_height(1920, 1080, 960), 540);
-        assert_eq!(aspect_locked_width(1920, 1080, 540), 960);
-        assert_eq!(aspect_locked_height(100, 100, 0), 1);
     }
 
     #[test]

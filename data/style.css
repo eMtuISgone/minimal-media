@@ -94,31 +94,77 @@ window.minimal-media label.trim-status {
 window.minimal-media .edit-toolbar {
   padding: 6px 12px;
   border-bottom: 1px solid #30343d;
-  background-color: #1d2028;
+  background-color: #1e2129;
 }
 
-window.minimal-media .edit-options-bar {
-  padding: 6px 12px;
-  border-bottom: 1px solid #30343d;
-  background-color: #181b22;
+window.minimal-media .edit-draw-sidebar {
+  min-width: 82px;
+  padding: 12px 8px;
+  border-left: 1px solid #30343d;
+  background-color: #1a1d24;
+}
+
+window.minimal-media button.edit-icon-tool {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+window.minimal-media button.edit-icon-tool:checked {
+  background-color: alpha(#52adf9, 0.24);
+  border: 1px solid alpha(#52adf9, 0.65);
+}
+
+window.minimal-media label.edit-rail-heading {
+  color: #8f98aa;
+  font-size: 0.78em;
+  font-weight: 600;
+}
+
+window.minimal-media button.edit-step-btn {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+window.minimal-media label.edit-step-value {
+  color: #e8eaf0;
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
+window.minimal-media .edit-floating-pill {
+  padding: 6px 10px;
+  background-color: alpha(#1e2129, 0.94);
+  border: 1px solid #3b404b;
+  border-radius: 10px;
+}
+
+window.minimal-media .edit-info-pill {
+  padding: 4px 10px;
+  background-color: alpha(#181b22, 0.82);
+  border: 1px solid alpha(#3b404b, 0.75);
+  border-radius: 8px;
 }
 
 window.minimal-media label.edit-meta-label {
   color: #9aa3b5;
-  font-size: 0.9em;
+  font-size: 0.85em;
   font-variant-numeric: tabular-nums;
 }
 
 window.minimal-media label.edit-status-label {
-  color: #c7cedc;
-  font-size: 0.9em;
+  color: #d6dce8;
+  font-size: 0.85em;
 }
 
 window.minimal-media button.edit-swatch {
-  min-width: 22px;
-  min-height: 22px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
-  border-radius: 11px;
+  border-radius: 12px;
   border: 2px solid #3b404b;
   background-image: none;
 }
