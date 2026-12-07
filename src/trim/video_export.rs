@@ -844,10 +844,10 @@ fn attach_fast_cut_queue(
 }
 
 /// Guards the Fast Cut video stream: drops pre-seek buffers until `FlushStop`,
-/// forwards `FlushStart`/`FlushStop` so `queue` and `muxer` reset cleanly for
-/// the post-seek `Segment` event, skips any stray non-keyframe delta frames
-/// before the first keyframe, preserves `HEADER` buffers, respects B-frame DTS
-/// at `end_ns`, and records exact `[actual_start_ns, actual_end_ns]` bounds.
+/// preserves sticky `Segment` events across seek/flush so downstream `queue`
+/// and `muxer` always maintain valid segment timing, skips any stray non-keyframe
+/// delta frames before the first keyframe, preserves `HEADER` buffers, respects
+/// B-frame DTS at `end_ns`, and records exact `[actual_start_ns, actual_end_ns]` bounds.
 fn install_fast_cut_video_probe(
     sink_pad: &gst::Pad,
     range: TrimRange,
@@ -876,9 +876,7 @@ fn install_fast_cut_video_probe(
                         flush_completed.store(true, Ordering::Release);
                         gst::PadProbeReturn::Ok
                     }
-                    gst::EventView::Segment(..) | gst::EventView::Eos(..) => {
-                        gst::PadProbeReturn::Drop
-                    }
+                    gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
@@ -993,10 +991,9 @@ fn record_fast_cut_video_buffer(
 }
 
 /// Guards the Fast Cut audio stream: drops pre-seek buffers until `FlushStop`,
-/// forwards `FlushStart`/`FlushStop` so `queue` and `muxer` reset cleanly for
-/// the post-seek `Segment` event, keeps all post-seek audio from the snapped
-/// video keyframe so A/V stays in sync, preserves `HEADER` buffers, and drops
-/// audio frames past `end_ns`.
+/// preserves sticky `Segment` events across seek/flush so `muxer` always has valid
+/// segment timing, keeps all post-seek audio from the snapped video keyframe so
+/// A/V stays in sync, preserves `HEADER` buffers, and drops audio frames past `end_ns`.
 fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pre_seek: bool) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
     let end_ns = range.end_ns();
@@ -1017,9 +1014,7 @@ fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pr
                         flush_completed.store(true, Ordering::Release);
                         gst::PadProbeReturn::Ok
                     }
-                    gst::EventView::Segment(..) | gst::EventView::Eos(..) => {
-                        gst::PadProbeReturn::Drop
-                    }
+                    gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
