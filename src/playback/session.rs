@@ -186,28 +186,25 @@ impl PlaybackSession {
                         on_stopped(PlaybackStopReason::Error);
                     }
                     MessageView::Eos(..) => {
-                        info!("GStreamer playback reached end of stream");
                         if let Some(pipeline) = weak_pipeline.upgrade() {
                             if let Err(state_error) = pipeline.set_state(gst::State::Paused) {
                                 warn!(error = ?state_error, "Could not pause the pipeline after EOS");
                             }
                         }
-                        finished_for_bus.set(true);
-                        status_for_bus.set_text("Playback finished");
-                        on_stopped(PlaybackStopReason::Eos);
-                    }
-                    MessageView::SegmentDone(..) => {
-                        info!("GStreamer playback reached end of preview segment");
-                        if let Some(pipeline) = weak_pipeline.upgrade() {
-                            if let Err(state_error) = pipeline.set_state(gst::State::Paused) {
-                                warn!(
-                                    error = ?state_error,
-                                    "Could not pause the pipeline after segment preview"
-                                );
-                            }
+                        if segment_active_for_bus.get() {
+                            // Non-SEGMENT stop-bounded seeks emit EOS only after
+                            // audio and video sinks finish rendering the exact
+                            // end boundary (avoiding ~1 s early cutoffs from
+                            // buffered queues).
+                            info!("GStreamer playback reached end of preview segment");
+                            status_for_bus.set_text("Preview finished");
+                            on_stopped(PlaybackStopReason::SegmentDone);
+                        } else {
+                            info!("GStreamer playback reached end of stream");
+                            finished_for_bus.set(true);
+                            status_for_bus.set_text("Playback finished");
+                            on_stopped(PlaybackStopReason::Eos);
                         }
-                        status_for_bus.set_text("Preview finished");
-                        on_stopped(PlaybackStopReason::SegmentDone);
                     }
                     MessageView::AsyncDone(..) => {
                         if let Some(restore) = pending_subtitle_for_bus.take() {
@@ -234,9 +231,7 @@ impl PlaybackSession {
                             if let Some(pipeline) = weak_pipeline.upgrade() {
                                 if let Err(error) = pipeline.seek(
                                     1.0,
-                                    gst::SeekFlags::FLUSH
-                                        | gst::SeekFlags::ACCURATE
-                                        | gst::SeekFlags::SEGMENT,
+                                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                                     gst::SeekType::Set,
                                     Some(segment.start),
                                     gst::SeekType::Set,
@@ -378,9 +373,10 @@ impl PlaybackSession {
         Ok(())
     }
 
-    /// Plays only the `[start, end]` region using a flushing, accurate segment
-    /// seek. When playback reaches `end`, GStreamer emits `SegmentDone` on the
-    /// bus and the pipeline pauses automatically.
+    /// Plays only the `[start, end]` region using a flushing, accurate
+    /// stop-bounded seek. Using EOS (rather than `SeekFlags::SEGMENT`) ensures
+    /// the audio and video sinks finish rendering right up to `end` before
+    /// pausing.
     pub fn play_segment(
         &mut self,
         start: gst::ClockTime,
@@ -390,7 +386,7 @@ impl PlaybackSession {
 
         let (_, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
         if matches!(current, gst::State::Null | gst::State::Ready) {
-            // Preroll asynchronously and apply the segment seek on `AsyncDone`
+            // Preroll asynchronously and apply the bounded seek on `AsyncDone`
             // so the GTK main thread never blocks waiting for GStreamer.
             self.finished.set(false);
             self.pending_segment_seek
@@ -405,7 +401,7 @@ impl PlaybackSession {
         self.pipeline
             .seek(
                 1.0,
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE | gst::SeekFlags::SEGMENT,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                 gst::SeekType::Set,
                 Some(start),
                 gst::SeekType::Set,
@@ -559,7 +555,12 @@ impl PlaybackSession {
 
         let was_playing = self.is_playing();
         if !was_playing && self.segment_active.replace(false) {
-            let resume_pos = self.position().unwrap_or(gst::ClockTime::ZERO);
+            let mut resume_pos = self.position().unwrap_or(gst::ClockTime::ZERO);
+            if let Some(duration) = self.duration() {
+                if resume_pos.nseconds().saturating_add(50_000_000) >= duration.nseconds() {
+                    resume_pos = gst::ClockTime::ZERO;
+                }
+            }
             self.pipeline
                 .seek(
                     1.0,
