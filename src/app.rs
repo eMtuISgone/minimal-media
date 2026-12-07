@@ -1065,11 +1065,13 @@ impl AppController {
     #[cfg(not(feature = "playback"))]
     fn set_player_chrome_visible(&self, _visible: bool) {}
 
+    #[cfg(feature = "playback")]
     fn is_any_popover_open(&self) -> bool {
-        #[cfg(feature = "playback")]
-        if self.player.is_popover_open() {
-            return true;
-        }
+        self.player.is_popover_open()
+    }
+
+    #[cfg(not(feature = "playback"))]
+    fn is_any_popover_open(&self) -> bool {
         false
     }
 }
