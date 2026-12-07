@@ -8,13 +8,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gtk::cairo::{Context, Filter, FontSlant, FontWeight, Format, ImageSurface, LineCap, LineJoin};
+use gtk::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface, LineCap, LineJoin};
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use tracing::{info, warn};
 
 use super::edit_model::{
-    commit_temporary_save, temporary_save_path, EditColor, EditOp, MAX_RESIZE_DIMENSION,
-    MIN_IMAGE_DIMENSION,
+    commit_temporary_save, temporary_save_path, EditColor, EditOp, MIN_IMAGE_DIMENSION,
 };
 use super::viewer::to_cairo_pixels;
 
@@ -159,34 +158,6 @@ pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<Imag
                     .map_err(|error| format!("Could not paint rotated image: {error}"))?;
                 current = next;
             }
-            EditOp::FlipHorizontal => {
-                let w = current.width().max(MIN_IMAGE_DIMENSION);
-                let h = current.height().max(MIN_IMAGE_DIMENSION);
-                let next = create_surface(w, h)?;
-                let cr = Context::new(&next)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                cr.translate(f64::from(w), 0.0);
-                cr.scale(-1.0, 1.0);
-                cr.set_source_surface(&current, 0.0, 0.0)
-                    .map_err(|error| format!("Could not bind source surface: {error}"))?;
-                cr.paint()
-                    .map_err(|error| format!("Could not paint flipped image: {error}"))?;
-                current = next;
-            }
-            EditOp::FlipVertical => {
-                let w = current.width().max(MIN_IMAGE_DIMENSION);
-                let h = current.height().max(MIN_IMAGE_DIMENSION);
-                let next = create_surface(w, h)?;
-                let cr = Context::new(&next)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                cr.translate(0.0, f64::from(h));
-                cr.scale(1.0, -1.0);
-                cr.set_source_surface(&current, 0.0, 0.0)
-                    .map_err(|error| format!("Could not bind source surface: {error}"))?;
-                cr.paint()
-                    .map_err(|error| format!("Could not paint flipped image: {error}"))?;
-                current = next;
-            }
             EditOp::Crop(rect) => {
                 let w = current.width().max(MIN_IMAGE_DIMENSION);
                 let h = current.height().max(MIN_IMAGE_DIMENSION);
@@ -204,26 +175,6 @@ pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<Imag
                     .map_err(|error| format!("Could not paint cropped image: {error}"))?;
                 current = next;
             }
-            EditOp::Resize { width, height } => {
-                let src_w = current.width().max(MIN_IMAGE_DIMENSION);
-                let src_h = current.height().max(MIN_IMAGE_DIMENSION);
-                let dst_w = (*width).clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-                let dst_h = (*height).clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-
-                let next = create_surface(dst_w, dst_h)?;
-                let cr = Context::new(&next)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                cr.scale(
-                    f64::from(dst_w) / f64::from(src_w),
-                    f64::from(dst_h) / f64::from(src_h),
-                );
-                cr.set_source_surface(&current, 0.0, 0.0)
-                    .map_err(|error| format!("Could not bind source surface: {error}"))?;
-                cr.source().set_filter(Filter::Good);
-                cr.paint()
-                    .map_err(|error| format!("Could not paint resized image: {error}"))?;
-                current = next;
-            }
             EditOp::Rect {
                 x,
                 y,
@@ -235,6 +186,18 @@ pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<Imag
                 let cr = Context::new(&current)
                     .map_err(|error| format!("Could not create Cairo context: {error}"))?;
                 draw_rect(&cr, *x, *y, *width, *height, *color, *line_width)?;
+            }
+            EditOp::Ellipse {
+                x,
+                y,
+                width,
+                height,
+                color,
+                line_width,
+            } => {
+                let cr = Context::new(&current)
+                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+                draw_ellipse(&cr, *x, *y, *width, *height, *color, *line_width)?;
             }
             EditOp::Arrow {
                 start,
@@ -287,6 +250,40 @@ pub fn draw_rect(
     cr.rectangle(x, y, width, height);
     cr.stroke()
         .map_err(|error| format!("Could not draw rectangle: {error}"))
+}
+
+/// Draws a stroked ellipse inside the bounding box `(x, y, width, height)`.
+///
+/// The Cairo scale is restored before `stroke()` so the outline thickness stays
+/// uniform around both major and minor axes.
+pub fn draw_ellipse(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    color: EditColor,
+    line_width: f64,
+) -> Result<(), String> {
+    let rx = (width / 2.0).abs();
+    let ry = (height / 2.0).abs();
+    if rx < 0.5 || ry < 0.5 {
+        return Ok(());
+    }
+
+    cr.save()
+        .map_err(|error| format!("Could not save Cairo state: {error}"))?;
+    cr.translate(x + width / 2.0, y + height / 2.0);
+    cr.scale(rx, ry);
+    cr.new_sub_path();
+    cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+    cr.restore()
+        .map_err(|error| format!("Could not restore Cairo state: {error}"))?;
+
+    cr.set_source_rgba(color.r, color.g, color.b, color.a);
+    cr.set_line_width(line_width.max(1.0));
+    cr.stroke()
+        .map_err(|error| format!("Could not draw ellipse: {error}"))
 }
 
 /// Draws a line with an arrowhead at `(x2, y2)` onto `cr`.
@@ -642,17 +639,12 @@ mod tests {
 
         let ops = vec![
             EditOp::Rotate90Cw,
-            EditOp::FlipHorizontal,
             EditOp::Crop(CropRect {
                 x: 5,
                 y: 10,
                 width: 30,
                 height: 50,
             }),
-            EditOp::Resize {
-                width: 60,
-                height: 100,
-            },
             EditOp::Rect {
                 x: 4.0,
                 y: 4.0,
@@ -661,9 +653,17 @@ mod tests {
                 color: EditColor::RED,
                 line_width: 2.0,
             },
+            EditOp::Ellipse {
+                x: 6.0,
+                y: 12.0,
+                width: 18.0,
+                height: 24.0,
+                color: EditColor::BLUE,
+                line_width: 2.0,
+            },
             EditOp::Arrow {
-                start: CanvasPoint::new(10.0, 10.0),
-                end: CanvasPoint::new(50.0, 80.0),
+                start: CanvasPoint::new(5.0, 5.0),
+                end: CanvasPoint::new(25.0, 40.0),
                 color: EditColor::AMBER,
                 line_width: 3.0,
             },
@@ -673,16 +673,16 @@ mod tests {
                 line_width: 2.0,
             },
             EditOp::Text {
-                position: CanvasPoint::new(10.0, 50.0),
+                position: CanvasPoint::new(4.0, 35.0),
                 text: "Hello".to_string(),
                 color: EditColor::WHITE,
-                font_size: 16.0,
+                font_size: 14.0,
             },
         ];
 
         let rendered = render_operations(&original, &ops).expect("render ops");
-        assert_eq!(rendered.width(), 60);
-        assert_eq!(rendered.height(), 100);
+        assert_eq!(rendered.width(), 30);
+        assert_eq!(rendered.height(), 50);
         // Original surface dimensions remain untouched.
         assert_eq!(original.width(), 80);
         assert_eq!(original.height(), 40);

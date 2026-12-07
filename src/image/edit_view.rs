@@ -1,46 +1,59 @@
 //! Interactive Cairo/GdkPixbuf image annotation and transform editor.
 //!
-//! Operates non-destructively over a full-resolution original `ImageSurface`
-//! using [`EditDocument`]. Supports Rotate, Flip H/V, interactive Crop,
-//! aspect-locked Resize, Freehand, Rectangle, Arrow, Text, Undo/Redo/Reset,
-//! pointer-centered zoom, and safe atomic Save with overwrite confirmation.
+//! Compact single-header layout:
+//! - Top bar: `Pan / Crop / Draw / Rotate / Undo / Redo / Reset / Fullscreen / Save… / Done`.
+//! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
+//!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`), 2×3
+//!   color palette, and compact Stroke & Font steppers.
+//! - Floating bottom overlays over the canvas for Crop confirmation, Text
+//!   entry, and subtle dimensions/status feedback.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gtk::cairo::{Context, Filter, ImageSurface};
+use gtk::cairo::{Context, Filter, ImageSurface, LineCap, LineJoin};
 use gtk::gio;
 use gtk::prelude::*;
 use gtk::{
-    AlertDialog, Button, CheckButton, DrawingArea, Entry, EventControllerMotion,
-    EventControllerScroll, EventControllerScrollFlags, FileDialog, GestureClick, GestureDrag,
-    Label, MenuButton, Orientation, Popover, Separator, SpinButton, ToggleButton,
+    AlertDialog, Button, DrawingArea, Entry, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, FileDialog, GestureClick, GestureDrag, Grid, Label, Orientation,
+    Overlay, Separator, ToggleButton,
 };
 use tracing::{info, warn};
 
 use super::edit_model::{
-    aspect_locked_height, aspect_locked_width, default_edited_output_path, CanvasPoint, CropRect,
-    EditColor, EditDocument, EditOp, MAX_RESIZE_DIMENSION, MIN_IMAGE_DIMENSION,
+    default_edited_output_path, CanvasPoint, CropRect, EditColor, EditDocument, EditOp,
 };
 use super::edit_render::{
-    draw_arrow, draw_freehand, draw_rect, load_original_surface, preferred_fallback_extension,
-    render_operations, resolve_writable_format, save_surface_atomic,
+    draw_arrow, draw_ellipse, draw_freehand, draw_rect, load_original_surface,
+    preferred_fallback_extension, render_operations, resolve_writable_format, save_surface_atomic,
 };
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
 const MAX_ZOOM: f64 = 16.0;
+const MIN_STROKE: i32 = 1;
+const MAX_STROKE: i32 = 48;
+const MIN_FONT_SIZE: i32 = 10;
+const MAX_FONT_SIZE: i32 = 160;
 
 type SavedCallback = Box<dyn Fn(&Path)>;
 type ClosedCallback = Box<dyn Fn()>;
+type FullscreenCallback = Box<dyn Fn()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditTool {
+enum TopMode {
     Pan,
     Crop,
+    Draw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawTool {
     Freehand,
     Rect,
+    Ellipse,
     Arrow,
     Text,
 }
@@ -52,6 +65,10 @@ enum LiveDraft {
         end: CanvasPoint,
     },
     Rect {
+        start: CanvasPoint,
+        end: CanvasPoint,
+    },
+    Ellipse {
         start: CanvasPoint,
         end: CanvasPoint,
     },
@@ -87,25 +104,26 @@ impl Default for ViewTransform {
 struct ImageEditorInner {
     root: gtk::Box,
     area: DrawingArea,
+    draw_sidebar: gtk::Box,
+    crop_pill: gtk::Box,
+    text_pill: gtk::Box,
+    text_entry: Entry,
+    info_pill: gtk::Box,
     dimensions_label: Label,
     status_label: Label,
     undo_button: Button,
     redo_button: Button,
     reset_button: Button,
+    fullscreen_button: Button,
     save_button: Button,
-    apply_crop_button: Button,
-    cancel_crop_button: Button,
-    text_entry: Entry,
-    stroke_spin: SpinButton,
-    font_spin: SpinButton,
-    resize_popover: Popover,
-    resize_width_spin: SpinButton,
-    resize_height_spin: SpinButton,
-    resize_aspect_check: CheckButton,
-    syncing_resize_spins: Cell<bool>,
+    stroke_value_label: Label,
+    font_value_label: Label,
     color_buttons: Vec<(Button, EditColor)>,
-    tool: Cell<EditTool>,
+    top_mode: Cell<TopMode>,
+    draw_tool: Cell<DrawTool>,
     color: Cell<EditColor>,
+    stroke_width: Cell<i32>,
+    font_size: Cell<i32>,
     source_path: RefCell<Option<PathBuf>>,
     original_surface: RefCell<Option<ImageSurface>>,
     rendered_surface: RefCell<Option<ImageSurface>>,
@@ -116,6 +134,7 @@ struct ImageEditorInner {
     view: RefCell<ViewTransform>,
     on_saved: RefCell<Option<SavedCallback>>,
     on_closed: RefCell<Option<ClosedCallback>>,
+    on_fullscreen: RefCell<Option<FullscreenCallback>>,
 }
 
 /// Interactive non-destructive image editor widget.
@@ -133,29 +152,20 @@ impl ImageEditor {
             .build();
         root.add_css_class("image-editor");
 
-        // Primary toolbar: tools, transforms, history, save/close.
-        let tool_row = gtk::Box::builder()
+        // Single clean top bar replacing the main HeaderBar while editing.
+        let top_bar = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
             .hexpand(true)
             .build();
-        tool_row.add_css_class("edit-toolbar");
+        top_bar.add_css_class("edit-toolbar");
 
-        let pan_btn = tool_toggle("Pan", "Pan & zoom canvas", None);
+        let pan_btn = mode_toggle("Pan", "Pan & zoom canvas", None);
         pan_btn.set_active(true);
-        let crop_btn = tool_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
-        let freehand_btn = tool_toggle("Draw", "Freehand drawing", Some(&pan_btn));
-        let rect_btn = tool_toggle("Rect", "Draw rectangle", Some(&pan_btn));
-        let arrow_btn = tool_toggle("Arrow", "Draw arrow", Some(&pan_btn));
-        let text_btn = tool_toggle("Text", "Click image to place text", Some(&pan_btn));
+        let crop_btn = mode_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
+        let draw_btn = mode_toggle("Draw", "Toggle drawing & annotation sidebar", Some(&pan_btn));
 
         let rotate_btn = flat_button("Rotate", "Rotate 90° clockwise");
-        let flip_h_btn = flat_button("Flip H", "Flip horizontally");
-        let flip_v_btn = flat_button("Flip V", "Flip vertically");
-
-        let (resize_button, resize_popover, resize_width_spin, resize_height_spin, resize_aspect_check, apply_resize_btn) =
-            build_resize_popover();
-
         let undo_button = flat_button("Undo", "Undo last edit (Ctrl+Z)");
         let redo_button = flat_button("Redo", "Redo edit (Ctrl+Shift+Z)");
         let reset_button = flat_button("Reset", "Discard all edits");
@@ -163,37 +173,125 @@ impl ImageEditor {
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
 
+        let fullscreen_button = flat_button("Fullscreen", "Toggle fullscreen (F / F11)");
         let save_button = Button::with_label("Save…");
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
-        let close_button = flat_button("Done", "Close image editor (Esc)");
+        let done_button = flat_button("Done", "Close image editor (Esc)");
 
-        tool_row.append(&pan_btn);
-        tool_row.append(&crop_btn);
-        tool_row.append(&freehand_btn);
-        tool_row.append(&rect_btn);
-        tool_row.append(&arrow_btn);
-        tool_row.append(&text_btn);
-        tool_row.append(&Separator::new(Orientation::Vertical));
-        tool_row.append(&rotate_btn);
-        tool_row.append(&flip_h_btn);
-        tool_row.append(&flip_v_btn);
-        tool_row.append(&resize_button);
-        tool_row.append(&Separator::new(Orientation::Vertical));
-        tool_row.append(&undo_button);
-        tool_row.append(&redo_button);
-        tool_row.append(&reset_button);
-        tool_row.append(&spacer);
-        tool_row.append(&save_button);
-        tool_row.append(&close_button);
+        top_bar.append(&pan_btn);
+        top_bar.append(&crop_btn);
+        top_bar.append(&draw_btn);
+        top_bar.append(&Separator::new(Orientation::Vertical));
+        top_bar.append(&rotate_btn);
+        top_bar.append(&Separator::new(Orientation::Vertical));
+        top_bar.append(&undo_button);
+        top_bar.append(&redo_button);
+        top_bar.append(&reset_button);
+        top_bar.append(&spacer);
+        top_bar.append(&fullscreen_button);
+        top_bar.append(&save_button);
+        top_bar.append(&done_button);
 
-        // Secondary options bar: colors, stroke/font size, text input, crop confirm, dimensions.
-        let options_row = gtk::Box::builder()
+        // Workspace: Canvas overlay on left + collapsible compact Draw rail on right.
+        let workspace = gtk::Box::builder()
+            .orientation(Orientation::Horizontal)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let area = DrawingArea::new();
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        area.add_css_class("image-canvas");
+
+        let canvas_overlay = Overlay::new();
+        canvas_overlay.set_hexpand(true);
+        canvas_overlay.set_vexpand(true);
+        canvas_overlay.set_child(Some(&area));
+
+        // Floating bottom-center pill for Crop Apply/Cancel.
+        let crop_pill = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(8)
-            .hexpand(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(14)
             .build();
-        options_row.add_css_class("edit-options-bar");
+        crop_pill.add_css_class("edit-floating-pill");
+        crop_pill.set_visible(false);
+        let apply_crop_btn = Button::with_label("Apply Crop");
+        let cancel_crop_btn = flat_button("Cancel", "Clear crop selection");
+        crop_pill.append(&apply_crop_btn);
+        crop_pill.append(&cancel_crop_btn);
+        canvas_overlay.add_overlay(&crop_pill);
 
+        // Floating bottom-center pill for Text tool input.
+        let text_pill = gtk::Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(14)
+            .build();
+        text_pill.add_css_class("edit-floating-pill");
+        text_pill.set_visible(false);
+        let text_entry = Entry::new();
+        text_entry.set_placeholder_text(Some("Type text, then click image to place…"));
+        text_entry.set_width_chars(28);
+        text_pill.append(&text_entry);
+        canvas_overlay.add_overlay(&text_pill);
+
+        // Subtle bottom-left floating badge for dimensions & status messages.
+        let info_pill = gtk::Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(10)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::End)
+            .margin_start(12)
+            .margin_bottom(12)
+            .build();
+        info_pill.add_css_class("edit-info-pill");
+        let dimensions_label = Label::new(None);
+        dimensions_label.add_css_class("edit-meta-label");
+        let status_label = Label::new(None);
+        status_label.add_css_class("edit-status-label");
+        info_pill.append(&dimensions_label);
+        info_pill.append(&status_label);
+        canvas_overlay.add_overlay(&info_pill);
+
+        // Right vertical Draw sidebar (hidden unless Draw mode is active).
+        let draw_sidebar = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(10)
+            .vexpand(true)
+            .build();
+        draw_sidebar.add_css_class("edit-draw-sidebar");
+        draw_sidebar.set_visible(false);
+
+        let tools_grid = Grid::builder()
+            .row_spacing(6)
+            .column_spacing(6)
+            .halign(gtk::Align::Center)
+            .build();
+
+        let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw", None);
+        freehand_btn.set_active(true);
+        let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle", Some(&freehand_btn));
+        let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse", Some(&freehand_btn));
+        let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow", Some(&freehand_btn));
+        let text_btn = icon_tool_toggle(DrawTool::Text, "Text", Some(&freehand_btn));
+
+        tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
+        tools_grid.attach(&rect_btn, 1, 0, 1, 1);
+        tools_grid.attach(&ellipse_btn, 0, 1, 1, 1);
+        tools_grid.attach(&arrow_btn, 1, 1, 1, 1);
+        tools_grid.attach(&text_btn, 0, 2, 2, 1);
+
+        let color_grid = Grid::builder()
+            .row_spacing(6)
+            .column_spacing(6)
+            .halign(gtk::Align::Center)
+            .build();
         let palette: [(&str, &str, EditColor); 6] = [
             ("edit-swatch-red", "Red", EditColor::RED),
             ("edit-swatch-amber", "Amber", EditColor::AMBER),
@@ -211,85 +309,53 @@ impl ImageEditor {
             if index == 0 {
                 swatch.add_css_class("is-selected");
             }
-            options_row.append(&swatch);
+            let col = (index % 2) as i32;
+            let row = (index / 2) as i32;
+            color_grid.attach(&swatch, col, row, 1, 1);
             color_buttons.push((swatch, color));
         }
 
-        let stroke_label = Label::new(Some("Stroke:"));
-        stroke_label.add_css_class("edit-meta-label");
-        let stroke_spin = SpinButton::with_range(1.0, 48.0, 1.0);
-        stroke_spin.set_digits(0);
-        stroke_spin.set_value(4.0);
-        stroke_spin.set_tooltip_text(Some("Line width in image pixels"));
+        let (stroke_box, stroke_minus, stroke_value_label, stroke_plus) =
+            build_compact_stepper("Stroke", "4");
+        let (font_box, font_minus, font_value_label, font_plus) =
+            build_compact_stepper("Font", "28");
 
-        let font_label = Label::new(Some("Font:"));
-        font_label.add_css_class("edit-meta-label");
-        let font_spin = SpinButton::with_range(10.0, 160.0, 2.0);
-        font_spin.set_digits(0);
-        font_spin.set_value(28.0);
-        font_spin.set_tooltip_text(Some("Text font size in image pixels"));
+        draw_sidebar.append(&tools_grid);
+        draw_sidebar.append(&Separator::new(Orientation::Horizontal));
+        draw_sidebar.append(&color_grid);
+        draw_sidebar.append(&Separator::new(Orientation::Horizontal));
+        draw_sidebar.append(&stroke_box);
+        draw_sidebar.append(&font_box);
 
-        let text_entry = Entry::new();
-        text_entry.set_placeholder_text(Some("Type text, then click image to place…"));
-        text_entry.set_width_chars(24);
-        text_entry.set_visible(false);
+        workspace.append(&canvas_overlay);
+        workspace.append(&draw_sidebar);
 
-        let apply_crop_button = Button::with_label("Apply Crop");
-        apply_crop_button.set_visible(false);
-        let cancel_crop_button = flat_button("Cancel Crop", "Clear crop selection");
-        cancel_crop_button.set_visible(false);
-
-        let options_spacer = gtk::Box::new(Orientation::Horizontal, 0);
-        options_spacer.set_hexpand(true);
-
-        let dimensions_label = Label::new(None);
-        dimensions_label.add_css_class("edit-meta-label");
-        let status_label = Label::new(None);
-        status_label.add_css_class("edit-status-label");
-
-        options_row.append(&Separator::new(Orientation::Vertical));
-        options_row.append(&stroke_label);
-        options_row.append(&stroke_spin);
-        options_row.append(&font_label);
-        options_row.append(&font_spin);
-        options_row.append(&text_entry);
-        options_row.append(&apply_crop_button);
-        options_row.append(&cancel_crop_button);
-        options_row.append(&options_spacer);
-        options_row.append(&status_label);
-        options_row.append(&dimensions_label);
-
-        let area = DrawingArea::new();
-        area.set_hexpand(true);
-        area.set_vexpand(true);
-        area.add_css_class("image-canvas");
-
-        root.append(&tool_row);
-        root.append(&options_row);
-        root.append(&area);
+        root.append(&top_bar);
+        root.append(&workspace);
 
         let inner = Rc::new(ImageEditorInner {
             root,
             area,
+            draw_sidebar,
+            crop_pill,
+            text_pill,
+            text_entry,
+            info_pill,
             dimensions_label,
             status_label,
             undo_button,
             redo_button,
             reset_button,
+            fullscreen_button,
             save_button,
-            apply_crop_button,
-            cancel_crop_button,
-            text_entry,
-            stroke_spin,
-            font_spin,
-            resize_popover,
-            resize_width_spin,
-            resize_height_spin,
-            resize_aspect_check,
-            syncing_resize_spins: Cell::new(false),
+            stroke_value_label,
+            font_value_label,
             color_buttons,
-            tool: Cell::new(EditTool::Pan),
+            top_mode: Cell::new(TopMode::Pan),
+            draw_tool: Cell::new(DrawTool::Freehand),
             color: Cell::new(EditColor::RED),
+            stroke_width: Cell::new(4),
+            font_size: Cell::new(28),
             source_path: RefCell::new(None),
             original_surface: RefCell::new(None),
             rendered_surface: RefCell::new(None),
@@ -300,20 +366,26 @@ impl ImageEditor {
             view: RefCell::new(ViewTransform::default()),
             on_saved: RefCell::new(None),
             on_closed: RefCell::new(None),
+            on_fullscreen: RefCell::new(None),
         });
 
         inner.install_signals(
             &pan_btn,
             &crop_btn,
+            &draw_btn,
             &freehand_btn,
             &rect_btn,
+            &ellipse_btn,
             &arrow_btn,
             &text_btn,
             &rotate_btn,
-            &flip_h_btn,
-            &flip_v_btn,
-            &apply_resize_btn,
-            &close_button,
+            &apply_crop_btn,
+            &cancel_crop_btn,
+            &stroke_minus,
+            &stroke_plus,
+            &font_minus,
+            &font_plus,
+            &done_button,
         );
         Self { inner }
     }
@@ -330,6 +402,24 @@ impl ImageEditor {
         *self.inner.on_closed.borrow_mut() = Some(Box::new(callback));
     }
 
+    pub fn set_on_fullscreen_requested(&self, callback: impl Fn() + 'static) {
+        *self.inner.on_fullscreen.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn set_fullscreen_active(&self, active: bool) {
+        if active {
+            self.inner.fullscreen_button.set_label("Exit Fullscreen");
+            self.inner
+                .fullscreen_button
+                .set_tooltip_text(Some("Exit fullscreen (Esc / F / F11)"));
+        } else {
+            self.inner.fullscreen_button.set_label("Fullscreen");
+            self.inner
+                .fullscreen_button
+                .set_tooltip_text(Some("Toggle fullscreen (F / F11)"));
+        }
+    }
+
     pub fn open(&self, path: PathBuf) -> Result<(), String> {
         self.inner.open(path)
     }
@@ -344,10 +434,6 @@ impl ImageEditor {
             .borrow()
             .as_ref()
             .is_some_and(EditDocument::is_dirty)
-    }
-
-    pub fn is_popover_open(&self) -> bool {
-        self.inner.resize_popover.is_visible()
     }
 
     pub fn undo(&self) {
@@ -379,29 +465,48 @@ impl ImageEditorInner {
         self: &Rc<Self>,
         pan_btn: &ToggleButton,
         crop_btn: &ToggleButton,
+        draw_btn: &ToggleButton,
         freehand_btn: &ToggleButton,
         rect_btn: &ToggleButton,
+        ellipse_btn: &ToggleButton,
         arrow_btn: &ToggleButton,
         text_btn: &ToggleButton,
         rotate_btn: &Button,
-        flip_h_btn: &Button,
-        flip_v_btn: &Button,
-        apply_resize_btn: &Button,
-        close_button: &Button,
+        apply_crop_btn: &Button,
+        cancel_crop_btn: &Button,
+        stroke_minus: &Button,
+        stroke_plus: &Button,
+        font_minus: &Button,
+        font_plus: &Button,
+        done_button: &Button,
     ) {
-        for (btn, tool) in [
-            (pan_btn, EditTool::Pan),
-            (crop_btn, EditTool::Crop),
-            (freehand_btn, EditTool::Freehand),
-            (rect_btn, EditTool::Rect),
-            (arrow_btn, EditTool::Arrow),
-            (text_btn, EditTool::Text),
+        for (btn, mode) in [
+            (pan_btn, TopMode::Pan),
+            (crop_btn, TopMode::Crop),
+            (draw_btn, TopMode::Draw),
         ] {
             let weak = Rc::downgrade(self);
             btn.connect_toggled(move |button| {
                 if button.is_active() {
                     if let Some(inner) = weak.upgrade() {
-                        inner.select_tool(tool);
+                        inner.select_top_mode(mode);
+                    }
+                }
+            });
+        }
+
+        for (btn, tool) in [
+            (freehand_btn, DrawTool::Freehand),
+            (rect_btn, DrawTool::Rect),
+            (ellipse_btn, DrawTool::Ellipse),
+            (arrow_btn, DrawTool::Arrow),
+            (text_btn, DrawTool::Text),
+        ] {
+            let weak = Rc::downgrade(self);
+            btn.connect_toggled(move |button| {
+                if button.is_active() {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.select_draw_tool(tool);
                     }
                 }
             });
@@ -418,6 +523,32 @@ impl ImageEditorInner {
         }
 
         let weak = Rc::downgrade(self);
+        stroke_minus.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.adjust_stroke(-1);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        stroke_plus.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.adjust_stroke(1);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        font_minus.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.adjust_font_size(-4);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        font_plus.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.adjust_font_size(4);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
         rotate_btn.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.push_op(EditOp::Rotate90Cw);
@@ -425,56 +556,14 @@ impl ImageEditorInner {
         });
 
         let weak = Rc::downgrade(self);
-        flip_h_btn.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.push_op(EditOp::FlipHorizontal);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        flip_v_btn.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.push_op(EditOp::FlipVertical);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.resize_popover.connect_show(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.sync_resize_popover();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.resize_width_spin.connect_value_changed(move |spin| {
-            if let Some(inner) = weak.upgrade() {
-                inner.on_resize_width_changed(spin.value_as_int());
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.resize_height_spin.connect_value_changed(move |spin| {
-            if let Some(inner) = weak.upgrade() {
-                inner.on_resize_height_changed(spin.value_as_int());
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        apply_resize_btn.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.apply_resize();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.apply_crop_button.connect_clicked(move |_| {
+        apply_crop_btn.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.apply_pending_crop();
             }
         });
 
         let weak = Rc::downgrade(self);
-        self.cancel_crop_button.connect_clicked(move |_| {
+        cancel_crop_btn.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.clear_pending_crop();
             }
@@ -502,6 +591,15 @@ impl ImageEditorInner {
         });
 
         let weak = Rc::downgrade(self);
+        self.fullscreen_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                if let Some(callback) = inner.on_fullscreen.borrow().as_ref() {
+                    callback();
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
         self.save_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.open_save_dialog();
@@ -509,7 +607,7 @@ impl ImageEditorInner {
         });
 
         let weak = Rc::downgrade(self);
-        close_button.connect_clicked(move |_| {
+        done_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.request_close();
             }
@@ -567,7 +665,9 @@ impl ImageEditorInner {
         let weak = Rc::downgrade(self);
         click.connect_released(move |_gesture, _n_press, x, y| {
             if let Some(inner) = weak.upgrade() {
-                if inner.tool.get() == EditTool::Text {
+                if inner.top_mode.get() == TopMode::Draw
+                    && inner.draw_tool.get() == DrawTool::Text
+                {
                     inner.place_text_at_widget(x, y);
                 }
             }
@@ -618,11 +718,10 @@ impl ImageEditorInner {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("this format");
-            self.status_label.set_text(&format!(
-                "Note: .{ext} cannot be saved directly here; default export is .{fallback}."
-            ));
+            self.status_label
+                .set_text(&format!(".{ext} saves as .{fallback}"));
         } else {
-            self.status_label.set_text("Original untouched until Save.");
+            self.status_label.set_text("");
         }
 
         self.refresh_controls();
@@ -640,19 +739,31 @@ impl ImageEditorInner {
         self.drag_origin_widget.set(None);
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
+        self.crop_pill.set_visible(false);
+        self.text_pill.set_visible(false);
     }
 
-    fn select_tool(&self, tool: EditTool) {
-        self.tool.set(tool);
+    fn select_top_mode(&self, mode: TopMode) {
+        self.top_mode.set(mode);
         *self.draft.borrow_mut() = None;
-        if tool != EditTool::Crop {
+        if mode != TopMode::Crop {
             self.pending_crop.set(None);
         }
-        self.text_entry.set_visible(tool == EditTool::Text);
-        if tool == EditTool::Text {
+        self.draw_sidebar.set_visible(mode == TopMode::Draw);
+        self.refresh_controls();
+        if mode == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
             self.text_entry.grab_focus();
         }
+        self.area.queue_draw();
+    }
+
+    fn select_draw_tool(&self, tool: DrawTool) {
+        self.draw_tool.set(tool);
+        *self.draft.borrow_mut() = None;
         self.refresh_controls();
+        if self.top_mode.get() == TopMode::Draw && tool == DrawTool::Text {
+            self.text_entry.grab_focus();
+        }
         self.area.queue_draw();
     }
 
@@ -667,13 +778,22 @@ impl ImageEditorInner {
         }
     }
 
+    fn adjust_stroke(&self, delta: i32) {
+        let next = (self.stroke_width.get() + delta).clamp(MIN_STROKE, MAX_STROKE);
+        self.stroke_width.set(next);
+        self.stroke_value_label.set_text(&next.to_string());
+    }
+
+    fn adjust_font_size(&self, delta: i32) {
+        let next = (self.font_size.get() + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.font_size.set(next);
+        self.font_value_label.set_text(&next.to_string());
+    }
+
     fn push_op(&self, op: EditOp) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let reset_view = matches!(
-            op,
-            EditOp::Rotate90Cw | EditOp::Crop(_) | EditOp::Resize { .. }
-        );
+        let reset_view = matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_));
         if let Some(doc) = self.document.borrow_mut().as_mut() {
             doc.push(op);
         }
@@ -767,88 +887,27 @@ impl ImageEditorInner {
         self.reset_button.set_sensitive(is_dirty);
         self.save_button.set_sensitive(dims.is_some());
 
-        let has_crop = self.pending_crop.get().is_some();
-        self.apply_crop_button.set_visible(has_crop);
-        self.cancel_crop_button.set_visible(has_crop);
+        let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
+        self.crop_pill.set_visible(has_crop);
+
+        let show_text_pill =
+            self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text;
+        self.text_pill.set_visible(show_text_pill);
 
         if let Some((w, h)) = dims {
             self.dimensions_label.set_text(&format!("{w} × {h}"));
+            self.info_pill.set_visible(true);
         } else {
             self.dimensions_label.set_text("");
+            self.info_pill.set_visible(false);
         }
-    }
-
-    fn sync_resize_popover(&self) {
-        let Some((w, h)) = self
-            .document
-            .borrow()
-            .as_ref()
-            .map(EditDocument::current_dimensions)
-        else {
-            return;
-        };
-        self.syncing_resize_spins.set(true);
-        self.resize_width_spin.set_value(f64::from(w));
-        self.resize_height_spin.set_value(f64::from(h));
-        self.syncing_resize_spins.set(false);
-    }
-
-    fn on_resize_width_changed(&self, new_width: i32) {
-        if self.syncing_resize_spins.get() || !self.resize_aspect_check.is_active() {
-            return;
-        }
-        let Some((w, h)) = self
-            .document
-            .borrow()
-            .as_ref()
-            .map(EditDocument::current_dimensions)
-        else {
-            return;
-        };
-        let locked_h = aspect_locked_height(w, h, new_width);
-        self.syncing_resize_spins.set(true);
-        self.resize_height_spin.set_value(f64::from(locked_h));
-        self.syncing_resize_spins.set(false);
-    }
-
-    fn on_resize_height_changed(&self, new_height: i32) {
-        if self.syncing_resize_spins.get() || !self.resize_aspect_check.is_active() {
-            return;
-        }
-        let Some((w, h)) = self
-            .document
-            .borrow()
-            .as_ref()
-            .map(EditDocument::current_dimensions)
-        else {
-            return;
-        };
-        let locked_w = aspect_locked_width(w, h, new_height);
-        self.syncing_resize_spins.set(true);
-        self.resize_width_spin.set_value(f64::from(locked_w));
-        self.syncing_resize_spins.set(false);
-    }
-
-    fn apply_resize(&self) {
-        let width = self
-            .resize_width_spin
-            .value_as_int()
-            .clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-        let height = self
-            .resize_height_spin
-            .value_as_int()
-            .clamp(MIN_IMAGE_DIMENSION, MAX_RESIZE_DIMENSION);
-        self.resize_popover.popdown();
-        self.push_op(EditOp::Resize { width, height });
-        self.status_label
-            .set_text(&format!("Resized to {width} × {height}."));
     }
 
     fn apply_pending_crop(&self) {
         if let Some(rect) = self.pending_crop.take() {
             self.push_op(EditOp::Crop(rect));
             self.status_label
-                .set_text(&format!("Cropped to {} × {}.", rect.width, rect.height));
+                .set_text(&format!("Cropped {} × {}", rect.width, rect.height));
         }
     }
 
@@ -862,33 +921,31 @@ impl ImageEditorInner {
     fn place_text_at_widget(&self, vx: f64, vy: f64) {
         let text = self.text_entry.text().trim().to_string();
         if text.is_empty() {
-            self.status_label
-                .set_text("Type text in the box first, then click the image.");
+            self.status_label.set_text("Type text first, then click");
             self.text_entry.grab_focus();
             return;
         }
         let Some(pos) = self.widget_to_canvas_point(vx, vy) else {
             return;
         };
-        let font_size = self.font_spin.value();
+        let font_size = f64::from(self.font_size.get());
         self.push_op(EditOp::Text {
             position: pos,
             text,
             color: self.color.get(),
             font_size,
         });
-        self.status_label.set_text("Text placed.");
+        self.status_label.set_text("Text placed");
     }
 
     fn begin_drag(&self, start_x: f64, start_y: f64) {
         self.drag_origin_widget.set(Some((start_x, start_y)));
-        match self.tool.get() {
-            EditTool::Pan => {
+        match self.top_mode.get() {
+            TopMode::Pan => {
                 let mut view = self.view.borrow_mut();
                 view.drag_start_pan = Some((view.pan_x, view.pan_y));
             }
-            EditTool::Text => {}
-            EditTool::Crop => {
+            TopMode::Crop => {
                 self.pending_crop.set(None);
                 if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                     *self.draft.borrow_mut() = Some(LiveDraft::Crop { start: pt, end: pt });
@@ -896,24 +953,33 @@ impl ImageEditorInner {
                     self.area.queue_draw();
                 }
             }
-            EditTool::Rect => {
-                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                    *self.draft.borrow_mut() = Some(LiveDraft::Rect { start: pt, end: pt });
-                    self.area.queue_draw();
+            TopMode::Draw => match self.draw_tool.get() {
+                DrawTool::Text => {}
+                DrawTool::Freehand => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
+                        self.area.queue_draw();
+                    }
                 }
-            }
-            EditTool::Arrow => {
-                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                    *self.draft.borrow_mut() = Some(LiveDraft::Arrow { start: pt, end: pt });
-                    self.area.queue_draw();
+                DrawTool::Rect => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        *self.draft.borrow_mut() = Some(LiveDraft::Rect { start: pt, end: pt });
+                        self.area.queue_draw();
+                    }
                 }
-            }
-            EditTool::Freehand => {
-                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                    *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
-                    self.area.queue_draw();
+                DrawTool::Ellipse => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        *self.draft.borrow_mut() = Some(LiveDraft::Ellipse { start: pt, end: pt });
+                        self.area.queue_draw();
+                    }
                 }
-            }
+                DrawTool::Arrow => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        *self.draft.borrow_mut() = Some(LiveDraft::Arrow { start: pt, end: pt });
+                        self.area.queue_draw();
+                    }
+                }
+            },
         }
     }
 
@@ -924,49 +990,50 @@ impl ImageEditorInner {
         let cur_x = sx + offset_x;
         let cur_y = sy + offset_y;
 
-        match self.tool.get() {
-            EditTool::Pan => {
-                let mut view = self.view.borrow_mut();
-                if let Some((px, py)) = view.drag_start_pan {
-                    view.pan_x = px + offset_x;
-                    view.pan_y = py + offset_y;
-                    drop(view);
-                    self.area.queue_draw();
-                }
-            }
-            EditTool::Text => {}
-            _ => {
-                let Some(pt) = self.widget_to_canvas_point(cur_x, cur_y) else {
-                    return;
-                };
-                if let Some(draft) = self.draft.borrow_mut().as_mut() {
-                    match draft {
-                        LiveDraft::Crop { end, .. }
-                        | LiveDraft::Rect { end, .. }
-                        | LiveDraft::Arrow { end, .. } => *end = pt,
-                        LiveDraft::Freehand { points } => {
-                            let far_enough = points.last().is_none_or(|last| {
-                                (pt.x - last.x).hypot(pt.y - last.y) >= 1.5
-                            });
-                            if far_enough {
-                                points.push(pt);
-                            }
-                        }
-                    }
-                }
+        if self.top_mode.get() == TopMode::Pan {
+            let mut view = self.view.borrow_mut();
+            if let Some((px, py)) = view.drag_start_pan {
+                view.pan_x = px + offset_x;
+                view.pan_y = py + offset_y;
+                drop(view);
                 self.area.queue_draw();
             }
+            return;
         }
+        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
+            return;
+        }
+
+        let Some(pt) = self.widget_to_canvas_point(cur_x, cur_y) else {
+            return;
+        };
+        if let Some(draft) = self.draft.borrow_mut().as_mut() {
+            match draft {
+                LiveDraft::Crop { end, .. }
+                | LiveDraft::Rect { end, .. }
+                | LiveDraft::Ellipse { end, .. }
+                | LiveDraft::Arrow { end, .. } => *end = pt,
+                LiveDraft::Freehand { points } => {
+                    let far_enough = points
+                        .last()
+                        .is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 1.5);
+                    if far_enough {
+                        points.push(pt);
+                    }
+                }
+            }
+        }
+        self.area.queue_draw();
     }
 
     fn end_drag(&self, offset_x: f64, offset_y: f64) {
         let origin = self.drag_origin_widget.take();
-        if self.tool.get() == EditTool::Pan {
+        if self.top_mode.get() == TopMode::Pan {
             self.view.borrow_mut().drag_start_pan = None;
             self.area.queue_draw();
             return;
         }
-        if self.tool.get() == EditTool::Text {
+        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
             return;
         }
 
@@ -976,6 +1043,7 @@ impl ImageEditorInner {
                     match draft {
                         LiveDraft::Crop { end, .. }
                         | LiveDraft::Rect { end, .. }
+                        | LiveDraft::Ellipse { end, .. }
                         | LiveDraft::Arrow { end, .. } => *end = pt,
                         LiveDraft::Freehand { points } => points.push(pt),
                     }
@@ -988,7 +1056,7 @@ impl ImageEditorInner {
         };
 
         let color = self.color.get();
-        let line_width = self.stroke_spin.value();
+        let line_width = f64::from(self.stroke_width.get());
 
         match finished {
             LiveDraft::Crop { start, end } => {
@@ -1001,10 +1069,8 @@ impl ImageEditorInner {
                     let rect = CropRect::from_points(start, end, cw, ch);
                     self.pending_crop.set(rect);
                     if let Some(r) = rect {
-                        self.status_label.set_text(&format!(
-                            "Crop selected: {} × {} — click Apply Crop.",
-                            r.width, r.height
-                        ));
+                        self.status_label
+                            .set_text(&format!("Crop {} × {}", r.width, r.height));
                     }
                     self.refresh_controls();
                     self.area.queue_draw();
@@ -1017,6 +1083,24 @@ impl ImageEditorInner {
                 let h = (end.y - start.y).abs();
                 if w >= 2.0 && h >= 2.0 {
                     self.push_op(EditOp::Rect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        line_width,
+                    });
+                } else {
+                    self.area.queue_draw();
+                }
+            }
+            LiveDraft::Ellipse { start, end } => {
+                let x = start.x.min(end.x);
+                let y = start.y.min(end.y);
+                let w = (end.x - start.x).abs();
+                let h = (end.y - start.y).abs();
+                if w >= 2.0 && h >= 2.0 {
+                    self.push_op(EditOp::Ellipse {
                         x,
                         y,
                         width: w,
@@ -1143,7 +1227,7 @@ impl ImageEditorInner {
 
         // Draw live annotation draft or pending crop overlay in canvas coordinates.
         let color = self.color.get();
-        let line_width = self.stroke_spin.value();
+        let line_width = f64::from(self.stroke_width.get());
         if let Some(draft) = self.draft.borrow().as_ref() {
             match draft {
                 LiveDraft::Crop { start, end } => {
@@ -1155,6 +1239,19 @@ impl ImageEditorInner {
                     let x = start.x.min(end.x);
                     let y = start.y.min(end.y);
                     let _ = draw_rect(
+                        cr,
+                        x,
+                        y,
+                        (end.x - start.x).abs(),
+                        (end.y - start.y).abs(),
+                        color,
+                        line_width,
+                    );
+                }
+                LiveDraft::Ellipse { start, end } => {
+                    let x = start.x.min(end.x);
+                    let y = start.y.min(end.y);
+                    let _ = draw_ellipse(
                         cr,
                         x,
                         y,
@@ -1339,61 +1436,116 @@ impl ImageEditorInner {
     }
 }
 
-fn build_resize_popover() -> (MenuButton, Popover, SpinButton, SpinButton, CheckButton, Button) {
-    let box_container = gtk::Box::builder()
+fn build_compact_stepper(title: &str, initial_value: &str) -> (gtk::Box, Button, Label, Button) {
+    let container = gtk::Box::builder()
         .orientation(Orientation::Vertical)
-        .spacing(8)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(10)
-        .margin_end(10)
+        .spacing(4)
+        .halign(gtk::Align::Center)
         .build();
 
-    let w_row = gtk::Box::new(Orientation::Horizontal, 8);
-    let w_label = Label::new(Some("Width:"));
-    w_label.set_width_chars(7);
-    w_label.set_halign(gtk::Align::Start);
-    let width_spin = SpinButton::with_range(
-        f64::from(MIN_IMAGE_DIMENSION),
-        f64::from(MAX_RESIZE_DIMENSION),
-        10.0,
-    );
-    width_spin.set_digits(0);
-    w_row.append(&w_label);
-    w_row.append(&width_spin);
+    let title_label = Label::new(Some(title));
+    title_label.add_css_class("edit-rail-heading");
+    title_label.set_halign(gtk::Align::Center);
 
-    let h_row = gtk::Box::new(Orientation::Horizontal, 8);
-    let h_label = Label::new(Some("Height:"));
-    h_label.set_width_chars(7);
-    h_label.set_halign(gtk::Align::Start);
-    let height_spin = SpinButton::with_range(
-        f64::from(MIN_IMAGE_DIMENSION),
-        f64::from(MAX_RESIZE_DIMENSION),
-        10.0,
-    );
-    height_spin.set_digits(0);
-    h_row.append(&h_label);
-    h_row.append(&height_spin);
-
-    let aspect_check = CheckButton::with_label("Keep aspect ratio");
-    aspect_check.set_active(true);
-
-    let apply_btn = Button::with_label("Apply Resize");
-
-    box_container.append(&w_row);
-    box_container.append(&h_row);
-    box_container.append(&aspect_check);
-    box_container.append(&apply_btn);
-
-    let popover = Popover::builder().child(&box_container).build();
-    let button = MenuButton::builder()
-        .label("Resize")
-        .tooltip_text("Resize image dimensions")
-        .popover(&popover)
+    let row = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(2)
+        .halign(gtk::Align::Center)
         .build();
+
+    let minus_btn = Button::with_label("−");
+    minus_btn.add_css_class("flat");
+    minus_btn.add_css_class("edit-step-btn");
+
+    let value_label = Label::new(Some(initial_value));
+    value_label.add_css_class("edit-step-value");
+    value_label.set_width_chars(3);
+    value_label.set_xalign(0.5);
+
+    let plus_btn = Button::with_label("+");
+    plus_btn.add_css_class("flat");
+    plus_btn.add_css_class("edit-step-btn");
+
+    row.append(&minus_btn);
+    row.append(&value_label);
+    row.append(&plus_btn);
+
+    container.append(&title_label);
+    container.append(&row);
+
+    (container, minus_btn, value_label, plus_btn)
+}
+
+fn icon_tool_toggle(
+    tool: DrawTool,
+    tooltip: &str,
+    group: Option<&ToggleButton>,
+) -> ToggleButton {
+    let button = ToggleButton::new();
+    button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
+    button.add_css_class("edit-icon-tool");
+    if let Some(group) = group {
+        button.set_group(Some(group));
+    }
 
-    (button, popover, width_spin, height_spin, aspect_check, apply_btn)
+    let icon = DrawingArea::builder()
+        .content_width(18)
+        .content_height(18)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        draw_tool_icon(cr, tool, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    button
+}
+
+fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
+    cr.set_source_rgba(0.91, 0.92, 0.95, 0.95);
+    cr.set_line_width(1.7);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+
+    match tool {
+        DrawTool::Freehand => {
+            // Smooth S-curve pen stroke
+            cr.move_to(w * 0.16, h * 0.74);
+            cr.curve_to(w * 0.34, h * 0.22, w * 0.56, h * 0.82, w * 0.84, h * 0.26);
+            let _ = cr.stroke();
+        }
+        DrawTool::Rect => {
+            cr.rectangle(w * 0.18, h * 0.22, w * 0.64, h * 0.56);
+            let _ = cr.stroke();
+        }
+        DrawTool::Ellipse => {
+            cr.save().ok();
+            cr.translate(w * 0.5, h * 0.5);
+            cr.scale(w * 0.34, h * 0.28);
+            cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            cr.restore().ok();
+            let _ = cr.stroke();
+        }
+        DrawTool::Arrow => {
+            cr.move_to(w * 0.20, h * 0.78);
+            cr.line_to(w * 0.80, h * 0.22);
+            cr.move_to(w * 0.46, h * 0.22);
+            cr.line_to(w * 0.80, h * 0.22);
+            cr.line_to(w * 0.80, h * 0.56);
+            let _ = cr.stroke();
+        }
+        DrawTool::Text => {
+            // Crisp geometric "T" glyph
+            cr.move_to(w * 0.20, h * 0.24);
+            cr.line_to(w * 0.80, h * 0.24);
+            cr.move_to(w * 0.50, h * 0.24);
+            cr.line_to(w * 0.50, h * 0.80);
+            cr.move_to(w * 0.36, h * 0.80);
+            cr.line_to(w * 0.64, h * 0.80);
+            let _ = cr.stroke();
+        }
+    }
 }
 
 fn draw_crop_overlay(cr: &Context, rect: CropRect, canvas_w: f64, canvas_h: f64, zoom: f64) {
@@ -1417,7 +1569,7 @@ fn draw_crop_overlay(cr: &Context, rect: CropRect, canvas_w: f64, canvas_h: f64,
     let _ = cr.stroke();
 }
 
-fn tool_toggle(label: &str, tooltip: &str, group: Option<&ToggleButton>) -> ToggleButton {
+fn mode_toggle(label: &str, tooltip: &str, group: Option<&ToggleButton>) -> ToggleButton {
     let button = ToggleButton::with_label(label);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
