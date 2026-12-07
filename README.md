@@ -3,8 +3,9 @@
 Minimal Media is a lightweight personal Linux media viewer written in Rust
 with GTK4. This checkout includes the foundation (M1), mixed-media directory
 library (M2), image viewer (M3), GStreamer playback engine (M4), player UI
-(M5), fullscreen mode and audio/subtitle track selection (M6), and the Phase 2
-audio trim editor (M7). Coding agents: read `AGENTS.md` first.
+(M5), fullscreen mode and audio/subtitle track selection (M6), the audio trim
+editor (M7), and the video trim editor (M8). Coding agents: read `AGENTS.md`
+first.
 
 ## Current scope
 
@@ -20,18 +21,27 @@ audio trim editor (M7). Coding agents: read `AGENTS.md` first.
 - Audio/video playback via GStreamer `playbin` (default) or optional `playbin3`
   with lazy one-time initialization (`gst::init` is never called for images).
 - Video displays through `gtk4paintablesink` and a GTK `Picture`; audio uses
-  GStreamer's automatic audio sink. Player controls include Play/Pause,
-  accurate seek bar with scrub-pause, cubic volume slider, Mute/Unmute,
-  fullscreen mode with auto-hiding chrome, and audio/subtitle track selection
-  (including sidecar and manually loaded external subtitles).
-- Audio trim editor (`trim` Cargo feature): collapsible panel with streaming
-  Cairo waveform (low-rate mono `appsink`, bounded peak memory), draggable
-  Start/End markers, segment-seek region preview, table-driven **Fast Cut**
-  and **Accurate Cut** export (`mp3`, `flac`, `wav`, `ogg`, `aac`) preserving
-  tags and cover art, progress bar, cancel cleanup, and atomic non-destructive
-  save (`original_trimmed.ext`, explicit confirmation before overwrite).
-- Video trim (M8) and image annotation (M9) remain planned for upcoming
-  milestones.
+  GStreamer's automatic audio sink with a centered filename/duration card.
+  Player controls include Play/Pause, accurate seek bar with scrub-pause,
+  cubic volume slider, Mute/Unmute, fullscreen mode with auto-hiding chrome,
+  and audio/subtitle track selection (including sidecar and manually loaded
+  external subtitles).
+- Audio & video trim editor (`trim` Cargo feature):
+  - **Audio (`mp3`, `flac`, `wav`, `ogg`, `aac`):** collapsible panel with
+    streaming Cairo waveform (low-rate mono `appsink`, bounded peak memory),
+    draggable Start/End markers, exact stop-bounded selection preview, and
+    table-driven **Fast Cut** / **Accurate Cut** export preserving tags and
+    cover art.
+  - **Video (`mp4`, `mkv`, `mov`, `avi`):** lightweight instant-open timeline
+    with live frame scrubbing while dragging handles, exact selection preview,
+    and table-driven **Accurate Cut** export (both video+audio and silent
+    clips). Video Fast Cut is disabled because GStreamer stream-copy remuxing
+    proved unreliable in the M8.3 spike.
+  - Safe export defaults to `original_trimmed.ext`, writes to a sibling temp
+    file, atomically renames only after EOS, asks confirmation before
+    overwriting, and cleans up on cancel.
+- Image annotation (M9) and desktop integration (M10) remain planned for
+  upcoming milestones.
 
 ## 1. Target machine prerequisites
 
@@ -56,7 +66,7 @@ pacman -Ss gst-libav
 ```
 
 For M1–M3 the project needs GTK4, Rust, a C build toolchain and pkg-config.
-For M4–M7 it additionally needs the GStreamer core, plugin sets, libav plugin,
+For M4–M8 it additionally needs the GStreamer core, plugin sets, libav plugin,
 GTK4 paintable sink and VA plugin. If the package search confirms these names
 and they are missing, the typical install command is:
 
@@ -171,24 +181,25 @@ buttons are disabled at collection boundaries.
 | `+` / `=` / `-` | Zoom in / zoom out |
 | `0` / Fit button | Fit image to viewport |
 | Rotate button | Rotate image 90 degrees clockwise |
-| Trim button (audio files) | Open/close the audio trim editor (`Esc` closes when not fullscreen) |
+| Trim button (audio/video files) | Open/close the trim editor (`Esc` closes when not fullscreen) |
 
 The Edit button remains disabled until the Phase 3 image annotation milestone (M9).
 
-## 5. Audio trim editor (M7)
+## 5. Audio and video trim editor (M7 & M8)
 
-When an audio file (`mp3`, `flac`, `wav`, `ogg`, `aac`) is open, click **Trim**
-in the header bar:
+When an audio (`mp3`, `flac`, `wav`, `ogg`, `aac`) or video (`mp4`, `mkv`,
+`mov`, `avi`) file is open, click **Trim** in the header bar:
 
-- **Waveform timeline:** Extracted on demand in a background GStreamer pipeline
-  and rendered in Cairo. Drag the green (start) and amber (end) handles to set
-  the trim range; click **Reset** to restore full duration.
-- **Preview Selection:** Plays only the `[start, end]` range using GStreamer
-  segment seek and pauses automatically at the end marker.
-- **Fast Cut vs. Accurate Cut:** Selected from a declarative format/codec table
-  probed against installed GStreamer plugins. Unsupported combinations (such as
-  Fast Cut for native FLAC, where Accurate Cut is already lossless) are disabled
-  with an explanation.
+- **Timeline:** Audio files extract a streaming Cairo waveform on demand;
+  video files open a lightweight timeline immediately and scrub the video
+  frame live as you drag the green (start) and amber (end) handles. Click
+  **Reset** to restore full duration.
+- **Preview Selection:** Plays only the `[start, end]` range and pauses cleanly
+  at the end marker.
+- **Fast Cut vs. Accurate Cut:** Selected from declarative format/codec tables
+  probed against installed GStreamer plugins. Audio supports Fast Cut and
+  Accurate Cut where available (native FLAC uses lossless Accurate Cut); video
+  uses frame-exact Accurate Cut (Fast Cut is disabled).
 - **Safe export:** Defaults to `original_trimmed.ext` in the source folder.
   Writes to a sibling temporary file and atomically renames only after EOS
   succeeds. Overwriting an existing file requires explicit confirmation.

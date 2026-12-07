@@ -19,7 +19,7 @@ Minimal Media is a lightweight, personal Linux media viewer written in Rust:
 It is for one person on one machine, so do not generalise:
 
 - OS: CachyOS (Arch-based). Compositor: Sway. Display: native Wayland
-  (`xdg_shell`, not Xwayland).
+  (`xdg_shell`, not Xwayland). Shell: Fish.
 - Laptop: Acer Aspire 3 A315-57G. Treat CPU and RAM as scarce.
 - Verified there: GTK 4.24.2, GStreamer 1.28.9, Sway 1.12, Rust 1.92 or newer.
   Hardware H.264 decoding works through `vah264dec`; AAC uses `avdec_aac`.
@@ -65,7 +65,7 @@ config file yet. No animations. No libadwaita, Electron or web UI.
    changed lines to finish one step.
 10. **Do not commit to `main` directly** unless the human explicitly instructs
     you to do so. Work on a branch named after the milestone (for example
-    `m8-video-trim`), commit once per step with a short imperative message,
+    `m9-image-edit`), commit once per step with a short imperative message,
     and never force-push. The human merges after testing.
 
 ## 3. Verification chain and definition of done
@@ -85,7 +85,7 @@ Notes:
 - The code is formatted with the maintainer's `cargo fmt`. A newer rustfmt can
   disagree on some files; do not reformat untouched code. In CI, the format
   check is informational only.
-- Current test count: 61. A step that adds logic adds tests. Tests that need
+- Current test count: 64. A step that adds logic adds tests. Tests that need
   GStreamer must return early when it or the element is missing.
 - The CI workflow in `.github/workflows/ci.yml` repeats this chain on push and
   pull request.
@@ -94,7 +94,7 @@ A step is **done** only when: the chain passes, behaviour that needs a display
 has a clear test checklist for the human, the relevant docs are updated
 (section 9), and the human has confirmed the checklist on the laptop.
 
-## 4. Code map (state after M7 + stabilization)
+## 4. Code map (state after M8)
 
 ```
 src/main.rs             tracing setup, calls minimal_media::app::run()
@@ -105,11 +105,12 @@ src/image.rs            ImageViewer widget: coalescing worker queue, cache, zoom
 src/playback/mod.rs     playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
 src/playback/session.rs PlaybackSession: playbin pipeline, flags, bus watch, seek/segment, audio & subtitle tracks
 src/playback/view.rs    PlayerView: stack, video picture, audio-only view, scrub-pause seek bar, cubic volume, tracks popover
-src/trim/mod.rs         trim module exports (`TrimPanel`, range model, waveform, export)
+src/trim/mod.rs         trim module exports (`TrimPanel`, range model, waveform, audio & video export)
 src/trim/model.rs       TrimRange, TrimMode, output/temp path helpers, extension guard, atomic commit
 src/trim/waveform.rs    Streaming GStreamer appsink waveform extractor with bounded PeakReducer
-src/trim/export.rs      Table-driven audio export engine (Fast Cut / Accurate Cut), tag & cover-art preservation
-src/trim/view.rs        TrimPanel: Cairo waveform timeline, draggable Start/End handles, preview, safe export UI
+src/trim/export.rs      Table-driven audio export engine (Fast Cut / Accurate Cut), shared range probe & export guards
+src/trim/video_export.rs Table-driven video export engine (Accurate Cut for mp4/mkv/mov/avi, video+audio and silent clips)
+src/trim/view.rs        TrimPanel: Cairo waveform/video timeline, live frame scrubbing, draggable handles, preview, safe export UI
 data/style.css          application-owned dark CSS
 scripts/preflight.sh    reports toolchain, GTK, Sway and GStreamer plugin status
 docs/DECISIONS.md       decision log per milestone (append, never rewrite history)
@@ -183,9 +184,10 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
 - Seeking uses `FLUSH | ACCURATE`. Seek bar uses `EventControllerLegacy` in
   Capture phase for scrub-pause (pauses while dragging, commits one seek on
   release). Volume uses a cubic curve (`v^3`) persisted across tracks.
-- Segment preview (`play_segment`) uses `FLUSH | ACCURATE | SEGMENT` and
-  pauses on `MessageView::SegmentDone`; normal seeks or play/pause clear the
-  segment stop boundary.
+- Selection preview (`play_segment`) uses a stop-bounded `FLUSH | ACCURATE`
+  seek (without `SEGMENT`) so sinks finish rendering right up to `end` before
+  emitting `Eos` and pausing; normal seeks or play/pause clear the stop
+  boundary.
 - `Drop` sets the pipeline to NULL before the bus watch guard is released.
 
 ### Trim (`src/trim/`)
@@ -195,13 +197,22 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
   and guarded atomic `commit_temporary_export` live in `src/trim/model.rs`.
 - `src/trim/waveform.rs`: short-lived `uridecodebin -> audioconvert ->
   audioresample -> appsink` (`sync=false`, 4 kHz mono `S16LE`) pipeline with
-  `no-more-pads` guard and bounded `PeakReducer` (600 buckets default).
+  `no-more-pads` guard and bounded `PeakReducer` (600 buckets default). Used
+  for audio files only.
 - `src/trim/export.rs`: declarative `AUDIO_EXPORT_TABLE` (`mp3`, `flac`, `wav`,
   `ogg`, `aac`) probed against installed GStreamer factories. Pad probe drops
-  pre-seek buffers/flush events and out-of-range frames while preserving
-  `BufferFlags::HEADER` buffers and tracking progress accurately from accepted
-  buffers. `TagSetter` preserves tags and embedded cover art.
-- `src/trim/view.rs`: collapsible `TrimPanel` with Cairo waveform, draggable
+  pre-seek buffers/flush events and out-of-range frames while waiting for the
+  post-seek `Segment` event, preserving `BufferFlags::HEADER` buffers, and
+  tracking progress accurately from accepted buffers. `TagSetter` preserves
+  tags and embedded cover art.
+- `src/trim/video_export.rs`: declarative `VIDEO_EXPORT_TABLE` (`mp4`, `mkv`,
+  `mov`, `avi`) supporting Accurate Cut for both video+audio and silent video
+  clips via `uridecodebin` + per-stream `queue` branches + `muxer` + `filesink`.
+  Video Fast Cut is intentionally disabled after the M8.3 GStreamer spike
+  proved unreliable; the maintainer confirmed Accurate Cut is sufficient and
+  no `ffmpeg-export` fallback is needed.
+- `src/trim/view.rs`: collapsible `TrimPanel` with Cairo waveform (audio) or
+  lightweight timeline with live throttled frame scrubbing (video), draggable
   Start/End handles, live playhead sync, `Preview Selection`, `Reset`, mode
   toggles, overwrite confirmation `AlertDialog`, progress bar, and `Cancel`.
 
@@ -209,20 +220,21 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
 
 - `NON_UNIQUE | HANDLES_OPEN`: each launch is its own process/window.
 - Header bar: Open, Previous, Next, Zoom In, Zoom Out, Fit, Rotate, Fullscreen,
-  Trim (audio files), Edit (disabled until M9).
+  Trim (audio & video files), Edit (disabled until M9).
 - Fullscreen (`F`, `F11`, double-click, button; `Esc` exits) auto-hides the
   header bar, trim panel, playback controls, and cursor after 2.5 s of pointer
   inactivity.
 - Shortcuts run in `PropagationPhase::Capture` (skipped when a text input has
   focus or the Tracks popover is open). Active trim exports ask confirmation
-  before switching media, and overwriting the currently open audio file reloads
+  before switching media, and overwriting the currently open media file reloads
   it automatically.
 
 ## 5. Decisions already made (do not revisit without asking)
 
-- GStreamer only, no FFmpeg binary. If "Fast Cut" (stream copy) later proves
-  unreliable in GStreamer for video, the fallback is an optional Cargo feature
-  `ffmpeg-export`, off by default, and only with the human's approval.
+- GStreamer only, no FFmpeg binary. Video Fast Cut (GStreamer stream copy) was
+  spiked in M8.3, proved unreliable (pipeline stalls in `parsebin` + muxer
+  remuxing), and was disabled by maintainer decision; Accurate Cut is
+  sufficient for video trim and `ffmpeg-export` is not added.
 - Five top-level modules: `app`, `library`, `image`, `playback`, `trim`.
 - Compile-time modularity through Cargo features, not a runtime plugin system.
 - No `image` or `imageproc` crate; GdkPixbuf and Cairo only. No serde/TOML
@@ -250,6 +262,7 @@ Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"` with `v4_12`,
 | M5 player UI | done | `PlayerView` split, accurate seek bar with scrub-pause, cubic volume, mute, keyboard shortcuts, audio-only card |
 | M6 polish & tracks | done | Fullscreen mode with auto-hiding chrome, landscape fit scaling, audio & subtitle track selection, Capture-phase shortcuts |
 | M7 audio trim | done | Shared trim model, streaming Cairo waveform, segment preview, table-driven Fast/Accurate Cut export with tag & cover-art preservation, post-M7 stabilization |
+| M8 video trim | done | Table-driven video Accurate Cut (`mp4`, `mkv`, `mov`, `avi`) for A/V & silent clips, lightweight video timeline with live frame scrubbing, sink-synced Preview Selection; GStreamer Fast Cut spiked and disabled by maintainer decision |
 
 Still pending from earlier milestones: formal cold-start timing,
 `VmRSS`/`VmHWM`/`smaps_rollup` numbers, and the 200-media-switch RSS stability
@@ -268,12 +281,6 @@ test in `docs/PERF.md`.
   `grep -E '^(Rss|Pss|Pss_Anon)' /proc/$pid/smaps_rollup`.
 
 ## 8. Remaining roadmap
-
-### Phase 2: trim (continued)
-
-**M8: video trim.** Accurate Cut first. Then a spike of Fast Cut across the
-supported container/codec table (keyframe-snapped; show the actual start and
-end). Decide about the optional ffmpeg fallback together with the human.
 
 ### Phase 3: image editing
 
@@ -303,8 +310,8 @@ stability test).
    - `docs/PERF.md`: add measurements only as the human reports them; leave
      unknown values as "pending", never infer them.
    - `README.md`: keep "Current scope" and the test sections accurate.
-6. Commit on the milestone branch. Do not start the next step before the human
-   confirms the current one.
+6. Commit on the milestone branch (or `main` when instructed). Do not start the
+   next step before the human confirms the current one.
 
 When you report, separate three things clearly: what you verified here, what
 you could not verify, and what the human must test.
