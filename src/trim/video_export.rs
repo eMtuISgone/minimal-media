@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use gstreamer as gst;
 use gst::prelude::*;
 use gtk::gio::prelude::*;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::export::{
     apply_tags_to_tail, compute_export_progress, handle_bus_message, install_trim_range_probe,
