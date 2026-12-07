@@ -727,7 +727,8 @@ fn run_export_pipeline(
 /// 1. When `filter_pre_seek` is true, drops all buffers, buffer lists, pre-seek
 ///    segments, premature EOS, and the `FlushStart`/`FlushStop` pair until
 ///    `FlushStop` arrives so encoders/muxers/filesink only see post-seek data.
-/// 2. After `FlushStop` (or immediately for full-duration exports), preserves
+/// 2. After `FlushStop` (or immediately for full-duration exports), waits for
+///    the post-seek `Segment` event before letting buffers through, preserves
 ///    codec `HEADER` buffers, drops non-header frames outside `[start_ns, end_ns]`,
 ///    and updates `probe_progress` from accepted buffer PTS and duration.
 pub(crate) fn install_trim_range_probe(
@@ -737,6 +738,7 @@ pub(crate) fn install_trim_range_probe(
     probe_progress: Arc<AtomicU64>,
 ) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
+    let segment_seen = AtomicBool::new(!filter_pre_seek);
     let accumulated_ns = AtomicU64::new(0);
     let start_ns = range.start_ns();
     let end_ns = range.end_ns();
@@ -766,13 +768,24 @@ pub(crate) fn install_trim_range_probe(
         }
 
         match &info.data {
+            Some(gst::PadProbeData::Event(event)) => {
+                if matches!(event.view(), gst::EventView::Segment(..)) {
+                    segment_seen.store(true, Ordering::Release);
+                }
+            }
             Some(gst::PadProbeData::Buffer(buffer)) => {
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
                 if filter_pre_seek && is_buffer_out_of_range(buffer, start_ns, end_ns) {
                     return gst::PadProbeReturn::Drop;
                 }
                 record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
             }
             Some(gst::PadProbeData::BufferList(list)) => {
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
                 let mut saw_any = false;
                 let mut any_kept = false;
                 for buffer in list.iter() {
