@@ -4,7 +4,9 @@
 //! - Top bar: `Pan / Crop / Draw / Rotate / Undo / Redo / Reset / Fullscreen / Save… / Done`.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`), 2×3
-//!   color palette, and compact Stroke & Font steppers.
+//!   color palette, and compact Stroke & Font steppers. Starts with no draw
+//!   tool selected (canvas pans like `Pan` mode) and clicking an active tool
+//!   returns to that unfocused state without closing the Draw rail.
 //! - Floating bottom overlays over the canvas for Crop confirmation, Text
 //!   entry, and subtle dimensions/status feedback.
 
@@ -118,9 +120,11 @@ struct ImageEditorInner {
     save_button: Button,
     stroke_value_label: Label,
     font_value_label: Label,
+    draw_tool_buttons: Vec<(ToggleButton, DrawTool)>,
+    syncing_draw_tools: Cell<bool>,
     color_buttons: Vec<(Button, EditColor)>,
     top_mode: Cell<TopMode>,
-    draw_tool: Cell<DrawTool>,
+    draw_tool: Cell<Option<DrawTool>>,
     color: Cell<EditColor>,
     stroke_width: Cell<i32>,
     font_size: Cell<i32>,
@@ -173,7 +177,7 @@ impl ImageEditor {
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
 
-        let fullscreen_button = flat_button("Fullscreen", "Toggle fullscreen (F / F11)");
+        let fullscreen_button = flat_button("Fullscreen", "Toggle fullscreen");
         let save_button = Button::with_label("Save…");
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
@@ -260,6 +264,8 @@ impl ImageEditor {
         canvas_overlay.add_overlay(&info_pill);
 
         // Right vertical Draw sidebar (hidden unless Draw mode is active).
+        // Tool buttons are intentionally ungrouped so clicking an active tool
+        // returns to an unfocused (Pan-like) state while keeping Draw open.
         let draw_sidebar = gtk::Box::builder()
             .orientation(Orientation::Vertical)
             .spacing(10)
@@ -274,18 +280,25 @@ impl ImageEditor {
             .halign(gtk::Align::Center)
             .build();
 
-        let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw", None);
-        freehand_btn.set_active(true);
-        let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle", Some(&freehand_btn));
-        let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse", Some(&freehand_btn));
-        let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow", Some(&freehand_btn));
-        let text_btn = icon_tool_toggle(DrawTool::Text, "Text", Some(&freehand_btn));
+        let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
+        let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
+        let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
+        let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow (click again to unselect)");
+        let text_btn = icon_tool_toggle(DrawTool::Text, "Text (click again to unselect)");
 
         tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
         tools_grid.attach(&rect_btn, 1, 0, 1, 1);
         tools_grid.attach(&ellipse_btn, 0, 1, 1, 1);
         tools_grid.attach(&arrow_btn, 1, 1, 1, 1);
         tools_grid.attach(&text_btn, 0, 2, 2, 1);
+
+        let draw_tool_buttons = vec![
+            (freehand_btn, DrawTool::Freehand),
+            (rect_btn, DrawTool::Rect),
+            (ellipse_btn, DrawTool::Ellipse),
+            (arrow_btn, DrawTool::Arrow),
+            (text_btn, DrawTool::Text),
+        ];
 
         let color_grid = Grid::builder()
             .row_spacing(6)
@@ -350,9 +363,11 @@ impl ImageEditor {
             save_button,
             stroke_value_label,
             font_value_label,
+            draw_tool_buttons,
+            syncing_draw_tools: Cell::new(false),
             color_buttons,
             top_mode: Cell::new(TopMode::Pan),
-            draw_tool: Cell::new(DrawTool::Freehand),
+            draw_tool: Cell::new(None),
             color: Cell::new(EditColor::RED),
             stroke_width: Cell::new(4),
             font_size: Cell::new(28),
@@ -373,11 +388,6 @@ impl ImageEditor {
             &pan_btn,
             &crop_btn,
             &draw_btn,
-            &freehand_btn,
-            &rect_btn,
-            &ellipse_btn,
-            &arrow_btn,
-            &text_btn,
             &rotate_btn,
             &apply_crop_btn,
             &cancel_crop_btn,
@@ -411,12 +421,12 @@ impl ImageEditor {
             self.inner.fullscreen_button.set_label("Exit Fullscreen");
             self.inner
                 .fullscreen_button
-                .set_tooltip_text(Some("Exit fullscreen (Esc / F / F11)"));
+                .set_tooltip_text(Some("Exit fullscreen (Esc)"));
         } else {
             self.inner.fullscreen_button.set_label("Fullscreen");
             self.inner
                 .fullscreen_button
-                .set_tooltip_text(Some("Toggle fullscreen (F / F11)"));
+                .set_tooltip_text(Some("Toggle fullscreen"));
         }
     }
 
@@ -466,11 +476,6 @@ impl ImageEditorInner {
         pan_btn: &ToggleButton,
         crop_btn: &ToggleButton,
         draw_btn: &ToggleButton,
-        freehand_btn: &ToggleButton,
-        rect_btn: &ToggleButton,
-        ellipse_btn: &ToggleButton,
-        arrow_btn: &ToggleButton,
-        text_btn: &ToggleButton,
         rotate_btn: &Button,
         apply_crop_btn: &Button,
         cancel_crop_btn: &Button,
@@ -495,19 +500,12 @@ impl ImageEditorInner {
             });
         }
 
-        for (btn, tool) in [
-            (freehand_btn, DrawTool::Freehand),
-            (rect_btn, DrawTool::Rect),
-            (ellipse_btn, DrawTool::Ellipse),
-            (arrow_btn, DrawTool::Arrow),
-            (text_btn, DrawTool::Text),
-        ] {
+        for (btn, tool) in &self.draw_tool_buttons {
             let weak = Rc::downgrade(self);
+            let target_tool = *tool;
             btn.connect_toggled(move |button| {
-                if button.is_active() {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.select_draw_tool(tool);
-                    }
+                if let Some(inner) = weak.upgrade() {
+                    inner.on_draw_tool_toggled(target_tool, button.is_active());
                 }
             });
         }
@@ -666,7 +664,7 @@ impl ImageEditorInner {
         click.connect_released(move |_gesture, _n_press, x, y| {
             if let Some(inner) = weak.upgrade() {
                 if inner.top_mode.get() == TopMode::Draw
-                    && inner.draw_tool.get() == DrawTool::Text
+                    && inner.draw_tool.get() == Some(DrawTool::Text)
                 {
                     inner.place_text_at_widget(x, y);
                 }
@@ -697,6 +695,23 @@ impl ImageEditorInner {
         self.area.add_controller(drag);
     }
 
+    fn is_panning_mode(&self) -> bool {
+        self.top_mode.get() == TopMode::Pan
+            || (self.top_mode.get() == TopMode::Draw && self.draw_tool.get().is_none())
+    }
+
+    fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
+        self.syncing_draw_tools.set(true);
+        for (btn, tool) in &self.draw_tool_buttons {
+            let should_be_active = selected == Some(*tool);
+            if btn.is_active() != should_be_active {
+                btn.set_active(should_be_active);
+            }
+        }
+        self.syncing_draw_tools.set(false);
+        self.draw_tool.set(selected);
+    }
+
     fn open(&self, path: PathBuf) -> Result<(), String> {
         let original = load_original_surface(&path)?;
         let width = original.width();
@@ -711,6 +726,7 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
+        self.set_draw_tool_selection(None);
         *self.view.borrow_mut() = ViewTransform::default();
 
         if let Some(fallback) = preferred_fallback_extension(&path) {
@@ -737,6 +753,7 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
+        self.set_draw_tool_selection(None);
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
         self.crop_pill.set_visible(false);
@@ -751,17 +768,24 @@ impl ImageEditorInner {
         }
         self.draw_sidebar.set_visible(mode == TopMode::Draw);
         self.refresh_controls();
-        if mode == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
+        if mode == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
             self.text_entry.grab_focus();
         }
         self.area.queue_draw();
     }
 
-    fn select_draw_tool(&self, tool: DrawTool) {
-        self.draw_tool.set(tool);
+    fn on_draw_tool_toggled(&self, tool: DrawTool, active: bool) {
+        if self.syncing_draw_tools.get() {
+            return;
+        }
+        if active {
+            self.set_draw_tool_selection(Some(tool));
+        } else if self.draw_tool.get() == Some(tool) {
+            self.set_draw_tool_selection(None);
+        }
         *self.draft.borrow_mut() = None;
         self.refresh_controls();
-        if self.top_mode.get() == TopMode::Draw && tool == DrawTool::Text {
+        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
             self.text_entry.grab_focus();
         }
         self.area.queue_draw();
@@ -891,7 +915,7 @@ impl ImageEditorInner {
         self.crop_pill.set_visible(has_crop);
 
         let show_text_pill =
-            self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text;
+            self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text);
         self.text_pill.set_visible(show_text_pill);
 
         if let Some((w, h)) = dims {
@@ -940,11 +964,14 @@ impl ImageEditorInner {
 
     fn begin_drag(&self, start_x: f64, start_y: f64) {
         self.drag_origin_widget.set(Some((start_x, start_y)));
+        if self.is_panning_mode() {
+            let mut view = self.view.borrow_mut();
+            view.drag_start_pan = Some((view.pan_x, view.pan_y));
+            return;
+        }
+
         match self.top_mode.get() {
-            TopMode::Pan => {
-                let mut view = self.view.borrow_mut();
-                view.drag_start_pan = Some((view.pan_x, view.pan_y));
-            }
+            TopMode::Pan => {}
             TopMode::Crop => {
                 self.pending_crop.set(None);
                 if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
@@ -954,26 +981,26 @@ impl ImageEditorInner {
                 }
             }
             TopMode::Draw => match self.draw_tool.get() {
-                DrawTool::Text => {}
-                DrawTool::Freehand => {
+                None | Some(DrawTool::Text) => {}
+                Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
                         self.area.queue_draw();
                     }
                 }
-                DrawTool::Rect => {
+                Some(DrawTool::Rect) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Rect { start: pt, end: pt });
                         self.area.queue_draw();
                     }
                 }
-                DrawTool::Ellipse => {
+                Some(DrawTool::Ellipse) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Ellipse { start: pt, end: pt });
                         self.area.queue_draw();
                     }
                 }
-                DrawTool::Arrow => {
+                Some(DrawTool::Arrow) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Arrow { start: pt, end: pt });
                         self.area.queue_draw();
@@ -990,7 +1017,7 @@ impl ImageEditorInner {
         let cur_x = sx + offset_x;
         let cur_y = sy + offset_y;
 
-        if self.top_mode.get() == TopMode::Pan {
+        if self.is_panning_mode() {
             let mut view = self.view.borrow_mut();
             if let Some((px, py)) = view.drag_start_pan {
                 view.pan_x = px + offset_x;
@@ -1000,7 +1027,7 @@ impl ImageEditorInner {
             }
             return;
         }
-        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
+        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
             return;
         }
 
@@ -1028,12 +1055,12 @@ impl ImageEditorInner {
 
     fn end_drag(&self, offset_x: f64, offset_y: f64) {
         let origin = self.drag_origin_widget.take();
-        if self.top_mode.get() == TopMode::Pan {
+        if self.is_panning_mode() {
             self.view.borrow_mut().drag_start_pan = None;
             self.area.queue_draw();
             return;
         }
-        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == DrawTool::Text {
+        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
             return;
         }
 
@@ -1476,18 +1503,11 @@ fn build_compact_stepper(title: &str, initial_value: &str) -> (gtk::Box, Button,
     (container, minus_btn, value_label, plus_btn)
 }
 
-fn icon_tool_toggle(
-    tool: DrawTool,
-    tooltip: &str,
-    group: Option<&ToggleButton>,
-) -> ToggleButton {
+fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     let button = ToggleButton::new();
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
     button.add_css_class("edit-icon-tool");
-    if let Some(group) = group {
-        button.set_group(Some(group));
-    }
 
     let icon = DrawingArea::builder()
         .content_width(18)
