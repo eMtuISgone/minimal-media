@@ -82,6 +82,15 @@ pub struct ExportRequest {
     pub allow_overwrite: bool,
 }
 
+/// Result of a completed audio or video trim export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportOutcome {
+    pub path: PathBuf,
+    /// Actual exported `[start_ns, end_ns]` when the cut snapped to stream
+    /// boundaries (such as keyframe-snapped video Fast Cut).
+    pub actual_range_ns: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ModeSpec {
     Pipeline {
@@ -273,7 +282,7 @@ fn probe_mode_spec(spec: ModeSpec) -> ModeAvailability {
 pub struct ExportJob {
     cancel: Arc<AtomicBool>,
     progress_bits: Arc<AtomicU64>,
-    result_rx: Receiver<Result<PathBuf, String>>,
+    result_rx: Receiver<Result<ExportOutcome, String>>,
 }
 
 impl ExportJob {
@@ -290,7 +299,7 @@ impl ExportJob {
     fn start_with_worker(
         thread_name: &str,
         request: ExportRequest,
-        runner: fn(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>,
+        runner: fn(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<ExportOutcome, String>,
     ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -324,7 +333,7 @@ impl ExportJob {
     }
 
     /// Non-blocking completion poll from the GTK main thread.
-    pub fn try_recv(&self) -> Option<Result<PathBuf, String>> {
+    pub fn try_recv(&self) -> Option<Result<ExportOutcome, String>> {
         match self.result_rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -389,7 +398,7 @@ pub fn export_audio_sync(
     request: &ExportRequest,
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
-) -> Result<PathBuf, String> {
+) -> Result<ExportOutcome, String> {
     validate_export_extension(&request.source, &request.destination)?;
     if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
@@ -446,7 +455,10 @@ pub fn export_audio_sync(
         destination = %request.destination.display(),
         "Completed audio trim export"
     );
-    Ok(request.destination.clone())
+    Ok(ExportOutcome {
+        path: request.destination.clone(),
+        actual_range_ns: None,
+    })
 }
 
 fn run_export_pipeline(
@@ -856,7 +868,7 @@ pub(crate) fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::Tag
     }
 }
 
-fn compute_export_progress_elapsed(elapsed_ns: u64, range: TrimRange) -> f64 {
+pub(crate) fn compute_export_progress_elapsed(elapsed_ns: u64, range: TrimRange) -> f64 {
     let selected = range.selected_duration_ns();
     if selected == 0 {
         return 1.0;

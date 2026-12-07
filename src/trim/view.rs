@@ -842,12 +842,21 @@ impl TrimPanelInner {
             self.cancel_export_button.set_visible(false);
             self.refresh_range_labels_and_controls();
             match outcome {
-                Ok(saved_path) => {
+                Ok(export) => {
+                    let saved_path = export.path;
                     let name = saved_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| saved_path.display().to_string());
-                    self.status_label.set_text(&format!("Saved: {name}"));
+                    let status_text = match export.actual_range_ns {
+                        Some((actual_start, actual_end)) => format!(
+                            "Saved: {name} (actual {} — {})",
+                            format_timestamp_tenths(actual_start),
+                            format_timestamp_tenths(actual_end),
+                        ),
+                        None => format!("Saved: {name}"),
+                    };
+                    self.status_label.set_text(&status_text);
                     // Defer the completion callback until after this timeout
                     // callback returns so closing/reloading the panel cannot
                     // remove the currently executing GLib timer source.
