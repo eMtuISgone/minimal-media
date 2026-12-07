@@ -90,3 +90,64 @@ window.minimal-media label.trim-status {
   color: #c7cedc;
   font-size: 0.9em;
 }
+
+window.minimal-media .edit-toolbar {
+  padding: 6px 12px;
+  border-bottom: 1px solid #30343d;
+  background-color: #1d2028;
+}
+
+window.minimal-media .edit-options-bar {
+  padding: 6px 12px;
+  border-bottom: 1px solid #30343d;
+  background-color: #181b22;
+}
+
+window.minimal-media label.edit-meta-label {
+  color: #9aa3b5;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+
+window.minimal-media label.edit-status-label {
+  color: #c7cedc;
+  font-size: 0.9em;
+}
+
+window.minimal-media button.edit-swatch {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 11px;
+  border: 2px solid #3b404b;
+  background-image: none;
+}
+
+window.minimal-media button.edit-swatch.is-selected {
+  border-color: #e8eaf0;
+  box-shadow: 0 0 0 1px #52adf9;
+}
+
+window.minimal-media button.edit-swatch-red {
+  background-color: #f24c4c;
+}
+
+window.minimal-media button.edit-swatch-amber {
+  background-color: #f5b838;
+}
+
+window.minimal-media button.edit-swatch-green {
+  background-color: #47d185;
+}
+
+window.minimal-media button.edit-swatch-blue {
+  background-color: #52adf9;
+}
+
+window.minimal-media button.edit-swatch-white {
+  background-color: #f7f9ff;
+}
+
+window.minimal-media button.edit-swatch-black {
+  background-color: #101217;
+}

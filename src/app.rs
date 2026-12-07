@@ -1,7 +1,7 @@
 //! GTK application shell, active media state and image/player integration.
 
 use std::cell::{Cell, RefCell};
-#[cfg(feature = "trim")]
+#[cfg(any(feature = "trim", feature = "image-edit"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,6 +15,8 @@ use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Button, CssProvider, HeaderBar, Label, Orientation};
 use tracing::{info, warn};
 
+#[cfg(feature = "image-edit")]
+use crate::image::ImageEditor;
 use crate::image::ImageViewer;
 use crate::library::{MediaItem, MediaKind, MediaLibrary};
 
@@ -107,6 +109,10 @@ struct AppController {
     header_bar: HeaderBar,
     content: gtk::Box,
     viewer: ImageViewer,
+    #[cfg(feature = "image-edit")]
+    image_stack: gtk::Stack,
+    #[cfg(feature = "image-edit")]
+    image_editor: ImageEditor,
     library: RefCell<Option<MediaLibrary>>,
     previous_button: Button,
     next_button: Button,
@@ -138,7 +144,13 @@ impl AppController {
         let trim_button = toolbar_button("Trim", "Open audio or video trim editor");
         #[cfg(feature = "trim")]
         trim_button.set_sensitive(false);
-        let edit_button = toolbar_button("Edit", "Image editing is planned for Phase 3");
+        #[cfg(feature = "image-edit")]
+        let edit_button = toolbar_button("Edit", "Open image annotation and transform editor");
+        #[cfg(not(feature = "image-edit"))]
+        let edit_button = toolbar_button(
+            "Edit",
+            "Image editing is disabled in this build (Cargo feature: image-edit)",
+        );
         edit_button.set_sensitive(false);
 
         header_bar.pack_start(&open_button);
@@ -159,7 +171,21 @@ impl AppController {
             .vexpand(true)
             .build();
 
-        #[cfg(feature = "playback")]
+        #[cfg(feature = "image-edit")]
+        let (image_stack, image_editor) = {
+            let stack = gtk::Stack::new();
+            stack.set_hexpand(true);
+            stack.set_vexpand(true);
+            let editor = ImageEditor::new();
+            stack.add_named(&viewer.widget(), Some("view"));
+            stack.add_named(editor.widget(), Some("edit"));
+            stack.set_visible_child_name("view");
+            (stack, editor)
+        };
+
+        #[cfg(all(feature = "playback", feature = "image-edit"))]
+        let player = PlayerView::new(&image_stack);
+        #[cfg(all(feature = "playback", not(feature = "image-edit")))]
         let player = PlayerView::new(&viewer.widget());
 
         #[cfg(feature = "trim")]
@@ -173,7 +199,9 @@ impl AppController {
             content.append(player.controls_widget());
         }
 
-        #[cfg(not(feature = "playback"))]
+        #[cfg(all(not(feature = "playback"), feature = "image-edit"))]
+        content.append(&image_stack);
+        #[cfg(all(not(feature = "playback"), not(feature = "image-edit")))]
         content.append(&viewer.widget());
 
         let window = ApplicationWindow::builder()
@@ -191,6 +219,10 @@ impl AppController {
             header_bar,
             content,
             viewer,
+            #[cfg(feature = "image-edit")]
+            image_stack,
+            #[cfg(feature = "image-edit")]
+            image_editor,
             library: RefCell::new(None),
             previous_button,
             next_button,
@@ -203,6 +235,8 @@ impl AppController {
                 rotate: rotate_button,
                 #[cfg(feature = "trim")]
                 trim: trim_button,
+                #[cfg(feature = "image-edit")]
+                edit: edit_button,
             },
             fullscreen_hide_source: RefCell::new(None),
             last_pointer_pos: Cell::new(None),
@@ -289,6 +323,30 @@ impl AppController {
             });
         }
 
+        #[cfg(feature = "image-edit")]
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.edit.connect_clicked(move |_| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.toggle_image_editor();
+                }
+            });
+
+            let weak = Rc::downgrade(self);
+            self.image_editor.set_on_saved(move |saved_path| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.on_image_saved(saved_path);
+                }
+            });
+
+            let weak = Rc::downgrade(self);
+            self.image_editor.set_on_closed(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.finish_close_image_editor();
+                }
+            });
+        }
+
         let weak = Rc::downgrade(self);
         self.window.connect_fullscreened_notify(move |_| {
             if let Some(controller) = weak.upgrade() {
@@ -311,7 +369,9 @@ impl AppController {
         double_click.connect_released(move |_gesture, n_press, _x, _y| {
             if n_press == 2 {
                 if let Some(controller) = weak.upgrade() {
-                    controller.toggle_fullscreen();
+                    if !controller.is_image_editor_open() {
+                        controller.toggle_fullscreen();
+                    }
                 }
             }
         });
@@ -335,15 +395,52 @@ impl AppController {
                 focus.is::<gtk::Entry>()
                     || focus.is::<gtk::TextView>()
                     || focus.is::<gtk::SearchEntry>()
+                    || focus.is::<gtk::SpinButton>()
             }) {
                 return gtk::glib::Propagation::Proceed;
             }
 
-            if controller.is_tracks_popover_open() {
+            if controller.is_any_popover_open() {
                 return gtk::glib::Propagation::Proceed;
             }
 
             let control_pressed = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift_pressed = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+
+            #[cfg(feature = "image-edit")]
+            if controller.is_image_editor_open() {
+                if control_pressed {
+                    if let Some(ch) = key.to_unicode() {
+                        if ch.eq_ignore_ascii_case(&'s') {
+                            controller.image_editor.open_save_dialog();
+                            return gtk::glib::Propagation::Stop;
+                        }
+                        if ch.eq_ignore_ascii_case(&'z') {
+                            if shift_pressed {
+                                controller.image_editor.redo();
+                            } else {
+                                controller.image_editor.undo();
+                            }
+                            return gtk::glib::Propagation::Stop;
+                        }
+                        if ch.eq_ignore_ascii_case(&'y') {
+                            controller.image_editor.redo();
+                            return gtk::glib::Propagation::Stop;
+                        }
+                    }
+                }
+                if key == gdk::Key::Escape {
+                    if controller.is_fullscreen() {
+                        controller.exit_fullscreen();
+                    } else {
+                        controller.image_editor.request_close();
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
+                return gtk::glib::Propagation::Proceed;
+            }
+            let _ = shift_pressed;
+
             if control_pressed
                 && key
                     .to_unicode()
@@ -444,6 +541,83 @@ impl AppController {
         self.window.add_controller(key_controller);
     }
 
+    #[cfg(feature = "image-edit")]
+    fn is_image_editor_open(&self) -> bool {
+        self.image_stack.visible_child_name().as_deref() == Some("edit")
+    }
+
+    #[cfg(not(feature = "image-edit"))]
+    fn is_image_editor_open(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "image-edit")]
+    fn toggle_image_editor(&self) {
+        if self.is_image_editor_open() {
+            self.image_editor.request_close();
+            return;
+        }
+        let image_path = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .filter(|item| item.kind == MediaKind::Image)
+            .map(|item| item.path.clone());
+        if let Some(path) = image_path {
+            match self.image_editor.open(path.clone()) {
+                Ok(()) => {
+                    self.image_stack.set_visible_child_name("edit");
+                    self.update_navigation_buttons();
+                }
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "Could not open image in editor");
+                    self.viewer
+                        .show_message(&format!("Could not open image for editing.\n{error}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "image-edit")]
+    fn finish_close_image_editor(&self) {
+        self.image_stack.set_visible_child_name("view");
+        self.update_navigation_buttons();
+    }
+
+    #[cfg(feature = "image-edit")]
+    fn close_image_editor(&self) {
+        if self.is_image_editor_open() {
+            self.image_editor.close_and_clear();
+            self.image_stack.set_visible_child_name("view");
+        }
+    }
+
+    #[cfg(not(feature = "image-edit"))]
+    fn close_image_editor(&self) {}
+
+    #[cfg(feature = "image-edit")]
+    fn on_image_saved(&self, saved_path: &Path) {
+        self.viewer.invalidate_cache(saved_path);
+        let reload_path = {
+            let mut lib_ref = self.library.borrow_mut();
+            if let Some(lib) = lib_ref.as_mut() {
+                if let Err(error) = lib.refresh() {
+                    warn!(%error, "Could not refresh media library after saving edited image");
+                }
+                lib.current()
+                    .filter(|item| paths_match(&item.path, saved_path))
+                    .map(|item| item.path.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(path) = reload_path {
+            self.viewer.load(path);
+        }
+        self.update_navigation_buttons();
+    }
+
     #[cfg(feature = "trim")]
     fn toggle_trim_panel(&self) {
         if self.trim_panel.is_open() {
@@ -504,34 +678,54 @@ impl AppController {
     #[cfg(not(feature = "trim"))]
     fn set_trim_chrome_visible(&self, _visible: bool) {}
 
-    #[cfg(feature = "trim")]
-    fn confirm_if_trim_exporting(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
-        if !self.trim_panel.is_exporting() {
-            on_confirmed(self);
+    fn confirm_before_media_switch(
+        self: &Rc<Self>,
+        on_confirmed: impl Fn(&Rc<Self>) + 'static,
+    ) {
+        #[cfg(feature = "image-edit")]
+        if self.is_image_editor_open() && self.image_editor.is_dirty() {
+            let alert = gtk::AlertDialog::builder()
+                .message("Discard unsaved edits?")
+                .detail("Switching media will discard unsaved changes in the image editor.")
+                .modal(true)
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            alert.set_buttons(&["Keep Editing", "Discard"]);
+
+            let weak = Rc::downgrade(self);
+            alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
+                if matches!(choice, Ok(1)) {
+                    if let Some(controller) = weak.upgrade() {
+                        on_confirmed(&controller);
+                    }
+                }
+            });
             return;
         }
 
-        let alert = gtk::AlertDialog::builder()
-            .message("Export in progress")
-            .detail("Switching media will cancel the running trim export.")
-            .modal(true)
-            .cancel_button(0)
-            .default_button(0)
-            .build();
-        alert.set_buttons(&["Keep Exporting", "Cancel Export"]);
+        #[cfg(feature = "trim")]
+        if self.trim_panel.is_exporting() {
+            let alert = gtk::AlertDialog::builder()
+                .message("Export in progress")
+                .detail("Switching media will cancel the running trim export.")
+                .modal(true)
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            alert.set_buttons(&["Keep Exporting", "Cancel Export"]);
 
-        let weak = Rc::downgrade(self);
-        alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
-            if matches!(choice, Ok(1)) {
-                if let Some(controller) = weak.upgrade() {
-                    on_confirmed(&controller);
+            let weak = Rc::downgrade(self);
+            alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
+                if matches!(choice, Ok(1)) {
+                    if let Some(controller) = weak.upgrade() {
+                        on_confirmed(&controller);
+                    }
                 }
-            }
-        });
-    }
+            });
+            return;
+        }
 
-    #[cfg(not(feature = "trim"))]
-    fn confirm_if_trim_exporting(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
         on_confirmed(self);
     }
 
@@ -607,7 +801,7 @@ impl AppController {
                 *controller.fullscreen_hide_source.borrow_mut() = None;
                 return gtk::glib::ControlFlow::Break;
             }
-            if controller.is_tracks_popover_open() {
+            if controller.is_any_popover_open() {
                 return gtk::glib::ControlFlow::Continue;
             }
             controller.set_fullscreen_chrome_visible(false);
@@ -624,7 +818,7 @@ impl AppController {
     }
 
     fn open_dialog(self: &Rc<Self>) {
-        self.confirm_if_trim_exporting(|controller| controller.open_dialog_now());
+        self.confirm_before_media_switch(|controller| controller.open_dialog_now());
     }
 
     fn open_dialog_now(self: &Rc<Self>) {
@@ -648,6 +842,7 @@ impl AppController {
     }
 
     fn show_unsupported_location(&self) {
+        self.close_image_editor();
         self.close_trim_panel();
         self.stop_playback();
         *self.library.borrow_mut() = None;
@@ -669,6 +864,7 @@ impl AppController {
                 if let Some(item) = current {
                     self.show_item(item);
                 } else {
+                    self.close_image_editor();
                     self.close_trim_panel();
                     self.stop_playback();
                     self.window.set_title(Some(WINDOW_TITLE));
@@ -679,6 +875,7 @@ impl AppController {
             }
             Err(error) => {
                 warn!(path = %path.display(), %error, "Could not open media path");
+                self.close_image_editor();
                 self.close_trim_panel();
                 self.stop_playback();
                 *self.library.borrow_mut() = None;
@@ -692,6 +889,7 @@ impl AppController {
     }
 
     fn show_item(&self, item: MediaItem) {
+        self.close_image_editor();
         self.close_trim_panel();
         let title = item
             .path
@@ -759,7 +957,7 @@ impl AppController {
         if !can_previous {
             return;
         }
-        self.confirm_if_trim_exporting(|controller| controller.navigate_previous_now());
+        self.confirm_before_media_switch(|controller| controller.navigate_previous_now());
     }
 
     fn navigate_previous_now(&self) {
@@ -783,7 +981,7 @@ impl AppController {
         if !can_next {
             return;
         }
-        self.confirm_if_trim_exporting(|controller| controller.navigate_next_now());
+        self.confirm_before_media_switch(|controller| controller.navigate_next_now());
     }
 
     fn navigate_next_now(&self) {
@@ -809,17 +1007,25 @@ impl AppController {
             .and_then(MediaLibrary::current)
             .map(|item| item.kind);
         let has_image = current_kind == Some(MediaKind::Image);
+        let editing = self.is_image_editor_open();
 
         self.previous_button.set_sensitive(can_previous);
         self.next_button.set_sensitive(can_next);
-        self.toolbar.fit.set_sensitive(has_image);
-        self.toolbar.zoom_out.set_sensitive(has_image);
-        self.toolbar.zoom_in.set_sensitive(has_image);
-        self.toolbar.rotate.set_sensitive(has_image);
+        self.toolbar.fit.set_sensitive(has_image && !editing);
+        self.toolbar.zoom_out.set_sensitive(has_image && !editing);
+        self.toolbar.zoom_in.set_sensitive(has_image && !editing);
+        self.toolbar.rotate.set_sensitive(has_image && !editing);
         #[cfg(feature = "trim")]
         self.toolbar
             .trim
             .set_sensitive(matches!(current_kind, Some(MediaKind::Audio | MediaKind::Video)));
+        #[cfg(feature = "image-edit")]
+        {
+            self.toolbar.edit.set_sensitive(has_image);
+            self.toolbar
+                .edit
+                .set_label(if editing { "Close Edit" } else { "Edit" });
+        }
     }
 
     #[cfg(feature = "playback")]
@@ -846,13 +1052,15 @@ impl AppController {
     #[cfg(not(feature = "playback"))]
     fn set_player_chrome_visible(&self, _visible: bool) {}
 
-    #[cfg(feature = "playback")]
-    fn is_tracks_popover_open(&self) -> bool {
-        self.player.is_popover_open()
-    }
-
-    #[cfg(not(feature = "playback"))]
-    fn is_tracks_popover_open(&self) -> bool {
+    fn is_any_popover_open(&self) -> bool {
+        #[cfg(feature = "playback")]
+        if self.player.is_popover_open() {
+            return true;
+        }
+        #[cfg(feature = "image-edit")]
+        if self.image_editor.is_popover_open() {
+            return true;
+        }
         false
     }
 }
@@ -872,6 +1080,8 @@ struct ToolbarButtons {
     rotate: Button,
     #[cfg(feature = "trim")]
     trim: Button,
+    #[cfg(feature = "image-edit")]
+    edit: Button,
 }
 
 fn toolbar_button(label: &str, tooltip: &str) -> Button {
@@ -881,7 +1091,7 @@ fn toolbar_button(label: &str, tooltip: &str) -> Button {
     button
 }
 
-#[cfg(feature = "trim")]
+#[cfg(any(feature = "trim", feature = "image-edit"))]
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
