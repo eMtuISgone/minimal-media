@@ -135,7 +135,7 @@ impl AppController {
         let open_button = toolbar_button("Open", "Open a media file (Ctrl+O)");
         let previous_button = toolbar_button("Previous", "Previous media (Alt+Left / Page Up)");
         let next_button = toolbar_button("Next", "Next media (Alt+Right / Page Down)");
-        let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen (F / F11)");
+        let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen");
         let fit_button = toolbar_button("Fit", "Fit image to the view (0)");
         let zoom_out_button = toolbar_button("−", "Zoom out (−)");
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
@@ -398,8 +398,11 @@ impl AppController {
                 return gtk::glib::Propagation::Proceed;
             };
 
+            // In GTK4, `gtk::Entry` delegates focus to its internal `gtk::Text`
+            // child, so check `gtk::Text` as well to avoid hijacking typing.
             if gtk::prelude::GtkWindowExt::focus(&controller.window).is_some_and(|focus| {
-                focus.is::<gtk::Entry>()
+                focus.is::<gtk::Text>()
+                    || focus.is::<gtk::Entry>()
                     || focus.is::<gtk::TextView>()
                     || focus.is::<gtk::SearchEntry>()
                     || focus.is::<gtk::SpinButton>()
@@ -435,15 +438,6 @@ impl AppController {
                             return gtk::glib::Propagation::Stop;
                         }
                     }
-                }
-                if !control_pressed
-                    && (key == gdk::Key::F11
-                        || key
-                            .to_unicode()
-                            .is_some_and(|character| character.eq_ignore_ascii_case(&'f')))
-                {
-                    controller.toggle_fullscreen();
-                    return gtk::glib::Propagation::Stop;
                 }
                 if key == gdk::Key::Escape {
                     if controller.is_fullscreen() {
@@ -483,15 +477,6 @@ impl AppController {
                     }
                     _ => return gtk::glib::Propagation::Proceed,
                 }
-            }
-
-            if key == gdk::Key::F11
-                || key
-                    .to_unicode()
-                    .is_some_and(|character| character.eq_ignore_ascii_case(&'f'))
-            {
-                controller.toggle_fullscreen();
-                return gtk::glib::Propagation::Stop;
             }
 
             if key == gdk::Key::Escape {
@@ -784,14 +769,14 @@ impl AppController {
             self.toolbar.fullscreen.set_label("Exit Fullscreen");
             self.toolbar
                 .fullscreen
-                .set_tooltip_text(Some("Exit fullscreen (Esc / F / F11)"));
+                .set_tooltip_text(Some("Exit fullscreen (Esc)"));
             self.set_fullscreen_chrome_visible(false);
         } else {
             self.cancel_fullscreen_hide_timer();
             self.toolbar.fullscreen.set_label("Fullscreen");
             self.toolbar
                 .fullscreen
-                .set_tooltip_text(Some("Toggle fullscreen (F / F11)"));
+                .set_tooltip_text(Some("Toggle fullscreen"));
             self.set_fullscreen_chrome_visible(true);
         }
     }
