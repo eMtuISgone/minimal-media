@@ -419,7 +419,43 @@ Applied directly on `main` per maintainer instruction before starting M8:
   video Fast Cut was removed and left disabled with a clear UI message; the
   maintainer confirmed Accurate Cut is sufficient for personal use and no
   `ffmpeg-export` fallback is needed. Audio Fast Cut remains unchanged.
-- **Verification status.** Accurate Cut video tests (silent MKV + A/V MP4) and
-  interactive video trim were verified on the CachyOS/Sway laptop; final
-  confirmation of the M8.4 cleanup (64 tests) and `Preview Selection` end-point
-  fix is pending on the laptop.
+- **Target-machine validation (CachyOS/Sway, 2026-12-07).** Confirmed by user:
+  clean build, Clippy, 64/64 unit tests, `--no-default-features`, exact
+  Preview Selection stop, and video Accurate Cut export all passed.
+
+## Milestone 9 — non-destructive Cairo/GdkPixbuf image editor (2026-12-07)
+
+- **Module structure (`src/image/`).** Split `src/image.rs` into
+  `src/image/{mod.rs,viewer.rs,edit_model.rs,edit_render.rs,edit_view.rs}` with
+  all editor code gated behind `#[cfg(feature = "image-edit")]` and zero new
+  crate dependencies (Cairo & GdkPixbuf only).
+- **Non-destructive operation list (`edit_model.rs`, `edit_render.rs`).**
+  `EditDocument` layers `Rotate90Cw`, `Crop`, `Rect`, `Ellipse`, `Arrow`,
+  `Freehand`, and `Text` over the untouched full-resolution `ImageSurface`,
+  providing exact Undo/Redo/Reset and live preview. `Flip H`, `Flip V`, and
+  `Resize` were removed per maintainer preference for a minimal UI.
+- **Runtime format probing & safe atomic save (`edit_render.rs`).**
+  `writable_image_formats` queries `Pixbuf::formats()` (`is_writable()`) at
+  runtime (handling modern GdkPixbuf/glycin setups where
+  `gdk-pixbuf-query-loaders` only lists extra external modules). Default save
+  path is `original_edited.ext`, automatically falling back to `.png` when the
+  source extension is not writable (such as WebP), writing to a sibling temp
+  file and atomically renaming only after explicit overwrite confirmation.
+- **Compact single-bar & collapsible Draw rail (`edit_view.rs`, `app.rs`, `data/style.css`).**
+  Entering Edit mode hides the main `HeaderBar` so only one top bar appears
+  (`Pan | Crop | Draw | Rotate | Undo | Redo | Reset | Fullscreen | Save… | Done`).
+  Selecting `Draw` opens an 82 px right sidebar with custom 18×18 Cairo vector
+  icons (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`), 2×3 color palette,
+  and compact `Stroke`/`Font` steppers. Draw tool buttons are ungrouped so the
+  rail starts unfocused (panning like `Pan` mode) and clicking an active tool
+  returns to pan behavior without closing the rail. Crop confirmation and Text
+  entry appear as floating bottom overlays over the canvas.
+- **Input focus & fullscreen shortcut fix (`src/app.rs`).** Added
+  `focus.is::<gtk::Text>()` to the Capture-phase key guard (GTK4 `Entry`
+  focuses its internal `gtk::Text` child) and removed the `F`/`F11` fullscreen
+  keyboard shortcuts per maintainer request (Sway's `Mod+F` and the Fullscreen
+  button handle fullscreen without conflicting with typing).
+- **Verification status.** Core M9.0–M9.4 builds and interactive tests passed
+  on the CachyOS/Sway laptop; final verification of the `F`/`F11` removal,
+  `gtk::Text` focus guard, unfocused Draw rail toggle state, and M9.5 docs
+  (73 tests) is pending on the laptop.

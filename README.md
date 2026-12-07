@@ -4,8 +4,8 @@ Minimal Media is a lightweight personal Linux media viewer written in Rust
 with GTK4. This checkout includes the foundation (M1), mixed-media directory
 library (M2), image viewer (M3), GStreamer playback engine (M4), player UI
 (M5), fullscreen mode and audio/subtitle track selection (M6), the audio trim
-editor (M7), and the video trim editor (M8). Coding agents: read `AGENTS.md`
-first.
+editor (M7), the video trim editor (M8), and the non-destructive image editor
+(M9). Coding agents: read `AGENTS.md` first.
 
 ## Current scope
 
@@ -40,8 +40,22 @@ first.
   - Safe export defaults to `original_trimmed.ext`, writes to a sibling temp
     file, atomically renames only after EOS, asks confirmation before
     overwriting, and cleans up on cancel.
-- Image annotation (M9) and desktop integration (M10) remain planned for
-  upcoming milestones.
+- Non-destructive image editor (`image-edit` Cargo feature, Cairo & GdkPixbuf
+  only):
+  - Single compact top bar (hides the main HeaderBar while editing) with
+    **Pan**, **Crop**, **Draw**, **Rotate**, **Undo** (`Ctrl+Z`), **Redo**
+    (`Ctrl+Shift+Z` / `Ctrl+Y`), **Reset**, **Fullscreen**, **Save…**
+    (`Ctrl+S`), and **Done** (`Esc`).
+  - Collapsible right **Draw** rail with Cairo vector-icon tools (**Freehand**,
+    **Rectangle**, **Ellipse**, **Arrow**, **Text**), 6-color palette, and
+    compact **Stroke** / **Font** steppers. Opens unfocused (canvas pans like
+    Pan mode); clicking an active draw tool unselects it back to pan behavior
+    without closing the Draw rail.
+  - Safe atomic save via GdkPixbuf (`original_edited.ext`, automatic `.png`
+    fallback when the source format is not writable such as WebP, and explicit
+    confirmation before overwriting).
+- Desktop integration and final measurements (M10) remain planned for the
+  final milestone.
 
 ## 1. Target machine prerequisites
 
@@ -65,10 +79,10 @@ pacman -Ss gst-plugin-va
 pacman -Ss gst-libav
 ```
 
-For M1–M3 the project needs GTK4, Rust, a C build toolchain and pkg-config.
-For M4–M8 it additionally needs the GStreamer core, plugin sets, libav plugin,
-GTK4 paintable sink and VA plugin. If the package search confirms these names
-and they are missing, the typical install command is:
+For M1–M3 and M9 the project needs GTK4, Rust, a C build toolchain and
+pkg-config. For M4–M8 it additionally needs the GStreamer core, plugin sets,
+libav plugin, GTK4 paintable sink and VA plugin. If the package search confirms
+these names and they are missing, the typical install command is:
 
 ```bash
 sudo pacman -S --needed \
@@ -109,10 +123,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Also verify that the image-only feature set builds without GStreamer:
+Also verify that the image-only feature sets build without GStreamer:
 
 ```bash
 cargo check --no-default-features
+cargo check --no-default-features --features image-edit
 cargo build --no-default-features
 ```
 
@@ -175,15 +190,14 @@ buttons are disabled at collection boundaries.
 | `Up` / `Down` | Adjust volume ±5% (audio/video) |
 | `Space` / Play-Pause button | Pause or resume audio/video |
 | `M` / Mute button | Mute or unmute audio |
-| `F` / `F11` / Double-click / Fullscreen button | Toggle fullscreen (`Esc` exits) |
+| Double-click / Fullscreen button | Toggle fullscreen (`Esc` exits; Sway handles `Mod+F`) |
 | Mouse wheel over image | Zoom around the pointer, with a fit-relative minimum |
 | Drag over image | Pan image |
 | `+` / `=` / `-` | Zoom in / zoom out |
 | `0` / Fit button | Fit image to viewport |
 | Rotate button | Rotate image 90 degrees clockwise |
 | Trim button (audio/video files) | Open/close the trim editor (`Esc` closes when not fullscreen) |
-
-The Edit button remains disabled until the Phase 3 image annotation milestone (M9).
+| Edit button (image files) | Open the image editor (`Ctrl+Z` undo, `Ctrl+Shift+Z`/`Ctrl+Y` redo, `Ctrl+S` save, `Esc` close) |
 
 ## 5. Audio and video trim editor (M7 & M8)
 
@@ -205,7 +219,25 @@ When an audio (`mp3`, `flac`, `wav`, `ogg`, `aac`) or video (`mp4`, `mkv`,
   succeeds. Overwriting an existing file requires explicit confirmation.
   Clicking **Cancel** stops the pipeline and deletes the temporary file.
 
-## 6. Supported formats and library behavior
+## 6. Image annotation editor (M9)
+
+When an image file is open, click **Edit** in the header bar:
+
+- **Single-bar layout:** The main header bar hides while editing, leaving one
+  top bar (`Pan`, `Crop`, `Draw`, `Rotate`, `Undo`, `Redo`, `Reset`,
+  `Fullscreen`, `Save…`, `Done`).
+- **Draw sidebar:** Selecting **Draw** opens a compact right rail with vector
+  icons for **Freehand**, **Rectangle**, **Ellipse**, **Arrow**, and **Text**,
+  a 6-color palette, and **Stroke** / **Font** steppers. No draw tool is
+  selected initially so dragging pans the canvas; clicking an active draw tool
+  again returns to this pan-ready state without closing the sidebar.
+- **Non-destructive & safe save:** All edits stay in an operation list over the
+  untouched original. Saving probes GdkPixbuf's writable formats at runtime,
+  defaults to `original_edited.ext` (falling back to `.png` for read-only
+  formats such as WebP), writes to a sibling temporary file, and requires
+  confirmation before overwriting an existing file.
+
+## 7. Supported formats and library behavior
 
 The directory library recognizes these extensions:
 
@@ -223,7 +255,7 @@ loading media content into memory. `MediaLibrary::from_file(path)` resolves an
 opened symbolic link to its target before scanning the target's directory.
 Symbolic-link entries encountered during the scan are skipped.
 
-## 7. Native Wayland verification
+## 8. Native Wayland verification
 
 With the application window open in Sway:
 
