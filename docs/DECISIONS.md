@@ -387,8 +387,39 @@ Applied directly on `main` per maintainer instruction before starting M8:
     timer source, reloaded the active audio item automatically if the user
     overwrites the open source file, and added an `AlertDialog` confirmation
     before switching media while an export is running.
-- **Verification status.** Changes were pushed without a local Rust/GTK
-  toolchain in the editing environment; target-machine verification (`cargo fmt
-  --check`, `cargo check --all-targets`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo test` expecting 61 tests, `cargo check --no-default-features`,
-  and interactive checklist) is pending on the CachyOS/Sway laptop.
+- **Target-machine validation (CachyOS/Sway, 2026-12-06).** Confirmed by user:
+  all build, Clippy, 61/61 unit tests, `--no-default-features`, and interactive
+  checks passed with no issues.
+
+## Milestone 8 — video trim (Accurate Cut) and Fast Cut spike decision (2026-12-07)
+
+- **Table-driven video Accurate Cut (`src/trim/video_export.rs`).** Added
+  `VIDEO_EXPORT_TABLE` for `mp4` (`x264enc`/`openh264enc`/`vah264enc` +
+  `h264parse`, `avenc_aac`/`fdkaacenc`/`faac` + `aacparse`, `mp4mux`), `mkv`
+  (`matroskamux`, `opusenc`/`vorbisenc`/`lamemp3enc`), `mov` (`qtmux`), and
+  `avi` (`avenc_mpeg4`, `lamemp3enc`, `avimux`). Both video+audio and silent
+  (video-only) clips are supported via `uridecodebin` + per-stream `queue`
+  branches. Installing `install_trim_range_probe` on the upstream `src` pad
+  and gating buffers until the post-seek `Segment` event eliminated
+  `Got data flow before segment event` warnings cleanly.
+- **Lightweight video timeline & live frame scrubbing (`src/trim/view.rs`, `src/playback/view.rs`, `src/app.rs`).**
+  Enabled the header-bar `Trim` button for `MediaKind::Video`. Video trim
+  opens immediately without running a waveform decode pipeline, rendering a
+  compact 64 px timeline bar and throttling accurate seeks (100 ms + final seek
+  on drag release) so dragging Start/End handles previews exact frames live.
+- **Exact Preview Selection stop (`src/playback/session.rs`).** Replaced
+  `SeekFlags::SEGMENT` with a stop-bounded `FLUSH | ACCURATE` seek handled via
+  `MessageView::Eos` when `segment_active` is set, fixing the ~1 s early cutoff
+  caused by `SegmentDone` firing before buffered audio/video sinks finished
+  draining.
+- **Video Fast Cut spike decision (M8.3 -> disabled).** Stream-copy remuxing
+  with `filesrc -> parsebin -> queue -> muxer -> filesink` and
+  `KEY_UNIT | SNAP_BEFORE` seeking stalled in `matroskamux` / `mp4mux` after
+  header initialization on the target machine. Per the M8 spike stop-condition,
+  video Fast Cut was removed and left disabled with a clear UI message; the
+  maintainer confirmed Accurate Cut is sufficient for personal use and no
+  `ffmpeg-export` fallback is needed. Audio Fast Cut remains unchanged.
+- **Verification status.** Accurate Cut video tests (silent MKV + A/V MP4) and
+  interactive video trim were verified on the CachyOS/Sway laptop; final
+  confirmation of the M8.4 cleanup (64 tests) and `Preview Selection` end-point
+  fix is pending on the laptop.
