@@ -187,6 +187,13 @@ impl ImageViewer {
         self.inner.overlay.clone()
     }
 
+    /// Removes `path` from the preview cache so the next `load` decodes it
+    /// fresh from disk (used when an edited image overwrites an existing file).
+    #[cfg(feature = "image-edit")]
+    pub fn invalidate_cache(&self, path: &Path) {
+        self.inner.cache.borrow_mut().retain(|entry| entry.path != path);
+    }
+
     /// Loads `path` into the viewer. Large images decode a preview first; full
     /// resolution is requested only after the user zooms beyond that preview.
     pub fn load(&self, path: PathBuf) {
