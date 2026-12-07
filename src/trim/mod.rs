@@ -7,7 +7,7 @@ mod view;
 mod waveform;
 
 pub use export::{
-    export_audio_sync, probe_audio_export_capabilities, ExportJob, ExportOutcome, ExportRequest,
+    export_audio_sync, probe_audio_export_capabilities, ExportJob, ExportRequest,
     FormatExportCapabilities, ModeAvailability,
 };
 pub use model::{
