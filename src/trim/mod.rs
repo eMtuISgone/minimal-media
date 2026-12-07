@@ -2,6 +2,7 @@
 
 mod export;
 mod model;
+mod video_export;
 mod view;
 mod waveform;
 
@@ -13,6 +14,7 @@ pub use model::{
     commit_temporary_export, default_output_path, format_timestamp_tenths, temporary_export_path,
     validate_export_extension, TrimMode, TrimRange, MIN_SELECTION_NS,
 };
+pub use video_export::{export_video_sync, probe_video_export_capabilities};
 pub use view::TrimPanel;
 pub use waveform::{
     extract_waveform_sync, WaveformData, WaveformJob, WaveformPeak, DEFAULT_WAVEFORM_BUCKETS,
