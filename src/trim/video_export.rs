@@ -593,8 +593,8 @@ fn run_video_fast_cut_pipeline(
 
     guard
         .0
-        .set_state(gst::State::Paused)
-        .map_err(|error| format!("Could not preroll video Fast Cut pipeline: {error:?}"))?;
+        .set_state(gst::State::Playing)
+        .map_err(|error| format!("Could not start video Fast Cut pipeline: {error:?}"))?;
 
     let mut collected_tags = gst::TagList::new();
     let mut linked = false;
@@ -689,9 +689,10 @@ fn run_video_fast_cut_pipeline(
                     apply_tags_to_tail(std::slice::from_ref(&muxer), &collected_tags);
                 }
 
-                // Unblock source pads before issuing the flushing seek so
-                // `parsebin`'s internal multiqueue/demuxer cannot deadlock on
-                // downstream pad stream locks while flushing.
+                // Unblock source pads BEFORE sending the flushing seek:
+                // `BLOCK_DOWNSTREAM` blocks `FlushStart`/`FlushStop` as well as
+                // buffers on `parsebin`'s parser pads, so sending `Seek(FLUSH)`
+                // while blocked would deadlock waiting for the flush to pass.
                 video_pending.pad.remove_probe(video_pending.probe_id);
                 if let Some(audio_pending) = linked_audio {
                     audio_pending.pad.remove_probe(audio_pending.probe_id);
@@ -708,9 +709,6 @@ fn run_video_fast_cut_pipeline(
                         gst::SeekType::Set,
                         gst::ClockTime::from_nseconds(request.range.end_ns()),
                     );
-                    // Issue a single upstream seek on the video source pad so
-                    // `parsebin`'s demuxer seeks the container once instead of
-                    // racing duplicate flushes across video and audio branches.
                     if !video_pending.pad.send_event(seek_event) {
                         return Err(
                             "Could not seek source video for Fast Cut (try Accurate Cut)."
@@ -718,11 +716,6 @@ fn run_video_fast_cut_pipeline(
                         );
                     }
                 }
-
-                guard
-                    .0
-                    .set_state(gst::State::Playing)
-                    .map_err(|error| format!("Could not start video Fast Cut pipeline: {error:?}"))?;
 
                 linked = true;
             }
@@ -798,9 +791,8 @@ fn connect_av_discovery(
     });
 }
 
-/// Inserts an unbounded `queue` linked to the exact compatible request pad
-/// (`video_%u` / `audio_%u`) on `muxer` based on `source_pad`'s negotiated
-/// stream caps.
+/// Inserts a `queue` linked to the exact compatible request pad (`video_%u` /
+/// `audio_%u`) on `muxer` based on `source_pad`'s negotiated stream caps.
 fn attach_fast_cut_queue(
     pipeline: &gst::Pipeline,
     muxer: &gst::Element,
@@ -814,13 +806,7 @@ fn attach_fast_cut_queue(
         )
     })?;
 
-    // Unbounded queue capacity prevents single-threaded demuxers (such as
-    // `qtdemux`) from blocking on a full 1 s video queue before pushing audio
-    // packets needed by the muxer.
     let queue = gst::ElementFactory::make("queue")
-        .property("max-size-buffers", 0u32)
-        .property("max-size-bytes", 0u32)
-        .property("max-size-time", 0u64)
         .build()
         .map_err(|error| format!("Could not create queue: {error}"))?;
     pipeline
@@ -843,11 +829,14 @@ fn attach_fast_cut_queue(
     Ok(queue_sink)
 }
 
-/// Guards the Fast Cut video stream: drops pre-seek buffers until `FlushStop`,
-/// preserves sticky `Segment` events across seek/flush so downstream `queue`
-/// and `muxer` always maintain valid segment timing, skips any stray non-keyframe
-/// delta frames before the first keyframe, preserves `HEADER` buffers, respects
-/// B-frame DTS at `end_ns`, and records exact `[actual_start_ns, actual_end_ns]` bounds.
+/// Guards the Fast Cut video stream:
+/// 1. Before `FlushStop`, drops pre-seek buffers, pre-seek `Segment`, premature
+///    `Eos`, and `FlushStart`/`FlushStop` so `queue` and `muxer` never see
+///    pre-seek data or flushing resets.
+/// 2. After `FlushStop`, passes the post-seek `Segment` event through to `queue`
+///    and `muxer`, skips any stray non-keyframe delta frames before the first
+///    keyframe, preserves `HEADER` buffers, respects B-frame DTS at `end_ns`,
+///    and records exact `[actual_start_ns, actual_end_ns]` bounds.
 fn install_fast_cut_video_probe(
     sink_pad: &gst::Pad,
     range: TrimRange,
@@ -856,6 +845,7 @@ fn install_fast_cut_video_probe(
     actual_bounds: Arc<FastCutBounds>,
 ) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
+    let segment_seen = AtomicBool::new(false);
     let keyframe_seen = AtomicBool::new(!filter_pre_seek);
     let accumulated_ns = AtomicU64::new(0);
     let end_ns = range.end_ns();
@@ -871,12 +861,13 @@ fn install_fast_cut_video_probe(
                     gst::PadProbeReturn::Drop
                 }
                 Some(gst::PadProbeData::Event(event)) => match event.view() {
-                    gst::EventView::FlushStart(..) => gst::PadProbeReturn::Ok,
                     gst::EventView::FlushStop(..) => {
                         flush_completed.store(true, Ordering::Release);
-                        gst::PadProbeReturn::Ok
+                        gst::PadProbeReturn::Drop
                     }
-                    gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
+                    gst::EventView::FlushStart(..)
+                    | gst::EventView::Segment(..)
+                    | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
@@ -884,7 +875,18 @@ fn install_fast_cut_video_probe(
         }
 
         match &info.data {
+            Some(gst::PadProbeData::Event(event)) => {
+                if matches!(event.view(), gst::EventView::Segment(..)) {
+                    segment_seen.store(true, Ordering::Release);
+                }
+            }
             Some(gst::PadProbeData::Buffer(buffer)) => {
+                // `parsebin` parsers occasionally emit a stale pre-seek frame
+                // immediately after `FlushStop` before sending their new
+                // `Segment` event; drop anything arriving before `Segment`.
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
                 if should_drop_fast_cut_video_buffer(buffer, end_ns, filter_pre_seek, &keyframe_seen)
                 {
                     return gst::PadProbeReturn::Drop;
@@ -898,6 +900,9 @@ fn install_fast_cut_video_probe(
                 );
             }
             Some(gst::PadProbeData::BufferList(list)) => {
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
                 let mut saw_any = false;
                 let mut any_kept = false;
                 for buffer in list.iter() {
@@ -990,12 +995,13 @@ fn record_fast_cut_video_buffer(
     }
 }
 
-/// Guards the Fast Cut audio stream: drops pre-seek buffers until `FlushStop`,
-/// preserves sticky `Segment` events across seek/flush so `muxer` always has valid
-/// segment timing, keeps all post-seek audio from the snapped video keyframe so
-/// A/V stays in sync, preserves `HEADER` buffers, and drops audio frames past `end_ns`.
+/// Guards the Fast Cut audio stream: drops pre-seek data until `FlushStop`,
+/// requires a valid `Segment` event before forwarding buffers, keeps all
+/// post-seek audio from the snapped video keyframe so A/V stays in sync,
+/// preserves `HEADER` buffers, and drops audio frames past `end_ns`.
 fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pre_seek: bool) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
+    let segment_seen = AtomicBool::new(false);
     let end_ns = range.end_ns();
     let mask = gst::PadProbeType::BUFFER
         | gst::PadProbeType::BUFFER_LIST
@@ -1009,31 +1015,45 @@ fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pr
                     gst::PadProbeReturn::Drop
                 }
                 Some(gst::PadProbeData::Event(event)) => match event.view() {
-                    gst::EventView::FlushStart(..) => gst::PadProbeReturn::Ok,
                     gst::EventView::FlushStop(..) => {
                         flush_completed.store(true, Ordering::Release);
-                        gst::PadProbeReturn::Ok
+                        gst::PadProbeReturn::Drop
                     }
-                    gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
+                    gst::EventView::FlushStart(..)
+                    | gst::EventView::Segment(..)
+                    | gst::EventView::Eos(..) => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
                 _ => gst::PadProbeReturn::Ok,
             };
         }
 
-        if !filter_pre_seek {
-            return gst::PadProbeReturn::Ok;
-        }
-
         match &info.data {
+            Some(gst::PadProbeData::Event(event)) => {
+                if matches!(event.view(), gst::EventView::Segment(..)) {
+                    segment_seen.store(true, Ordering::Release);
+                }
+                gst::PadProbeReturn::Ok
+            }
             Some(gst::PadProbeData::Buffer(buffer)) => {
-                if !buffer.flags().contains(gst::BufferFlags::HEADER)
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                if filter_pre_seek
+                    && !buffer.flags().contains(gst::BufferFlags::HEADER)
                     && buffer.pts().is_some_and(|pts| pts.nseconds() >= end_ns)
                 {
                     return gst::PadProbeReturn::Drop;
                 }
+                gst::PadProbeReturn::Ok
             }
             Some(gst::PadProbeData::BufferList(list)) => {
+                if !segment_seen.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                if !filter_pre_seek {
+                    return gst::PadProbeReturn::Ok;
+                }
                 let mut saw_any = false;
                 let mut any_kept = false;
                 for buffer in list.iter() {
@@ -1045,13 +1065,13 @@ fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pr
                     }
                 }
                 if saw_any && !any_kept {
-                    return gst::PadProbeReturn::Drop;
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
                 }
             }
-            _ => {}
+            _ => gst::PadProbeReturn::Ok,
         }
-
-        gst::PadProbeReturn::Ok
     });
 }
 
