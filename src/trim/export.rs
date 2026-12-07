@@ -24,8 +24,9 @@ use tracing::{debug, info, warn};
 use super::model::{
     commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode, TrimRange,
 };
+use super::video_export::export_video_sync;
 
-const BUS_POLL_MS: u64 = 25;
+pub(crate) const BUS_POLL_MS: u64 = 25;
 
 /// Availability status and explanation for one trim mode (`FastCut` / `AccurateCut`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,14 +36,14 @@ pub struct ModeAvailability {
 }
 
 impl ModeAvailability {
-    fn available(note: &str) -> Self {
+    pub(crate) fn available(note: &str) -> Self {
         Self {
             supported: true,
             reason: note.to_string(),
         }
     }
 
-    fn unavailable(reason: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             supported: false,
             reason: reason.into(),
@@ -50,7 +51,7 @@ impl ModeAvailability {
     }
 }
 
-/// Export capabilities for a specific source audio file.
+/// Export capabilities for a specific source audio or video file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatExportCapabilities {
     pub format_label: &'static str,
@@ -71,7 +72,7 @@ impl FormatExportCapabilities {
     }
 }
 
-/// Parameters for a single audio trim export operation.
+/// Parameters for a single audio or video trim export operation.
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
     pub source: PathBuf,
@@ -223,7 +224,7 @@ fn lookup_entry(path: &Path) -> Option<&'static AudioExportEntry> {
     })
 }
 
-fn resolve_factory(candidates: &[&'static str]) -> Option<&'static str> {
+pub(crate) fn resolve_factory(candidates: &[&'static str]) -> Option<&'static str> {
     candidates
         .iter()
         .copied()
@@ -265,7 +266,7 @@ fn probe_mode_spec(spec: ModeSpec) -> ModeAvailability {
     }
 }
 
-/// Cancellable background audio trim export handle.
+/// Cancellable background audio or video trim export handle.
 ///
 /// Dropping this handle cancels the export, tears down its GStreamer pipeline,
 /// and deletes any incomplete temporary file.
@@ -278,6 +279,19 @@ pub struct ExportJob {
 impl ExportJob {
     /// Starts an asynchronous audio export on a single short-lived worker thread.
     pub fn start(request: ExportRequest) -> Result<Self, String> {
+        Self::start_with_worker("mm-audio-export", request, export_audio_sync)
+    }
+
+    /// Starts an asynchronous video export on a single short-lived worker thread.
+    pub fn start_video(request: ExportRequest) -> Result<Self, String> {
+        Self::start_with_worker("mm-video-export", request, export_video_sync)
+    }
+
+    fn start_with_worker(
+        thread_name: &str,
+        request: ExportRequest,
+        runner: fn(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>,
+    ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let progress_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
@@ -285,9 +299,9 @@ impl ExportJob {
         let (result_tx, result_rx) = mpsc::channel();
 
         thread::Builder::new()
-            .name("mm-audio-export".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
-                let result = export_audio_sync(&request, &worker_cancel, &worker_progress);
+                let result = runner(&request, &worker_cancel, &worker_progress);
                 let _ = result_tx.send(result);
             })
             .map_err(|error| format!("Could not start export worker thread: {error}"))?;
@@ -328,7 +342,7 @@ impl Drop for ExportJob {
 }
 
 /// Ensures the export pipeline is always set to `NULL` before dropping.
-struct PipelineGuard(gst::Pipeline);
+pub(crate) struct PipelineGuard(pub(crate) gst::Pipeline);
 
 impl Drop for PipelineGuard {
     fn drop(&mut self) {
@@ -339,17 +353,17 @@ impl Drop for PipelineGuard {
 }
 
 /// Deletes the temporary output file automatically on error or cancellation.
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -704,7 +718,7 @@ fn run_export_pipeline(
 /// 2. After `FlushStop` (or immediately for full-duration exports), preserves
 ///    codec `HEADER` buffers, drops non-header frames outside `[start_ns, end_ns]`,
 ///    and updates `probe_progress` from accepted buffer PTS and duration.
-fn install_trim_range_probe(
+pub(crate) fn install_trim_range_probe(
     sink_pad: &gst::Pad,
     range: TrimRange,
     filter_pre_seek: bool,
@@ -809,11 +823,11 @@ fn record_buffer_progress(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BusOutcome {
+pub(crate) enum BusOutcome {
     Eos,
 }
 
-fn handle_bus_message(
+pub(crate) fn handle_bus_message(
     message: &gst::Message,
     collected_tags: &mut gst::TagList,
 ) -> Result<Option<BusOutcome>, String> {
@@ -834,7 +848,7 @@ fn handle_bus_message(
     }
 }
 
-fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::TagList) {
+pub(crate) fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::TagList) {
     for element in tail_elements {
         if let Some(setter) = element.dynamic_cast_ref::<gst::TagSetter>() {
             setter.merge_tags(tags, gst::TagMergeMode::Keep);
@@ -850,7 +864,7 @@ fn compute_export_progress_elapsed(elapsed_ns: u64, range: TrimRange) -> f64 {
     (elapsed_ns as f64 / selected as f64).clamp(0.0, 1.0)
 }
 
-fn compute_export_progress(position_ns: u64, range: TrimRange) -> f64 {
+pub(crate) fn compute_export_progress(position_ns: u64, range: TrimRange) -> f64 {
     compute_export_progress_elapsed(position_ns.saturating_sub(range.start_ns()), range)
 }
 
