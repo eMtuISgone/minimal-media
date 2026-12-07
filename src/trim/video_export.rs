@@ -216,6 +216,12 @@ struct PendingStreamPad {
     probe_id: gst::PadProbeId,
 }
 
+struct PendingFastCutPad {
+    source_pad: gst::Pad,
+    queue_src: gst::Pad,
+    probe_id: gst::PadProbeId,
+}
+
 /// Tracks the actual `[start_ns, end_ns]` video timestamps written during a
 /// keyframe-snapped Fast Cut export.
 struct FastCutBounds {
@@ -568,15 +574,20 @@ fn run_video_fast_cut_pipeline(
         .link(&filesink)
         .map_err(|error| format!("Could not link {muxer_factory} to filesink: {error}"))?;
 
-    let pending_video: Arc<Mutex<Option<PendingStreamPad>>> = Arc::new(Mutex::new(None));
-    let pending_audio: Arc<Mutex<Option<PendingStreamPad>>> = Arc::new(Mutex::new(None));
+    let pending_video: Arc<Mutex<Option<PendingFastCutPad>>> = Arc::new(Mutex::new(None));
+    let pending_audio: Arc<Mutex<Option<PendingFastCutPad>>> = Arc::new(Mutex::new(None));
     let video_seen = Arc::new(AtomicBool::new(false));
     let audio_seen = Arc::new(AtomicBool::new(false));
     let discovery_done = Arc::new(AtomicBool::new(false));
     let video_progress = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
     let actual_bounds = Arc::new(FastCutBounds::new());
 
-    connect_av_discovery(
+    // `parsebin` has no internal `multiqueue`, so blocking its pads directly
+    // freezes single-threaded demuxers (like `qtdemux`) before the second
+    // stream pad is exposed. Attach a decoupling `queue` immediately in
+    // `pad-added` and block on `queue:src` instead.
+    connect_fast_cut_discovery(
+        &pipeline,
         &parsebin,
         &pending_video,
         &pending_audio,
@@ -642,44 +653,46 @@ fn run_video_fast_cut_pipeline(
 
                 let filter_pre_seek = !request.range.is_full_duration();
 
-                let video_queue_sink = attach_fast_cut_queue(
-                    &guard.0,
-                    &muxer,
-                    muxer_factory,
-                    &video_pending.pad,
-                    "video",
-                )?;
+                let mux_video_pad = muxer
+                    .compatible_pad(&video_pending.source_pad, None)
+                    .ok_or_else(|| {
+                        format!(
+                            "Fast Cut is not supported for this video codec in {muxer_factory}; try Accurate Cut."
+                        )
+                    })?;
                 install_fast_cut_video_probe(
-                    &video_queue_sink,
+                    &mux_video_pad,
                     request.range,
                     filter_pre_seek,
                     Arc::clone(&video_progress),
                     Arc::clone(&actual_bounds),
                 );
-                video_pending.pad.link(&video_queue_sink).map_err(|error| {
-                    format!(
-                        "Could not link video stream for Fast Cut (try Accurate Cut): {error}"
-                    )
-                })?;
-
-                let linked_audio = if let Some(audio_pending) = audio_pending {
-                    let audio_queue_sink = attach_fast_cut_queue(
-                        &guard.0,
-                        &muxer,
-                        muxer_factory,
-                        &audio_pending.pad,
-                        "audio",
-                    )?;
-                    install_fast_cut_audio_probe(
-                        &audio_queue_sink,
-                        request.range,
-                        filter_pre_seek,
-                    );
-                    audio_pending.pad.link(&audio_queue_sink).map_err(|error| {
+                video_pending
+                    .queue_src
+                    .link(&mux_video_pad)
+                    .map_err(|error| {
                         format!(
-                            "Could not link audio stream for Fast Cut (try Accurate Cut): {error}"
+                            "Could not link video stream for Fast Cut (try Accurate Cut): {error}"
                         )
                     })?;
+
+                let linked_audio = if let Some(audio_pending) = audio_pending {
+                    let mux_audio_pad = muxer
+                        .compatible_pad(&audio_pending.source_pad, None)
+                        .ok_or_else(|| {
+                            format!(
+                                "Fast Cut is not supported for this audio codec in {muxer_factory}; try Accurate Cut."
+                            )
+                        })?;
+                    install_fast_cut_audio_probe(&mux_audio_pad, request.range, filter_pre_seek);
+                    audio_pending
+                        .queue_src
+                        .link(&mux_audio_pad)
+                        .map_err(|error| {
+                            format!(
+                                "Could not link audio stream for Fast Cut (try Accurate Cut): {error}"
+                            )
+                        })?;
                     Some(audio_pending)
                 } else {
                     None
@@ -689,13 +702,12 @@ fn run_video_fast_cut_pipeline(
                     apply_tags_to_tail(std::slice::from_ref(&muxer), &collected_tags);
                 }
 
-                // Unblock source pads BEFORE sending the flushing seek:
-                // `BLOCK_DOWNSTREAM` blocks `FlushStart`/`FlushStop` as well as
-                // buffers on `parsebin`'s parser pads, so sending `Seek(FLUSH)`
-                // while blocked would deadlock waiting for the flush to pass.
-                video_pending.pad.remove_probe(video_pending.probe_id);
+                // Unblock the decoupling queue src pads before sending the
+                // flushing seek so `FlushStart`/`FlushStop` travel cleanly into
+                // the muxer pad probes without deadlocking.
+                video_pending.queue_src.remove_probe(video_pending.probe_id);
                 if let Some(audio_pending) = linked_audio {
-                    audio_pending.pad.remove_probe(audio_pending.probe_id);
+                    audio_pending.queue_src.remove_probe(audio_pending.probe_id);
                 }
 
                 if filter_pre_seek {
@@ -709,7 +721,7 @@ fn run_video_fast_cut_pipeline(
                         gst::SeekType::Set,
                         gst::ClockTime::from_nseconds(request.range.end_ns()),
                     );
-                    if !video_pending.pad.send_event(seek_event) {
+                    if !video_pending.queue_src.send_event(seek_event) {
                         return Err(
                             "Could not seek source video for Fast Cut (try Accurate Cut)."
                                 .to_string(),
@@ -791,50 +803,94 @@ fn connect_av_discovery(
     });
 }
 
-/// Inserts a `queue` linked to the exact compatible request pad (`video_%u` /
-/// `audio_%u`) on `muxer` based on `source_pad`'s negotiated stream caps.
-fn attach_fast_cut_queue(
+fn connect_fast_cut_discovery(
     pipeline: &gst::Pipeline,
-    muxer: &gst::Element,
-    muxer_factory: &str,
-    source_pad: &gst::Pad,
-    stream_label: &str,
-) -> Result<gst::Pad, String> {
-    let mux_sink_pad = muxer.compatible_pad(source_pad, None).ok_or_else(|| {
-        format!(
-            "Fast Cut is not supported for this {stream_label} codec in {muxer_factory}; try Accurate Cut."
-        )
-    })?;
+    parsebin: &gst::Element,
+    pending_video: &Arc<Mutex<Option<PendingFastCutPad>>>,
+    pending_audio: &Arc<Mutex<Option<PendingFastCutPad>>>,
+    video_seen: &Arc<AtomicBool>,
+    audio_seen: &Arc<AtomicBool>,
+    discovery_done: &Arc<AtomicBool>,
+) {
+    let pipeline_weak = pipeline.downgrade();
+    let pending_video_cb = Arc::clone(pending_video);
+    let pending_audio_cb = Arc::clone(pending_audio);
+    let video_seen_cb = Arc::clone(video_seen);
+    let audio_seen_cb = Arc::clone(audio_seen);
 
-    let queue = gst::ElementFactory::make("queue")
-        .build()
-        .map_err(|error| format!("Could not create queue: {error}"))?;
-    pipeline
-        .add(&queue)
-        .map_err(|error| format!("Could not add queue to Fast Cut pipeline: {error}"))?;
-    let queue_src = queue
-        .static_pad("src")
-        .ok_or_else(|| "Queue element has no src pad.".to_string())?;
-    let queue_sink = queue
-        .static_pad("sink")
-        .ok_or_else(|| "Queue element has no sink pad.".to_string())?;
+    parsebin.connect_pad_added(move |_src, src_pad| {
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        let caps_name = src_pad
+            .current_caps()
+            .or_else(|| Some(src_pad.query_caps(None)))
+            .and_then(|caps| caps.structure(0).map(|s| s.name().to_string()));
+        let Some(caps_name) = caps_name else {
+            return;
+        };
 
-    queue_src.link(&mux_sink_pad).map_err(|error| {
-        format!("Could not link {stream_label} queue to {muxer_factory} (try Accurate Cut): {error}")
-    })?;
-    queue
-        .sync_state_with_parent()
-        .map_err(|error| format!("Could not synchronize {stream_label} queue state: {error}"))?;
+        let target_slot = if caps_name.starts_with("video/")
+            && !video_seen_cb.swap(true, Ordering::AcqRel)
+        {
+            &pending_video_cb
+        } else if caps_name.starts_with("audio/") && !audio_seen_cb.swap(true, Ordering::AcqRel) {
+            &pending_audio_cb
+        } else {
+            return;
+        };
 
-    Ok(queue_sink)
+        let Ok(queue) = gst::ElementFactory::make("queue")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-time", 0u64)
+            .property("max-size-bytes", 0u32)
+            .build()
+        else {
+            return;
+        };
+        if pipeline.add(&queue).is_err() || queue.sync_state_with_parent().is_err() {
+            return;
+        }
+        let (Some(queue_sink), Some(queue_src)) =
+            (queue.static_pad("sink"), queue.static_pad("src"))
+        else {
+            return;
+        };
+
+        let Some(probe_id) =
+            queue_src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
+                gst::PadProbeReturn::Ok
+            })
+        else {
+            return;
+        };
+
+        if src_pad.link(&queue_sink).is_err() {
+            queue_src.remove_probe(probe_id);
+            return;
+        }
+
+        if let Ok(mut slot) = target_slot.lock() {
+            *slot = Some(PendingFastCutPad {
+                source_pad: src_pad.clone(),
+                queue_src,
+                probe_id,
+            });
+        }
+    });
+
+    let discovery_for_nmp = Arc::clone(discovery_done);
+    parsebin.connect_no_more_pads(move |_src| {
+        discovery_for_nmp.store(true, Ordering::Release);
+    });
 }
 
 /// Guards the Fast Cut video stream:
 /// 1. Before `FlushStop`, drops pre-seek buffers, pre-seek `Segment`, premature
-///    `Eos`, and `FlushStart`/`FlushStop` so `queue` and `muxer` never see
-///    pre-seek data or flushing resets.
-/// 2. After `FlushStop`, passes the post-seek `Segment` event through to `queue`
-///    and `muxer`, skips any stray non-keyframe delta frames before the first
+///    `Eos`, and `FlushStart`/`FlushStop` so `muxer` never sees pre-seek data
+///    or flushing resets.
+/// 2. After `FlushStop`, passes the post-seek `Segment` event through to
+///    `muxer`, skips any stray non-keyframe delta frames before the first
 ///    keyframe, preserves `HEADER` buffers, respects B-frame DTS at `end_ns`,
 ///    and records exact `[actual_start_ns, actual_end_ns]` bounds.
 fn install_fast_cut_video_probe(
@@ -845,7 +901,7 @@ fn install_fast_cut_video_probe(
     actual_bounds: Arc<FastCutBounds>,
 ) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
-    let segment_seen = AtomicBool::new(false);
+    let segment_seen = AtomicBool::new(!filter_pre_seek);
     let keyframe_seen = AtomicBool::new(!filter_pre_seek);
     let accumulated_ns = AtomicU64::new(0);
     let end_ns = range.end_ns();
@@ -881,9 +937,6 @@ fn install_fast_cut_video_probe(
                 }
             }
             Some(gst::PadProbeData::Buffer(buffer)) => {
-                // `parsebin` parsers occasionally emit a stale pre-seek frame
-                // immediately after `FlushStop` before sending their new
-                // `Segment` event; drop anything arriving before `Segment`.
                 if !segment_seen.load(Ordering::Acquire) {
                     return gst::PadProbeReturn::Drop;
                 }
@@ -1001,7 +1054,7 @@ fn record_fast_cut_video_buffer(
 /// preserves `HEADER` buffers, and drops audio frames past `end_ns`.
 fn install_fast_cut_audio_probe(sink_pad: &gst::Pad, range: TrimRange, filter_pre_seek: bool) {
     let flush_completed = AtomicBool::new(!filter_pre_seek);
-    let segment_seen = AtomicBool::new(false);
+    let segment_seen = AtomicBool::new(!filter_pre_seek);
     let end_ns = range.end_ns();
     let mask = gst::PadProbeType::BUFFER
         | gst::PadProbeType::BUFFER_LIST
