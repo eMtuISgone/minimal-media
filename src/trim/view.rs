@@ -1,11 +1,12 @@
-//! Interactive audio trim panel with Cairo waveform timeline, draggable
-//! start/end handles, segment preview, mode selection, and safe export.
+//! Interactive audio & video trim panel with Cairo timeline/waveform,
+//! draggable start/end handles, live video frame scrubbing, segment preview,
+//! mode selection, and safe export.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::cairo::Context;
 use gtk::gio;
@@ -23,13 +24,18 @@ use super::export::{
 use super::model::{
     default_output_path, format_timestamp_tenths, validate_export_extension, TrimMode, TrimRange,
 };
+use super::video_export::probe_video_export_capabilities;
 use super::waveform::{WaveformData, WaveformJob, DEFAULT_WAVEFORM_BUCKETS};
+use crate::library::MediaKind;
 use crate::playback::PlayerView;
 
 const JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PLAYHEAD_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const VIDEO_SCRUB_SEEK_INTERVAL: Duration = Duration::from_millis(100);
 const HANDLE_HIT_RADIUS_PX: f64 = 14.0;
 const TIMELINE_PADDING_X: f64 = 8.0;
+const AUDIO_TIMELINE_HEIGHT: i32 = 96;
+const VIDEO_TIMELINE_HEIGHT: i32 = 64;
 
 type ExportedCallback = Box<dyn Fn(&Path)>;
 
@@ -58,6 +64,7 @@ struct TrimPanelInner {
     open: Cell<bool>,
     chrome_allowed: Cell<bool>,
     source_path: RefCell<Option<PathBuf>>,
+    source_kind: Cell<MediaKind>,
     range: Cell<Option<TrimRange>>,
     capabilities: RefCell<Option<FormatExportCapabilities>>,
     selected_mode: Cell<TrimMode>,
@@ -68,6 +75,7 @@ struct TrimPanelInner {
     playhead_poll_source: RefCell<Option<SourceId>>,
     active_handle: Cell<Option<DragHandle>>,
     drag_start_x: Cell<f64>,
+    last_video_seek: Cell<Option<Instant>>,
 }
 
 /// Collapsible trim panel mounted above the bottom playback controls.
@@ -91,7 +99,7 @@ impl TrimPanel {
             .spacing(12)
             .hexpand(true)
             .build();
-        let title_label = Label::new(Some("Trim Audio"));
+        let title_label = Label::new(Some("Trim Media"));
         title_label.add_css_class("trim-title");
         title_label.set_halign(gtk::Align::Start);
 
@@ -107,7 +115,7 @@ impl TrimPanel {
 
         let waveform_area = DrawingArea::new();
         waveform_area.set_hexpand(true);
-        waveform_area.set_content_height(96);
+        waveform_area.set_content_height(AUDIO_TIMELINE_HEIGHT);
         waveform_area.add_css_class("trim-waveform");
 
         let action_row = gtk::Box::builder()
@@ -128,7 +136,7 @@ impl TrimPanel {
         spacer.set_hexpand(true);
 
         let export_button = Button::with_label("Export…");
-        export_button.set_tooltip_text(Some("Save trimmed audio to a new file"));
+        export_button.set_tooltip_text(Some("Save trimmed media to a new file"));
         let cancel_export_button = flat_button("Cancel", "Cancel running export");
         cancel_export_button.set_visible(false);
 
@@ -188,6 +196,7 @@ impl TrimPanel {
             open: Cell::new(false),
             chrome_allowed: Cell::new(true),
             source_path: RefCell::new(None),
+            source_kind: Cell::new(MediaKind::Audio),
             range: Cell::new(None),
             capabilities: RefCell::new(None),
             selected_mode: Cell::new(TrimMode::AccurateCut),
@@ -198,6 +207,7 @@ impl TrimPanel {
             playhead_poll_source: RefCell::new(None),
             active_handle: Cell::new(None),
             drag_start_x: Cell::new(0.0),
+            last_video_seek: Cell::new(None),
         });
 
         inner.install_signals(&close_button);
@@ -231,9 +241,12 @@ impl TrimPanel {
         }
     }
 
-    /// Opens the trim editor for `audio_path` and starts waveform extraction.
-    pub fn open(&self, audio_path: PathBuf) {
-        self.inner.open(audio_path);
+    /// Opens the trim editor for an audio or video file.
+    ///
+    /// Audio files extract a streaming Cairo waveform; video files open a
+    /// lightweight timeline immediately with live frame scrubbing on drag.
+    pub fn open(&self, path: PathBuf, kind: MediaKind) {
+        self.inner.open(path, kind);
     }
 
     /// Closes the trim editor, cancelling any active waveform/export worker
@@ -314,7 +327,7 @@ impl TrimPanelInner {
         self.waveform_area
             .set_draw_func(move |_area, context, width, height| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.draw_waveform(context, width, height);
+                    inner.draw_timeline(context, width, height);
                 }
             });
 
@@ -332,9 +345,9 @@ impl TrimPanelInner {
             }
         });
         let weak_end = Rc::downgrade(self);
-        drag.connect_drag_end(move |_gesture, _offset_x, _offset_y| {
+        drag.connect_drag_end(move |_gesture, offset_x, _offset_y| {
             if let Some(inner) = weak_end.upgrade() {
-                inner.active_handle.set(None);
+                inner.end_handle_drag(offset_x);
             }
         });
         self.waveform_area.add_controller(drag);
@@ -350,12 +363,25 @@ impl TrimPanelInner {
         }
     }
 
-    fn open(self: &Rc<Self>, audio_path: PathBuf) {
+    fn open(self: &Rc<Self>, media_path: PathBuf, kind: MediaKind) {
         self.stop_jobs_and_timers();
+        self.source_kind.set(kind);
+        self.last_video_seek.set(None);
 
-        let caps = probe_audio_export_capabilities(&audio_path);
+        let caps = match kind {
+            MediaKind::Video => probe_video_export_capabilities(&media_path),
+            MediaKind::Audio | MediaKind::Image => probe_audio_export_capabilities(&media_path),
+        };
+        let title_prefix = match kind {
+            MediaKind::Video => "Trim Video",
+            MediaKind::Audio | MediaKind::Image => "Trim Audio",
+        };
         self.title_label
-            .set_text(&format!("Trim Audio ({})", caps.format_label));
+            .set_text(&format!("{title_prefix} ({})", caps.format_label));
+        self.waveform_area.set_content_height(match kind {
+            MediaKind::Video => VIDEO_TIMELINE_HEIGHT,
+            MediaKind::Audio | MediaKind::Image => AUDIO_TIMELINE_HEIGHT,
+        });
 
         self.fast_mode_button.set_sensitive(caps.fast_cut.supported);
         self.fast_mode_button
@@ -379,7 +405,7 @@ impl TrimPanelInner {
             .set_text(&caps.for_mode(initial_mode).reason);
 
         *self.capabilities.borrow_mut() = Some(caps);
-        *self.source_path.borrow_mut() = Some(audio_path.clone());
+        *self.source_path.borrow_mut() = Some(media_path.clone());
         *self.waveform.borrow_mut() = None;
 
         let duration_ns = self.player.duration_ns();
@@ -388,22 +414,30 @@ impl TrimPanelInner {
 
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
-        self.status_label.set_text("Extracting waveform…");
         self.open.set(true);
         self.update_visibility();
         self.waveform_area.queue_draw();
 
-        match WaveformJob::start(audio_path, DEFAULT_WAVEFORM_BUCKETS, duration_ns) {
-            Ok(job) => {
-                *self.waveform_job.borrow_mut() = Some(job);
-                self.ensure_job_poll_timer();
-            }
-            Err(error) => {
-                warn!(%error, "Could not start waveform extraction");
-                self.status_label.set_text(&error);
-                if self.range.get().is_none() {
+        if kind == MediaKind::Audio {
+            self.status_label.set_text("Extracting waveform…");
+            match WaveformJob::start(media_path, DEFAULT_WAVEFORM_BUCKETS, duration_ns) {
+                Ok(job) => {
+                    *self.waveform_job.borrow_mut() = Some(job);
                     self.ensure_job_poll_timer();
                 }
+                Err(error) => {
+                    warn!(%error, "Could not start waveform extraction");
+                    self.status_label.set_text(&error);
+                    if self.range.get().is_none() {
+                        self.ensure_job_poll_timer();
+                    }
+                }
+            }
+        } else {
+            self.status_label
+                .set_text("Drag handles to preview frames and select trim range.");
+            if self.range.get().is_none() {
+                self.ensure_job_poll_timer();
             }
         }
 
@@ -420,6 +454,7 @@ impl TrimPanelInner {
         *self.capabilities.borrow_mut() = None;
         self.range.set(None);
         self.active_handle.set(None);
+        self.last_video_seek.set(None);
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
         self.status_label.set_text("");
@@ -489,7 +524,11 @@ impl TrimPanelInner {
                     .set_sensitive(!exporting && mode_supported);
             }
             None => {
-                self.range_label.set_text("Waiting for audio duration…");
+                let waiting_text = match self.source_kind.get() {
+                    MediaKind::Video => "Waiting for video duration…",
+                    MediaKind::Audio | MediaKind::Image => "Waiting for audio duration…",
+                };
+                self.range_label.set_text(waiting_text);
                 self.preview_button.set_sensitive(false);
                 self.reset_button.set_sensitive(false);
                 self.export_button.set_sensitive(false);
@@ -505,30 +544,68 @@ impl TrimPanelInner {
         let handle = pick_drag_handle(start_x, width, range.start_fraction(), range.end_fraction());
         self.active_handle.set(Some(handle));
         self.drag_start_x.set(start_x);
-        self.apply_handle_x(handle, start_x);
+        if self.source_kind.get() == MediaKind::Video {
+            self.player.pause_if_playing();
+        }
+        if let Some(pos_ns) = self.apply_handle_x(handle, start_x) {
+            self.maybe_preview_video_frame(pos_ns, true);
+        }
     }
 
     fn update_handle_drag(&self, offset_x: f64) {
         let Some(handle) = self.active_handle.get() else {
             return;
         };
-        self.apply_handle_x(handle, self.drag_start_x.get() + offset_x);
+        if let Some(pos_ns) = self.apply_handle_x(handle, self.drag_start_x.get() + offset_x) {
+            self.maybe_preview_video_frame(pos_ns, false);
+        }
     }
 
-    fn apply_handle_x(&self, handle: DragHandle, x: f64) {
-        let Some(mut range) = self.range.get() else {
+    fn end_handle_drag(&self, offset_x: f64) {
+        let Some(handle) = self.active_handle.take() else {
             return;
         };
+        if let Some(pos_ns) = self.apply_handle_x(handle, self.drag_start_x.get() + offset_x) {
+            self.maybe_preview_video_frame(pos_ns, true);
+        }
+    }
+
+    fn apply_handle_x(&self, handle: DragHandle, x: f64) -> Option<u64> {
+        let mut range = self.range.get()?;
         let width = f64::from(self.waveform_area.width().max(1));
         let fraction = x_to_fraction(x, width);
         let position_ns = range.position_from_fraction(fraction);
-        match handle {
-            DragHandle::Start => range.set_start_ns(position_ns),
-            DragHandle::End => range.set_end_ns(position_ns),
-        }
+        let applied_ns = match handle {
+            DragHandle::Start => {
+                range.set_start_ns(position_ns);
+                range.start_ns()
+            }
+            DragHandle::End => {
+                range.set_end_ns(position_ns);
+                range.end_ns()
+            }
+        };
         self.range.set(Some(range));
         self.refresh_range_labels_and_controls();
         self.waveform_area.queue_draw();
+        Some(applied_ns)
+    }
+
+    fn maybe_preview_video_frame(&self, position_ns: u64, force: bool) {
+        if self.source_kind.get() != MediaKind::Video {
+            return;
+        }
+        let now = Instant::now();
+        if !force
+            && self
+                .last_video_seek
+                .get()
+                .is_some_and(|prev| now.duration_since(prev) < VIDEO_SCRUB_SEEK_INTERVAL)
+        {
+            return;
+        }
+        self.last_video_seek.set(Some(now));
+        self.player.seek_to_ns(position_ns);
     }
 
     fn open_export_dialog(self: &Rc<Self>) {
@@ -546,10 +623,14 @@ impl TrimPanelInner {
         let default_name = default_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "trimmed.audio".to_string());
+            .unwrap_or_else(|| "trimmed.media".to_string());
 
+        let dialog_title = match self.source_kind.get() {
+            MediaKind::Video => "Export trimmed video",
+            MediaKind::Audio | MediaKind::Image => "Export trimmed audio",
+        };
         let dialog = FileDialog::builder()
-            .title("Export trimmed audio")
+            .title(dialog_title)
             .initial_name(&default_name)
             .build();
         if let Some(parent) = source.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -643,19 +724,28 @@ impl TrimPanelInner {
             allow_overwrite,
         };
 
-        match ExportJob::start(request) {
+        let kind = self.source_kind.get();
+        let job_result = match kind {
+            MediaKind::Video => ExportJob::start_video(request),
+            MediaKind::Audio | MediaKind::Image => ExportJob::start(request),
+        };
+
+        match job_result {
             Ok(job) => {
                 *self.export_job.borrow_mut() = Some(job);
                 self.progress_bar.set_fraction(0.0);
                 self.progress_bar.set_text(Some("Exporting… 0%"));
                 self.progress_bar.set_visible(true);
                 self.cancel_export_button.set_visible(true);
-                self.status_label.set_text("Exporting trimmed audio…");
+                self.status_label.set_text(match kind {
+                    MediaKind::Video => "Exporting trimmed video…",
+                    MediaKind::Audio | MediaKind::Image => "Exporting trimmed audio…",
+                });
                 self.refresh_range_labels_and_controls();
                 self.ensure_job_poll_timer();
             }
             Err(error) => {
-                warn!(%error, "Could not start audio trim export");
+                warn!(%error, "Could not start trim export");
                 self.status_label.set_text(&error);
             }
         }
@@ -771,7 +861,7 @@ impl TrimPanelInner {
                     });
                 }
                 Err(error) => {
-                    warn!(%error, "Audio trim export did not complete");
+                    warn!(%error, "Trim export did not complete");
                     self.status_label.set_text(&error);
                 }
             }
@@ -803,7 +893,7 @@ impl TrimPanelInner {
         *self.playhead_poll_source.borrow_mut() = Some(source_id);
     }
 
-    fn draw_waveform(&self, cr: &Context, width: i32, height: i32) {
+    fn draw_timeline(&self, cr: &Context, width: i32, height: i32) {
         let w = f64::from(width.max(1));
         let h = f64::from(height.max(1));
         let inner_w = (w - 2.0 * TIMELINE_PADDING_X).max(1.0);
@@ -813,33 +903,51 @@ impl TrimPanelInner {
         cr.set_source_rgb(0.063, 0.075, 0.098);
         let _ = cr.paint();
 
-        // Center baseline
-        cr.set_source_rgba(0.35, 0.40, 0.48, 0.35);
-        cr.set_line_width(1.0);
-        cr.move_to(TIMELINE_PADDING_X, center_y);
-        cr.line_to(w - TIMELINE_PADDING_X, center_y);
-        let _ = cr.stroke();
+        if self.source_kind.get() == MediaKind::Video {
+            // Clean lightweight video timeline bar with subtle graduation ticks.
+            let track_h = (h * 0.34).clamp(14.0, 26.0);
+            let track_y = (h - track_h) / 2.0;
+            cr.set_source_rgb(0.14, 0.17, 0.22);
+            cr.rectangle(TIMELINE_PADDING_X, track_y, inner_w, track_h);
+            let _ = cr.fill();
 
-        // Waveform bars
-        if let Some(data) = self.waveform.borrow().as_ref() {
-            let peaks = &data.peaks;
-            if !peaks.is_empty() {
-                let scale_amp = data.max_amplitude().max(0.05);
-                let max_half_h = (h * 0.42).max(2.0);
-                let count = peaks.len() as f64;
-                let bar_w = (inner_w / count).max(1.0);
+            cr.set_source_rgba(0.45, 0.52, 0.62, 0.28);
+            cr.set_line_width(1.0);
+            for step in 1..10 {
+                let tick_x = TIMELINE_PADDING_X + (f64::from(step) / 10.0) * inner_w;
+                cr.move_to(tick_x, track_y);
+                cr.line_to(tick_x, track_y + track_h);
+            }
+            let _ = cr.stroke();
+        } else {
+            // Center baseline
+            cr.set_source_rgba(0.35, 0.40, 0.48, 0.35);
+            cr.set_line_width(1.0);
+            cr.move_to(TIMELINE_PADDING_X, center_y);
+            cr.line_to(w - TIMELINE_PADDING_X, center_y);
+            let _ = cr.stroke();
 
-                cr.set_source_rgb(0.42, 0.67, 0.94);
-                for (index, peak) in peaks.iter().enumerate() {
-                    let x = TIMELINE_PADDING_X + (index as f64 / count) * inner_w;
-                    let top =
-                        center_y - f64::from((peak.max / scale_amp).clamp(0.0, 1.0)) * max_half_h;
-                    let bottom =
-                        center_y - f64::from((peak.min / scale_amp).clamp(-1.0, 0.0)) * max_half_h;
-                    let bar_h = (bottom - top).max(1.0);
-                    cr.rectangle(x, top, (bar_w - 0.5).max(1.0), bar_h);
+            // Audio waveform bars
+            if let Some(data) = self.waveform.borrow().as_ref() {
+                let peaks = &data.peaks;
+                if !peaks.is_empty() {
+                    let scale_amp = data.max_amplitude().max(0.05);
+                    let max_half_h = (h * 0.42).max(2.0);
+                    let count = peaks.len() as f64;
+                    let bar_w = (inner_w / count).max(1.0);
+
+                    cr.set_source_rgb(0.42, 0.67, 0.94);
+                    for (index, peak) in peaks.iter().enumerate() {
+                        let x = TIMELINE_PADDING_X + (index as f64 / count) * inner_w;
+                        let top = center_y
+                            - f64::from((peak.max / scale_amp).clamp(0.0, 1.0)) * max_half_h;
+                        let bottom = center_y
+                            - f64::from((peak.min / scale_amp).clamp(-1.0, 0.0)) * max_half_h;
+                        let bar_h = (bottom - top).max(1.0);
+                        cr.rectangle(x, top, (bar_w - 0.5).max(1.0), bar_h);
+                    }
+                    let _ = cr.fill();
                 }
-                let _ = cr.fill();
             }
         }
 
@@ -860,8 +968,13 @@ impl TrimPanelInner {
         }
         let _ = cr.fill();
 
-        // Subtle selection tint
-        cr.set_source_rgba(0.35, 0.72, 0.98, 0.10);
+        // Selection highlight
+        let tint_alpha = if self.source_kind.get() == MediaKind::Video {
+            0.22
+        } else {
+            0.10
+        };
+        cr.set_source_rgba(0.35, 0.72, 0.98, tint_alpha);
         cr.rectangle(start_x, 0.0, (end_x - start_x).max(0.0), h);
         let _ = cr.fill();
 

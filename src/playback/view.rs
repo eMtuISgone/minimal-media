@@ -323,8 +323,17 @@ impl PlayerView {
         self.inner.toggle_play_pause();
     }
 
+    pub fn pause_if_playing(&self) {
+        self.inner.pause_if_playing();
+    }
+
     pub fn seek_relative(&self, delta_seconds: f64) {
         self.inner.seek_relative(delta_seconds);
+    }
+
+    pub fn seek_to_ns(&self, position_ns: u64) {
+        self.inner
+            .seek_to_seconds(position_ns as f64 / 1_000_000_000.0);
     }
 
     pub fn play_segment(&self, start_ns: u64, end_ns: u64) {
@@ -509,6 +518,22 @@ impl PlayerViewInner {
             }
         }
         self.notify_playback_change();
+    }
+
+    fn pause_if_playing(&self) {
+        if !self.desired_playing.get() {
+            return;
+        }
+        if let Some(session) = self.session.borrow().as_ref() {
+            if let Err(error) = session.pause() {
+                warn!(%error, "Could not pause playback for frame preview");
+                return;
+            }
+            self.desired_playing.set(false);
+            self.stop_progress_timer();
+            self.play_pause_button.set_label("Play");
+            self.notify_playback_change();
+        }
     }
 
     fn toggle_play_pause(self: &Rc<Self>) {

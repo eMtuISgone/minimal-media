@@ -135,7 +135,7 @@ impl AppController {
         let zoom_in_button = toolbar_button("+", "Zoom in (+)");
         let rotate_button = toolbar_button("Rotate", "Rotate image clockwise");
         #[cfg(feature = "trim")]
-        let trim_button = toolbar_button("Trim", "Open audio trim editor");
+        let trim_button = toolbar_button("Trim", "Open audio or video trim editor");
         #[cfg(feature = "trim")]
         trim_button.set_sensitive(false);
         let edit_button = toolbar_button("Edit", "Image editing is planned for Phase 3");
@@ -450,15 +450,15 @@ impl AppController {
             self.trim_panel.close();
             return;
         }
-        let audio_path = self
+        let target = self
             .library
             .borrow()
             .as_ref()
             .and_then(MediaLibrary::current)
-            .filter(|item| item.kind == MediaKind::Audio)
-            .map(|item| item.path.clone());
-        if let Some(path) = audio_path {
-            self.trim_panel.open(path);
+            .filter(|item| matches!(item.kind, MediaKind::Audio | MediaKind::Video))
+            .map(|item| (item.path.clone(), item.kind));
+        if let Some((path, kind)) = target {
+            self.trim_panel.open(path, kind);
         }
     }
 
@@ -482,7 +482,7 @@ impl AppController {
         if let Some(item) = reload_item {
             info!(
                 path = %item.path.display(),
-                "Reloading overwritten audio file after trim export"
+                "Reloading overwritten media file after trim export"
             );
             self.show_item(item);
         }
@@ -513,7 +513,7 @@ impl AppController {
 
         let alert = gtk::AlertDialog::builder()
             .message("Export in progress")
-            .detail("Switching media will cancel the running audio export.")
+            .detail("Switching media will cancel the running trim export.")
             .modal(true)
             .cancel_button(0)
             .default_button(0)
@@ -819,7 +819,7 @@ impl AppController {
         #[cfg(feature = "trim")]
         self.toolbar
             .trim
-            .set_sensitive(current_kind == Some(MediaKind::Audio));
+            .set_sensitive(matches!(current_kind, Some(MediaKind::Audio | MediaKind::Video)));
     }
 
     #[cfg(feature = "playback")]
