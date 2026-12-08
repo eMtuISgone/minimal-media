@@ -5,10 +5,35 @@ window.minimal-media {
 }
 
 window.minimal-media headerbar {
-  background-color: #20232b;
+  min-height: 34px;
+  padding: 2px 8px;
+  background-color: #1e2129;
   color: #e8eaf0;
   border-bottom: 1px solid #30343d;
   box-shadow: none;
+}
+
+window.minimal-media headerbar > windowhandle > box {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+window.minimal-media button.toolbar-icon-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 3px 5px;
+  border-radius: 6px;
+}
+
+window.minimal-media button.toolbar-icon-btn:disabled,
+window.minimal-media button.edit-icon-tool:disabled {
+  opacity: 0.38;
+}
+
+window.minimal-media button.toolbar-text-btn {
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 6px;
 }
 
 window.minimal-media .image-canvas {
@@ -41,7 +66,7 @@ window.minimal-media label.audio-duration {
 window.minimal-media .playback-controls {
   padding: 6px 12px;
   border-top: 1px solid #30343d;
-  background-color: #20232b;
+  background-color: #1e2129;
 }
 
 window.minimal-media label.playback-time {
@@ -92,7 +117,8 @@ window.minimal-media label.trim-status {
 }
 
 window.minimal-media .edit-toolbar {
-  padding: 6px 12px;
+  min-height: 34px;
+  padding: 3px 10px;
   border-bottom: 1px solid #30343d;
   background-color: #1e2129;
 }
@@ -196,4 +222,29 @@ window.minimal-media button.edit-swatch-white {
 
 window.minimal-media button.edit-swatch-black {
   background-color: #101217;
+}
+
+window.minimal-media menubutton.edit-color-trigger > button {
+  min-width: 54px;
+  min-height: 26px;
+  padding: 3px;
+  border-radius: 7px;
+  border: 1px solid #3b404b;
+  background-color: #232732;
+}
+
+window.minimal-media .edit-color-popover {
+  padding: 10px 12px;
+}
+
+window.minimal-media label.edit-color-channel {
+  color: #9aa3b5;
+  font-size: 0.82em;
+  font-weight: 600;
+}
+
+window.minimal-media label.edit-color-value {
+  color: #d6dce8;
+  font-size: 0.82em;
+  font-variant-numeric: tabular-nums;
 }
