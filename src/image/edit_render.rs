@@ -2,15 +2,17 @@
 //!
 //! Renders an ordered [`EditOp`] list onto a fresh Cairo `ImageSurface` without
 //! mutating the original surface, supports incremental in-place annotation
-//! drawing, and saves via GdkPixbuf using only formats that the system's
-//! installed GdkPixbuf loaders report as writable.
+//! drawing, renders Unicode/multi-line text via PangoCairo, and saves via
+//! GdkPixbuf using only formats that the system's installed GdkPixbuf loaders
+//! report as writable.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gtk::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface, LineCap, LineJoin};
+use gtk::cairo::{Context, Format, ImageSurface, LineCap, LineJoin};
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+use gtk::pango::{self, FontDescription, Weight};
 use tracing::{info, warn};
 
 use super::edit_model::{
@@ -377,7 +379,11 @@ pub fn draw_freehand(
         .map_err(|error| format!("Could not draw freehand stroke: {error}"))
 }
 
-/// Draws text with a subtle dark drop shadow for readability over bright images.
+/// Draws text via PangoCairo with full Unicode/font fallback and multi-line
+/// support, plus a subtle dark drop shadow for readability over bright images.
+///
+/// `(x, y)` anchors the first line's baseline so clicking on the canvas places
+/// text predictably at the pointer position.
 pub fn draw_text(
     cr: &Context,
     x: f64,
@@ -390,19 +396,27 @@ pub fn draw_text(
         return Ok(());
     }
     let size = font_size.clamp(8.0, 256.0);
-    cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
-    cr.set_font_size(size);
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut font = FontDescription::new();
+    font.set_family("Sans");
+    font.set_weight(Weight::Bold);
+    font.set_absolute_size(size * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&font));
+    layout.set_text(text);
 
+    let baseline = f64::from(layout.baseline()) / f64::from(pango::SCALE);
+    let top_y = y - baseline;
     let shadow_offset = (size * 0.06).clamp(1.0, 4.0);
+
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.65);
-    cr.move_to(x + shadow_offset, y + shadow_offset);
-    cr.show_text(text)
-        .map_err(|error| format!("Could not draw text shadow: {error}"))?;
+    cr.move_to(x + shadow_offset, top_y + shadow_offset);
+    pangocairo::functions::show_layout(cr, &layout);
 
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
-    cr.move_to(x, y);
-    cr.show_text(text)
-        .map_err(|error| format!("Could not draw text: {error}"))
+    cr.move_to(x, top_y);
+    pangocairo::functions::show_layout(cr, &layout);
+
+    Ok(())
 }
 
 /// Saves `surface` atomically to `destination` via a sibling temporary file,
@@ -608,7 +622,7 @@ impl Drop for TempSaveGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_operation_in_place, cairo_argb32_to_pixbuf_bytes, load_original_surface,
+        apply_operation_in_place, cairo_argb32_to_pixbuf_bytes, draw_text, load_original_surface,
         render_operations, resolve_writable_format, save_surface_atomic,
     };
     use crate::image::edit_model::{CanvasPoint, CropRect, EditColor, EditOp};
@@ -682,6 +696,22 @@ mod tests {
                 },
             )
             .expect("rect in place")
+        );
+    }
+
+    #[test]
+    fn draws_unicode_and_multiline_text_via_pango() {
+        let mut surface = ImageSurface::create(Format::ARgb32, 240, 120).expect("create surface");
+        {
+            let cr = Context::new(&surface).expect("context");
+            draw_text(&cr, 12.0, 36.0, "Merhaba ğüşiöç\nSatır 2", EditColor::WHITE, 20.0)
+                .expect("draw pango text");
+        }
+        surface.flush();
+        let data = surface.data().expect("surface data");
+        assert!(
+            data.iter().any(|&byte| byte != 0),
+            "expected Pango text rendering to paint non-empty pixels"
         );
     }
 
