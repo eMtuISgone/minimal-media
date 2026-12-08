@@ -135,14 +135,11 @@ fn lookup_video_entry(path: &Path) -> Option<&'static VideoExportEntry> {
 }
 
 fn probe_accurate_spec(spec: VideoAccurateSpec) -> ModeAvailability {
-    for factory in [
-        "uridecodebin",
-        "queue",
-        "videoconvert",
-        "audioconvert",
-        "audioresample",
-        "filesink",
-    ] {
+    // Only require core video + muxer elements upfront so video-only (silent)
+    // clips remain trimmable even if audio encoder plugins are not installed.
+    // Audio plugin availability is still validated when an audio stream is
+    // actually discovered in `run_video_accurate_pipeline`.
+    for factory in ["uridecodebin", "queue", "videoconvert", "filesink"] {
         if gst::ElementFactory::find(factory).is_none() {
             return ModeAvailability::unavailable(format!(
                 "Missing GStreamer plugin element: {factory}."
@@ -159,14 +156,6 @@ fn probe_accurate_spec(spec: VideoAccurateSpec) -> ModeAvailability {
         if resolve_factory(stage).is_none() {
             return ModeAvailability::unavailable(format!(
                 "Missing GStreamer video plugin element: {}.",
-                stage.join(" or ")
-            ));
-        }
-    }
-    for stage in spec.audio_stages {
-        if resolve_factory(stage).is_none() {
-            return ModeAvailability::unavailable(format!(
-                "Missing GStreamer audio plugin element: {}.",
                 stage.join(" or ")
             ));
         }
