@@ -139,13 +139,16 @@ pub enum EditOp {
     },
 }
 
-/// Ordered list of editing operations with Undo/Redo/Reset state.
+/// Ordered list of editing operations with Undo/Redo/Reset and save-state tracking.
 #[derive(Debug, Clone)]
 pub struct EditDocument {
     original_width: i32,
     original_height: i32,
     ops: Vec<EditOp>,
-    redo_stack: Vec<EditOp>,
+    op_revisions: Vec<u64>,
+    redo_stack: Vec<(EditOp, u64)>,
+    saved_revision: u64,
+    next_revision: u64,
 }
 
 impl EditDocument {
@@ -154,7 +157,10 @@ impl EditDocument {
             original_width: original_width.max(MIN_IMAGE_DIMENSION),
             original_height: original_height.max(MIN_IMAGE_DIMENSION),
             ops: Vec::new(),
+            op_revisions: Vec::new(),
             redo_stack: Vec::new(),
+            saved_revision: 0,
+            next_revision: 1,
         }
     }
 
@@ -162,8 +168,25 @@ impl EditDocument {
         &self.ops
     }
 
+    fn current_revision(&self) -> u64 {
+        self.op_revisions.last().copied().unwrap_or(0)
+    }
+
+    /// Returns `true` when the current edit state differs from the last saved
+    /// state (or the original image if never saved).
     pub fn is_dirty(&self) -> bool {
+        self.current_revision() != self.saved_revision
+    }
+
+    /// Returns `true` when at least one operation is applied over the original.
+    pub fn has_edits(&self) -> bool {
         !self.ops.is_empty()
+    }
+
+    /// Records the current edit revision as saved so closing does not prompt
+    /// about unsaved changes unless further edits are made.
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.current_revision();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -175,13 +198,16 @@ impl EditDocument {
     }
 
     pub fn push(&mut self, op: EditOp) {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1);
         self.ops.push(op);
+        self.op_revisions.push(rev);
         self.redo_stack.clear();
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(op) = self.ops.pop() {
-            self.redo_stack.push(op);
+        if let (Some(op), Some(rev)) = (self.ops.pop(), self.op_revisions.pop()) {
+            self.redo_stack.push((op, rev));
             true
         } else {
             false
@@ -189,8 +215,9 @@ impl EditDocument {
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(op) = self.redo_stack.pop() {
+        if let Some((op, rev)) = self.redo_stack.pop() {
             self.ops.push(op);
+            self.op_revisions.push(rev);
             true
         } else {
             false
@@ -199,6 +226,7 @@ impl EditDocument {
 
     pub fn reset(&mut self) {
         self.ops.clear();
+        self.op_revisions.clear();
         self.redo_stack.clear();
     }
 
@@ -373,9 +401,12 @@ mod tests {
     fn edit_document_tracks_dimensions_undo_redo_and_reset() {
         let mut doc = EditDocument::new(1920, 1080);
         assert!(!doc.is_dirty());
+        assert!(!doc.has_edits());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
 
         doc.push(EditOp::Rotate90Cw);
+        assert!(doc.is_dirty());
+        assert!(doc.has_edits());
         assert_eq!(doc.current_dimensions(), (1080, 1920));
 
         doc.push(EditOp::Crop(CropRect {
@@ -413,9 +444,34 @@ mod tests {
 
         doc.reset();
         assert!(!doc.is_dirty());
+        assert!(!doc.has_edits());
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn edit_document_tracks_saved_revision_across_undo_redo_and_new_edits() {
+        let mut doc = EditDocument::new(640, 480);
+        doc.push(EditOp::Rotate90Cw);
+        assert!(doc.is_dirty());
+
+        doc.mark_saved();
+        assert!(!doc.is_dirty());
+        assert!(doc.has_edits());
+
+        // Undoing back before the saved revision makes it dirty again.
+        assert!(doc.undo());
+        assert!(doc.is_dirty());
+
+        // Redoing back to the saved revision restores clean state.
+        assert!(doc.redo());
+        assert!(!doc.is_dirty());
+
+        // Replacing the op at the same depth with a different op stays dirty.
+        assert!(doc.undo());
+        doc.push(EditOp::Rotate90Cw);
+        assert!(doc.is_dirty());
     }
 
     #[test]
