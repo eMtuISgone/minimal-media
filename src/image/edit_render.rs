@@ -2,9 +2,9 @@
 //!
 //! Renders an ordered [`EditOp`] list onto a fresh Cairo `ImageSurface` without
 //! mutating the original surface, supports incremental in-place annotation
-//! drawing, renders Unicode/multi-line text via PangoCairo, and saves via
-//! GdkPixbuf using only formats that the system's installed GdkPixbuf loaders
-//! report as writable.
+//! drawing, renders Unicode/multi-line text via PangoCairo, samples pixels for
+//! the in-canvas eyedropper, and saves via GdkPixbuf using only formats that
+//! the system's installed GdkPixbuf loaders report as writable.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -138,6 +138,42 @@ pub fn load_original_surface(path: &Path) -> Result<ImageSurface, String> {
 
     ImageSurface::create_for_data(pixels, Format::ARgb32, width, height, stride)
         .map_err(|error| format!("Could not create Cairo surface: {error}"))
+}
+
+/// Samples the RGB color of pixel `(x, y)` directly from an `ARgb32` Cairo
+/// surface in O(1) time without requiring a desktop portal.
+pub fn sample_surface_color(surface: &mut ImageSurface, x: i32, y: i32) -> Option<EditColor> {
+    surface.flush();
+    let width = surface.width();
+    let height = surface.height();
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return None;
+    }
+    let stride = usize::try_from(surface.stride()).ok()?;
+    let data = surface.data().ok()?;
+    let offset = (y as usize)
+        .checked_mul(stride)?
+        .checked_add((x as usize).checked_mul(4)?)?;
+    if offset + 4 > data.len() {
+        return None;
+    }
+
+    let pixel = u32::from_ne_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ]);
+    let a = ((pixel >> 24) & 0xff) as u8;
+    let r = ((pixel >> 16) & 0xff) as u8;
+    let g = ((pixel >> 8) & 0xff) as u8;
+    let b = (pixel & 0xff) as u8;
+
+    Some(EditColor::from_rgb8(
+        unpremultiply_channel(r, a),
+        unpremultiply_channel(g, a),
+        unpremultiply_channel(b, a),
+    ))
 }
 
 /// Applies a non-geometry drawing operation (`Rect`, `Ellipse`, `Arrow`,
@@ -623,7 +659,7 @@ impl Drop for TempSaveGuard {
 mod tests {
     use super::{
         apply_operation_in_place, cairo_argb32_to_pixbuf_bytes, draw_text, load_original_surface,
-        render_operations, resolve_writable_format, save_surface_atomic,
+        render_operations, resolve_writable_format, sample_surface_color, save_surface_atomic,
     };
     use crate::image::edit_model::{CanvasPoint, CropRect, EditColor, EditOp};
     use gtk::cairo::{Context, Format, ImageSurface};
@@ -675,6 +711,22 @@ mod tests {
         assert_eq!(rgb_stride, 3);
         // Composited over white (bg = 127): (100+127, 50+127, 25+127)
         assert_eq!(rgb, vec![227, 177, 152]);
+    }
+
+    #[test]
+    fn samples_exact_pixel_color_and_rejects_out_of_bounds() {
+        let mut surface = ImageSurface::create(Format::ARgb32, 16, 16).expect("create surface");
+        {
+            let cr = Context::new(&surface).expect("context");
+            cr.set_source_rgb(0x42 as f64 / 255.0, 0x99 as f64 / 255.0, 0xE1 as f64 / 255.0);
+            cr.paint().expect("paint");
+        }
+
+        let sampled = sample_surface_color(&mut surface, 8, 8).expect("in-bounds pixel");
+        assert_eq!(sampled.to_rgb8(), (0x42, 0x99, 0xE1));
+        assert_eq!(sample_surface_color(&mut surface, -1, 0), None);
+        assert_eq!(sample_surface_color(&mut surface, 16, 0), None);
+        assert_eq!(sample_surface_color(&mut surface, 0, 16), None);
     }
 
     #[test]
