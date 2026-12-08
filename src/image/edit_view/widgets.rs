@@ -42,65 +42,93 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
 
     match kind {
         TopBarIcon::RotateCw => {
+            // Clockwise 310° arc ending at top-right with crisp right-angle arrowhead
             let cx = w * 0.50;
             let cy = h * 0.52;
-            let r = w.min(h) * 0.30;
-            cr.arc(
-                cx,
-                cy,
-                r,
-                -std::f64::consts::FRAC_PI_2,
-                std::f64::consts::PI * 0.85,
-            );
+            let r = w.min(h) * 0.34;
+            let start_angle = 15.0_f64.to_radians();
+            let end_angle = 325.0_f64.to_radians();
+            cr.arc(cx, cy, r, start_angle, end_angle);
             let _ = cr.stroke();
 
-            let tip_x = cx + r * (-std::f64::consts::FRAC_PI_2).cos();
-            let tip_y = cy + r * (-std::f64::consts::FRAC_PI_2).sin();
-            cr.move_to(tip_x - w * 0.14, tip_y - h * 0.10);
-            cr.line_to(tip_x + w * 0.04, tip_y);
-            cr.line_to(tip_x - w * 0.12, tip_y + h * 0.12);
+            let tip_x = cx + r * end_angle.cos();
+            let tip_y = cy + r * end_angle.sin();
+            let wing = w.min(h) * 0.21;
+            cr.move_to(tip_x, tip_y - wing);
+            cr.line_to(tip_x, tip_y);
+            cr.line_to(tip_x - wing, tip_y);
             let _ = cr.stroke();
         }
         TopBarIcon::Undo => {
-            // Curved left-pointing undo arrow
-            cr.move_to(w * 0.38, h * 0.24);
-            cr.line_to(w * 0.18, h * 0.42);
-            cr.line_to(w * 0.38, h * 0.60);
-            cr.move_to(w * 0.20, h * 0.42);
-            cr.line_to(w * 0.62, h * 0.42);
-            cr.curve_to(w * 0.84, h * 0.42, w * 0.84, h * 0.76, w * 0.58, h * 0.76);
+            // Smooth left-pointing curved undo arrow
+            let tip_x = w * 0.18;
+            let shaft_y = h * 0.36;
+            let wing = w.min(h) * 0.20;
+            cr.move_to(tip_x + wing, shaft_y - wing);
+            cr.line_to(tip_x, shaft_y);
+            cr.line_to(tip_x + wing, shaft_y + wing);
+            let _ = cr.stroke();
+
+            let bend_x = w * 0.56;
+            let bend_r = h * 0.21;
+            let bend_cy = shaft_y + bend_r;
+            cr.move_to(tip_x + w * 0.04, shaft_y);
+            cr.line_to(bend_x, shaft_y);
+            cr.arc(
+                bend_x,
+                bend_cy,
+                bend_r,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.line_to(w * 0.44, bend_cy + bend_r);
             let _ = cr.stroke();
         }
         TopBarIcon::Redo => {
-            // Curved right-pointing redo arrow
-            cr.move_to(w * 0.62, h * 0.24);
-            cr.line_to(w * 0.82, h * 0.42);
-            cr.line_to(w * 0.62, h * 0.60);
-            cr.move_to(w * 0.80, h * 0.42);
-            cr.line_to(w * 0.38, h * 0.42);
-            cr.curve_to(w * 0.16, h * 0.42, w * 0.16, h * 0.76, w * 0.42, h * 0.76);
+            // Smooth right-pointing curved redo arrow (mirror of Undo)
+            let tip_x = w * 0.82;
+            let shaft_y = h * 0.36;
+            let wing = w.min(h) * 0.20;
+            cr.move_to(tip_x - wing, shaft_y - wing);
+            cr.line_to(tip_x, shaft_y);
+            cr.line_to(tip_x - wing, shaft_y + wing);
+            let _ = cr.stroke();
+
+            let bend_x = w * 0.44;
+            let bend_r = h * 0.21;
+            let bend_cy = shaft_y + bend_r;
+            cr.move_to(tip_x - w * 0.04, shaft_y);
+            cr.line_to(bend_x, shaft_y);
+            cr.arc_negative(
+                bend_x,
+                bend_cy,
+                bend_r,
+                -std::f64::consts::FRAC_PI_2,
+                -3.0 * std::f64::consts::FRAC_PI_2,
+            );
+            cr.line_to(w * 0.56, bend_cy + bend_r);
             let _ = cr.stroke();
         }
         TopBarIcon::Reset => {
-            // Counter-clockwise refresh/reset loop
+            // Counter-clockwise reset arc ending at top-left + subtle center dot
             let cx = w * 0.50;
             let cy = h * 0.52;
-            let r = w.min(h) * 0.30;
-            cr.arc_negative(
-                cx,
-                cy,
-                r,
-                -std::f64::consts::FRAC_PI_2,
-                std::f64::consts::PI * 0.20,
-            );
+            let r = w.min(h) * 0.34;
+            let start_angle = 165.0_f64.to_radians();
+            let end_angle = -145.0_f64.to_radians();
+            cr.arc_negative(cx, cy, r, start_angle, end_angle);
             let _ = cr.stroke();
 
-            let tip_x = cx;
-            let tip_y = cy - r;
-            cr.move_to(tip_x + w * 0.14, tip_y - h * 0.10);
-            cr.line_to(tip_x - w * 0.04, tip_y);
-            cr.line_to(tip_x + w * 0.12, tip_y + h * 0.12);
+            let tip_x = cx + r * end_angle.cos();
+            let tip_y = cy + r * end_angle.sin();
+            let wing = w.min(h) * 0.21;
+            cr.move_to(tip_x, tip_y - wing);
+            cr.line_to(tip_x, tip_y);
+            cr.line_to(tip_x + wing, tip_y);
             let _ = cr.stroke();
+
+            cr.arc(cx, cy, w.min(h) * 0.075, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
         }
     }
 }
@@ -211,22 +239,42 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
             let _ = cr.stroke();
         }
         DrawTool::Eyedropper => {
-            // Pipette: bulb at top-right, collar, tapered tube to bottom-left tip
-            cr.move_to(w * 0.20, h * 0.80);
-            cr.line_to(w * 0.28, h * 0.62);
-            cr.line_to(w * 0.58, h * 0.32);
-            cr.line_to(w * 0.68, h * 0.42);
-            cr.line_to(w * 0.38, h * 0.72);
-            cr.close_path();
-            let _ = cr.stroke();
+            // Clean hollow diagonal pipette: tip bottom-left, collar, rounded bulb top-right
+            let s = w.min(h);
+            cr.save().ok();
+            cr.translate(w * 0.5, h * 0.5);
+            cr.rotate(-std::f64::consts::FRAC_PI_4);
 
-            // Collar + bulb
-            cr.move_to(w * 0.52, h * 0.26);
-            cr.line_to(w * 0.74, h * 0.48);
-            cr.move_to(w * 0.62, h * 0.28);
-            cr.line_to(w * 0.72, h * 0.18);
-            cr.line_to(w * 0.82, h * 0.28);
-            cr.line_to(w * 0.72, h * 0.38);
+            let tip_x = -s * 0.40;
+            let neck_x = -s * 0.25;
+            let collar_x = s * 0.09;
+            let tube_r = s * 0.095;
+            cr.move_to(tip_x, 0.0);
+            cr.line_to(neck_x, -tube_r);
+            cr.line_to(collar_x, -tube_r);
+            cr.move_to(tip_x, 0.0);
+            cr.line_to(neck_x, tube_r);
+            cr.line_to(collar_x, tube_r);
+
+            let collar_half = s * 0.19;
+            cr.move_to(collar_x, -collar_half);
+            cr.line_to(collar_x, collar_half);
+
+            let bulb_r = s * 0.11;
+            let bulb_center_x = s * 0.26;
+            cr.move_to(collar_x, -bulb_r);
+            cr.line_to(bulb_center_x, -bulb_r);
+            cr.arc(
+                bulb_center_x,
+                0.0,
+                bulb_r,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.line_to(collar_x, bulb_r);
+
+            cr.restore().ok();
+            cr.set_line_width(1.5);
             let _ = cr.stroke();
         }
     }
