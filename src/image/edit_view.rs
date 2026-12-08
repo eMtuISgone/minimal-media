@@ -29,8 +29,9 @@ use super::edit_model::{
     default_edited_output_path, CanvasPoint, CropRect, EditColor, EditDocument, EditOp,
 };
 use super::edit_render::{
-    draw_arrow, draw_ellipse, draw_freehand, draw_rect, load_original_surface,
-    preferred_fallback_extension, render_operations, resolve_writable_format, save_surface_atomic,
+    apply_operation_in_place, draw_arrow, draw_ellipse, draw_freehand, draw_rect,
+    load_original_surface, preferred_fallback_extension, render_operations,
+    resolve_writable_format, save_surface_atomic,
 };
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
@@ -106,6 +107,7 @@ impl Default for ViewTransform {
 struct ImageEditorInner {
     root: gtk::Box,
     area: DrawingArea,
+    pan_button: ToggleButton,
     draw_sidebar: gtk::Box,
     crop_pill: gtk::Box,
     text_pill: gtk::Box,
@@ -280,9 +282,11 @@ impl ImageEditor {
             .halign(gtk::Align::Center)
             .build();
 
-        let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
+        let freehand_btn =
+            icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
-        let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
+        let ellipse_btn =
+            icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
         let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow (click again to unselect)");
         let text_btn = icon_tool_toggle(DrawTool::Text, "Text (click again to unselect)");
 
@@ -346,9 +350,11 @@ impl ImageEditor {
         root.append(&top_bar);
         root.append(&workspace);
 
+        let pan_button = pan_btn.clone();
         let inner = Rc::new(ImageEditorInner {
             root,
             area,
+            pan_button,
             draw_sidebar,
             crop_pill,
             text_pill,
@@ -700,6 +706,14 @@ impl ImageEditorInner {
             || (self.top_mode.get() == TopMode::Draw && self.draw_tool.get().is_none())
     }
 
+    fn reset_top_mode_to_pan(&self) {
+        self.top_mode.set(TopMode::Pan);
+        if !self.pan_button.is_active() {
+            self.pan_button.set_active(true);
+        }
+        self.draw_sidebar.set_visible(false);
+    }
+
     fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
         self.syncing_draw_tools.set(true);
         for (btn, tool) in &self.draw_tool_buttons {
@@ -727,6 +741,7 @@ impl ImageEditorInner {
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
         self.set_draw_tool_selection(None);
+        self.reset_top_mode_to_pan();
         *self.view.borrow_mut() = ViewTransform::default();
 
         if let Some(fallback) = preferred_fallback_extension(&path) {
@@ -754,6 +769,7 @@ impl ImageEditorInner {
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
         self.set_draw_tool_selection(None);
+        self.reset_top_mode_to_pan();
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
         self.crop_pill.set_visible(false);
@@ -818,6 +834,23 @@ impl ImageEditorInner {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
         let reset_view = matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_));
+        let applied_in_place = if !reset_view {
+            let rendered_ref = self.rendered_surface.borrow();
+            match rendered_ref.as_ref() {
+                Some(surface) => match apply_operation_in_place(surface, &op) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        warn!(%error, "Failed to apply edit operation incrementally");
+                        self.status_label.set_text(&error);
+                        false
+                    }
+                },
+                None => false,
+            }
+        } else {
+            false
+        };
+
         if let Some(doc) = self.document.borrow_mut().as_mut() {
             doc.push(op);
         }
@@ -828,7 +861,12 @@ impl ImageEditorInner {
                 ..ViewTransform::default()
             };
         }
-        self.rebuild_rendered_surface();
+        if applied_in_place {
+            self.refresh_controls();
+            self.area.queue_draw();
+        } else {
+            self.rebuild_rendered_surface();
+        }
     }
 
     fn undo(&self) {
@@ -893,13 +931,13 @@ impl ImageEditorInner {
     }
 
     fn refresh_controls(&self) {
-        let (can_undo, can_redo, is_dirty, dims) = {
+        let (can_undo, can_redo, has_edits, dims) = {
             let doc_ref = self.document.borrow();
             match doc_ref.as_ref() {
                 Some(doc) => (
                     doc.can_undo(),
                     doc.can_redo(),
-                    doc.is_dirty(),
+                    doc.has_edits(),
                     Some(doc.current_dimensions()),
                 ),
                 None => (false, false, false, None),
@@ -908,7 +946,7 @@ impl ImageEditorInner {
 
         self.undo_button.set_sensitive(can_undo);
         self.redo_button.set_sensitive(can_redo);
-        self.reset_button.set_sensitive(is_dirty);
+        self.reset_button.set_sensitive(has_edits);
         self.save_button.set_sensitive(dims.is_some());
 
         let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
@@ -1401,6 +1439,10 @@ impl ImageEditorInner {
 
         match save_result {
             Ok(()) => {
+                if let Some(doc) = self.document.borrow_mut().as_mut() {
+                    doc.mark_saved();
+                }
+                self.refresh_controls();
                 let name = destination
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1606,7 +1648,12 @@ fn flat_button(label: &str, tooltip: &str) -> Button {
     button
 }
 
-fn fit_zoom(surface_width: i32, surface_height: i32, viewport_width: i32, viewport_height: i32) -> f64 {
+fn fit_zoom(
+    surface_width: i32,
+    surface_height: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+) -> f64 {
     let scale_x = f64::from(viewport_width.max(1)) / f64::from(surface_width.max(1));
     let scale_y = f64::from(viewport_height.max(1)) / f64::from(surface_height.max(1));
     scale_x.min(scale_y).min(1.0)
