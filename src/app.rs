@@ -1178,25 +1178,25 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
     match kind {
         HeaderIcon::Open => {
             // Minimal folder outline
-            cr.move_to(w * 0.14, h * 0.28);
-            cr.line_to(w * 0.42, h * 0.28);
-            cr.line_to(w * 0.50, h * 0.38);
-            cr.line_to(w * 0.86, h * 0.38);
+            cr.move_to(w * 0.14, h * 0.24);
+            cr.line_to(w * 0.42, h * 0.24);
+            cr.line_to(w * 0.50, h * 0.36);
+            cr.line_to(w * 0.86, h * 0.36);
             cr.line_to(w * 0.86, h * 0.78);
             cr.line_to(w * 0.14, h * 0.78);
             cr.close_path();
             let _ = cr.stroke();
         }
         HeaderIcon::Previous => {
-            cr.move_to(w * 0.64, h * 0.22);
+            cr.move_to(w * 0.62, h * 0.22);
             cr.line_to(w * 0.34, h * 0.50);
-            cr.line_to(w * 0.64, h * 0.78);
+            cr.line_to(w * 0.62, h * 0.78);
             let _ = cr.stroke();
         }
         HeaderIcon::Next => {
-            cr.move_to(w * 0.36, h * 0.22);
+            cr.move_to(w * 0.38, h * 0.22);
             cr.line_to(w * 0.66, h * 0.50);
-            cr.line_to(w * 0.36, h * 0.78);
+            cr.line_to(w * 0.38, h * 0.78);
             let _ = cr.stroke();
         }
         HeaderIcon::ZoomOut => {
@@ -1235,18 +1235,21 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             let _ = cr.stroke();
         }
         HeaderIcon::RotateCw => {
-            // Clockwise circular arc + arrowhead
+            // Clockwise 310° arc ending at top-right with crisp right-angle arrowhead
             let cx = w * 0.50;
             let cy = h * 0.52;
-            let r = w.min(h) * 0.30;
-            cr.arc(cx, cy, r, -std::f64::consts::FRAC_PI_2, std::f64::consts::PI * 0.85);
+            let r = w.min(h) * 0.34;
+            let start_angle = 15.0_f64.to_radians();
+            let end_angle = 325.0_f64.to_radians();
+            cr.arc(cx, cy, r, start_angle, end_angle);
             let _ = cr.stroke();
 
-            let tip_x = cx + r * (-std::f64::consts::FRAC_PI_2).cos();
-            let tip_y = cy + r * (-std::f64::consts::FRAC_PI_2).sin();
-            cr.move_to(tip_x - w * 0.14, tip_y - h * 0.10);
-            cr.line_to(tip_x + w * 0.04, tip_y);
-            cr.line_to(tip_x - w * 0.12, tip_y + h * 0.12);
+            let tip_x = cx + r * end_angle.cos();
+            let tip_y = cy + r * end_angle.sin();
+            let wing = w.min(h) * 0.21;
+            cr.move_to(tip_x, tip_y - wing);
+            cr.line_to(tip_x, tip_y);
+            cr.line_to(tip_x - wing, tip_y);
             let _ = cr.stroke();
         }
     }

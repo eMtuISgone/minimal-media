@@ -4,36 +4,77 @@ window.minimal-media {
   color: #e8eaf0;
 }
 
-window.minimal-media headerbar {
-  min-height: 34px;
-  padding: 2px 8px;
+window.minimal-media headerbar,
+window.minimal-media headerbar.titlebar,
+window.minimal-media headerbar:backdrop,
+window.minimal-media headerbar.titlebar:backdrop {
+  min-height: 0;
+  padding: 0 6px;
   background-color: #1e2129;
+  background-image: none;
   color: #e8eaf0;
   border-bottom: 1px solid #30343d;
   box-shadow: none;
 }
 
 window.minimal-media headerbar > windowhandle > box {
-  padding-top: 0;
-  padding-bottom: 0;
+  min-height: 28px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-spacing: 2px;
 }
 
-window.minimal-media button.toolbar-icon-btn {
-  min-width: 28px;
-  min-height: 28px;
-  padding: 3px 5px;
-  border-radius: 6px;
+window.minimal-media headerbar > windowhandle > box > box.start,
+window.minimal-media headerbar > windowhandle > box > box.end {
+  border-spacing: 2px;
+}
+
+window.minimal-media headerbar label {
+  padding: 0;
+  margin: 0;
+  font-size: 0.92em;
+  font-weight: 600;
+}
+
+window.minimal-media headerbar button,
+window.minimal-media .edit-toolbar button {
+  margin-top: 0;
+  margin-bottom: 0;
+  min-height: 24px;
+  min-width: 24px;
+}
+
+window.minimal-media headerbar windowcontrols {
+  margin: 0;
+  padding: 0;
+}
+
+window.minimal-media headerbar windowcontrols > button {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  margin: 0;
+}
+
+window.minimal-media headerbar button.toolbar-icon-btn,
+window.minimal-media .edit-toolbar button.toolbar-icon-btn {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 2px 4px;
+  border-radius: 5px;
 }
 
 window.minimal-media button.toolbar-icon-btn:disabled,
 window.minimal-media button.edit-icon-tool:disabled {
-  opacity: 0.38;
+  opacity: 0.35;
 }
 
-window.minimal-media button.toolbar-text-btn {
-  min-height: 28px;
+window.minimal-media headerbar button.toolbar-text-btn,
+window.minimal-media .edit-toolbar button.toolbar-text-btn {
+  min-height: 24px;
   padding: 2px 8px;
-  border-radius: 6px;
+  font-size: 0.9em;
+  border-radius: 5px;
 }
 
 window.minimal-media .image-canvas {
@@ -117,10 +158,11 @@ window.minimal-media label.trim-status {
 }
 
 window.minimal-media .edit-toolbar {
-  min-height: 34px;
-  padding: 3px 10px;
+  min-height: 28px;
+  padding: 2px 8px;
   border-bottom: 1px solid #30343d;
   background-color: #1e2129;
+  background-image: none;
 }
 
 window.minimal-media .edit-draw-sidebar {
