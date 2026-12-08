@@ -1,8 +1,9 @@
 //! Cairo non-destructive operation renderer and GdkPixbuf atomic image saver.
 //!
 //! Renders an ordered [`EditOp`] list onto a fresh Cairo `ImageSurface` without
-//! mutating the original surface, and saves via GdkPixbuf using only formats
-//! that the system's installed GdkPixbuf loaders report as writable.
+//! mutating the original surface, supports incremental in-place annotation
+//! drawing, and saves via GdkPixbuf using only formats that the system's
+//! installed GdkPixbuf loaders report as writable.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -137,6 +138,77 @@ pub fn load_original_surface(path: &Path) -> Result<ImageSurface, String> {
         .map_err(|error| format!("Could not create Cairo surface: {error}"))
 }
 
+/// Applies a non-geometry drawing operation (`Rect`, `Ellipse`, `Arrow`,
+/// `Freehand`, `Text`) directly onto `surface` without cloning or replaying
+/// earlier operations.
+///
+/// Returns `Ok(true)` if the operation was applied in place, or `Ok(false)` if
+/// the operation changes canvas geometry (`Rotate90Cw`, `Crop`) and requires a
+/// full surface rebuild.
+pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<bool, String> {
+    match op {
+        EditOp::Rotate90Cw | EditOp::Crop(_) => Ok(false),
+        EditOp::Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+            line_width,
+        } => {
+            let cr = Context::new(surface)
+                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+            draw_rect(&cr, *x, *y, *width, *height, *color, *line_width)?;
+            Ok(true)
+        }
+        EditOp::Ellipse {
+            x,
+            y,
+            width,
+            height,
+            color,
+            line_width,
+        } => {
+            let cr = Context::new(surface)
+                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+            draw_ellipse(&cr, *x, *y, *width, *height, *color, *line_width)?;
+            Ok(true)
+        }
+        EditOp::Arrow {
+            start,
+            end,
+            color,
+            line_width,
+        } => {
+            let cr = Context::new(surface)
+                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+            draw_arrow(&cr, start.x, start.y, end.x, end.y, *color, *line_width)?;
+            Ok(true)
+        }
+        EditOp::Freehand {
+            points,
+            color,
+            line_width,
+        } => {
+            let cr = Context::new(surface)
+                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+            draw_freehand(&cr, points, *color, *line_width)?;
+            Ok(true)
+        }
+        EditOp::Text {
+            position,
+            text,
+            color,
+            font_size,
+        } => {
+            let cr = Context::new(surface)
+                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+            draw_text(&cr, position.x, position.y, text, *color, *font_size)?;
+            Ok(true)
+        }
+    }
+}
+
 /// Renders `ops` sequentially over a copy of `original`, returning a new
 /// `ImageSurface` without mutating `original`.
 pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<ImageSurface, String> {
@@ -175,58 +247,8 @@ pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<Imag
                     .map_err(|error| format!("Could not paint cropped image: {error}"))?;
                 current = next;
             }
-            EditOp::Rect {
-                x,
-                y,
-                width,
-                height,
-                color,
-                line_width,
-            } => {
-                let cr = Context::new(&current)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                draw_rect(&cr, *x, *y, *width, *height, *color, *line_width)?;
-            }
-            EditOp::Ellipse {
-                x,
-                y,
-                width,
-                height,
-                color,
-                line_width,
-            } => {
-                let cr = Context::new(&current)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                draw_ellipse(&cr, *x, *y, *width, *height, *color, *line_width)?;
-            }
-            EditOp::Arrow {
-                start,
-                end,
-                color,
-                line_width,
-            } => {
-                let cr = Context::new(&current)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                draw_arrow(&cr, start.x, start.y, end.x, end.y, *color, *line_width)?;
-            }
-            EditOp::Freehand {
-                points,
-                color,
-                line_width,
-            } => {
-                let cr = Context::new(&current)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                draw_freehand(&cr, points, *color, *line_width)?;
-            }
-            EditOp::Text {
-                position,
-                text,
-                color,
-                font_size,
-            } => {
-                let cr = Context::new(&current)
-                    .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-                draw_text(&cr, position.x, position.y, text, *color, *font_size)?;
+            _ => {
+                apply_operation_in_place(&current, op)?;
             }
         }
     }
@@ -431,6 +453,12 @@ pub fn save_surface_atomic(
         .savev(&temp_path, &format.format_name, options)
         .map_err(|error| format!("Could not save image as {}: {error}", format.format_name))?;
 
+    if let Ok(file) = fs::File::open(&temp_path) {
+        if let Err(error) = file.sync_all() {
+            warn!(path = %temp_path.display(), %error, "Could not fsync temporary edited image");
+        }
+    }
+
     commit_temporary_save(&temp_path, destination, allow_overwrite)?;
     temp_guard.disarm();
     info!(
@@ -443,7 +471,7 @@ pub fn save_surface_atomic(
     Ok(())
 }
 
-/// Converts little-endian premultiplied Cairo `ARgb32` (`BGRA`) pixels into
+/// Converts native-endian premultiplied Cairo `ARgb32` pixels into
 /// un-premultiplied `RGBA` (when `with_alpha` is true) or opaque `RGB`
 /// composited over white (when `with_alpha` is false, e.g. for JPEG/BMP).
 pub(crate) fn cairo_argb32_to_pixbuf_bytes(
@@ -490,10 +518,16 @@ pub(crate) fn cairo_argb32_to_pixbuf_bytes(
         let src_row = &source[y * src_stride..y * src_stride + src_row_bytes];
         let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
         for x in 0..width {
-            let b = src_row[x * 4];
-            let g = src_row[x * 4 + 1];
-            let r = src_row[x * 4 + 2];
-            let a = src_row[x * 4 + 3];
+            let pixel = u32::from_ne_bytes([
+                src_row[x * 4],
+                src_row[x * 4 + 1],
+                src_row[x * 4 + 2],
+                src_row[x * 4 + 3],
+            ]);
+            let a = ((pixel >> 24) & 0xff) as u8;
+            let r = ((pixel >> 16) & 0xff) as u8;
+            let g = ((pixel >> 8) & 0xff) as u8;
+            let b = (pixel & 0xff) as u8;
 
             if with_alpha {
                 let out = &mut dst_row[x * 4..x * 4 + 4];
@@ -574,8 +608,8 @@ impl Drop for TempSaveGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        cairo_argb32_to_pixbuf_bytes, load_original_surface, render_operations,
-        resolve_writable_format, save_surface_atomic,
+        apply_operation_in_place, cairo_argb32_to_pixbuf_bytes, load_original_surface,
+        render_operations, resolve_writable_format, save_surface_atomic,
     };
     use crate::image::edit_model::{CanvasPoint, CropRect, EditColor, EditOp};
     use gtk::cairo::{Context, Format, ImageSurface};
@@ -611,8 +645,9 @@ mod tests {
 
     #[test]
     fn converts_cairo_argb32_to_rgba_and_rgb_safely() {
-        // Premultiplied BGRA for R=200, G=100, B=50, A=128 -> B=25, G=50, R=100, A=128
-        let src = [25u8, 50, 100, 128];
+        // Premultiplied ARGB32 for R=200, G=100, B=50, A=128 -> A=128, R=100, G=50, B=25
+        let pixel: u32 = (128 << 24) | (100 << 16) | (50 << 8) | 25;
+        let src = pixel.to_ne_bytes();
         let (rgba, stride) =
             cairo_argb32_to_pixbuf_bytes(&src, 1, 1, 4, true).expect("convert to rgba");
         assert_eq!(stride, 4);
@@ -626,6 +661,28 @@ mod tests {
         assert_eq!(rgb_stride, 3);
         // Composited over white (bg = 127): (100+127, 50+127, 25+127)
         assert_eq!(rgb, vec![227, 177, 152]);
+    }
+
+    #[test]
+    fn applies_drawing_ops_in_place_and_defers_geometry_ops() {
+        let surface = ImageSurface::create(Format::ARgb32, 40, 40).expect("create surface");
+        assert!(
+            !apply_operation_in_place(&surface, &EditOp::Rotate90Cw).expect("rotate check")
+        );
+        assert!(
+            apply_operation_in_place(
+                &surface,
+                &EditOp::Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 16.0,
+                    height: 16.0,
+                    color: EditColor::RED,
+                    line_width: 2.0,
+                },
+            )
+            .expect("rect in place")
+        );
     }
 
     #[test]

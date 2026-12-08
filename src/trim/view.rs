@@ -1,6 +1,6 @@
 //! Interactive audio & video trim panel with Cairo timeline/waveform,
-//! draggable start/end handles, live video frame scrubbing, segment preview,
-//! mode selection, and safe export.
+//! left/right-click start/end handles, live playback scrubbing, segment
+//! preview, mode selection, and safe export.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -31,8 +31,7 @@ use crate::playback::PlayerView;
 
 const JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PLAYHEAD_POLL_INTERVAL: Duration = Duration::from_millis(80);
-const VIDEO_SCRUB_SEEK_INTERVAL: Duration = Duration::from_millis(100);
-const HANDLE_HIT_RADIUS_PX: f64 = 14.0;
+const TRIM_SCRUB_SEEK_INTERVAL: Duration = Duration::from_millis(100);
 const TIMELINE_PADDING_X: f64 = 8.0;
 const AUDIO_TIMELINE_HEIGHT: i32 = 96;
 const VIDEO_TIMELINE_HEIGHT: i32 = 64;
@@ -75,7 +74,7 @@ struct TrimPanelInner {
     playhead_poll_source: RefCell<Option<SourceId>>,
     active_handle: Cell<Option<DragHandle>>,
     drag_start_x: Cell<f64>,
-    last_video_seek: Cell<Option<Instant>>,
+    last_scrub_seek: Cell<Option<Instant>>,
 }
 
 /// Collapsible trim panel mounted above the bottom playback controls.
@@ -116,6 +115,9 @@ impl TrimPanel {
         let waveform_area = DrawingArea::new();
         waveform_area.set_hexpand(true);
         waveform_area.set_content_height(AUDIO_TIMELINE_HEIGHT);
+        waveform_area.set_tooltip_text(Some(
+            "Left-click/drag: set start • Right-click/drag: set end",
+        ));
         waveform_area.add_css_class("trim-waveform");
 
         let action_row = gtk::Box::builder()
@@ -207,7 +209,7 @@ impl TrimPanel {
             playhead_poll_source: RefCell::new(None),
             active_handle: Cell::new(None),
             drag_start_x: Cell::new(0.0),
-            last_video_seek: Cell::new(None),
+            last_scrub_seek: Cell::new(None),
         });
 
         inner.install_signals(&close_button);
@@ -243,8 +245,8 @@ impl TrimPanel {
 
     /// Opens the trim editor for an audio or video file.
     ///
-    /// Audio files extract a streaming Cairo waveform; video files open a
-    /// lightweight timeline immediately with live frame scrubbing on drag.
+    /// Audio files extract a streaming Cairo waveform; both audio and video
+    /// seek the playback stream live as trim handles are moved.
     pub fn open(&self, path: PathBuf, kind: MediaKind) {
         self.inner.open(path, kind);
     }
@@ -331,11 +333,14 @@ impl TrimPanelInner {
                 }
             });
 
+        // Listen to all mouse buttons so left-click controls the Start handle
+        // and right-click controls the End handle directly.
         let drag = GestureDrag::new();
+        drag.set_button(0);
         let weak_begin = Rc::downgrade(self);
-        drag.connect_drag_begin(move |_gesture, start_x, _start_y| {
+        drag.connect_drag_begin(move |gesture, start_x, _start_y| {
             if let Some(inner) = weak_begin.upgrade() {
-                inner.begin_handle_drag(start_x);
+                inner.begin_handle_drag(gesture.current_button(), start_x);
             }
         });
         let weak_update = Rc::downgrade(self);
@@ -366,7 +371,7 @@ impl TrimPanelInner {
     fn open(self: &Rc<Self>, media_path: PathBuf, kind: MediaKind) {
         self.stop_jobs_and_timers();
         self.source_kind.set(kind);
-        self.last_video_seek.set(None);
+        self.last_scrub_seek.set(None);
 
         let caps = match kind {
             MediaKind::Video => probe_video_export_capabilities(&media_path),
@@ -435,7 +440,7 @@ impl TrimPanelInner {
             }
         } else {
             self.status_label
-                .set_text("Drag handles to preview frames and select trim range.");
+                .set_text("Left-click/drag sets start, right-click/drag sets end.");
             if self.range.get().is_none() {
                 self.ensure_job_poll_timer();
             }
@@ -454,7 +459,7 @@ impl TrimPanelInner {
         *self.capabilities.borrow_mut() = None;
         self.range.set(None);
         self.active_handle.set(None);
-        self.last_video_seek.set(None);
+        self.last_scrub_seek.set(None);
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
         self.status_label.set_text("");
@@ -536,19 +541,18 @@ impl TrimPanelInner {
         }
     }
 
-    fn begin_handle_drag(&self, start_x: f64) {
-        let Some(range) = self.range.get() else {
+    fn begin_handle_drag(&self, button: u32, start_x: f64) {
+        if self.range.get().is_none() {
+            return;
+        }
+        let Some(handle) = handle_for_mouse_button(button) else {
             return;
         };
-        let width = f64::from(self.waveform_area.width().max(1));
-        let handle = pick_drag_handle(start_x, width, range.start_fraction(), range.end_fraction());
         self.active_handle.set(Some(handle));
         self.drag_start_x.set(start_x);
-        if self.source_kind.get() == MediaKind::Video {
-            self.player.pause_if_playing();
-        }
+        self.player.pause_if_playing();
         if let Some(pos_ns) = self.apply_handle_x(handle, start_x) {
-            self.maybe_preview_video_frame(pos_ns, true);
+            self.maybe_scrub_preview(pos_ns, true);
         }
     }
 
@@ -557,7 +561,7 @@ impl TrimPanelInner {
             return;
         };
         if let Some(pos_ns) = self.apply_handle_x(handle, self.drag_start_x.get() + offset_x) {
-            self.maybe_preview_video_frame(pos_ns, false);
+            self.maybe_scrub_preview(pos_ns, false);
         }
     }
 
@@ -566,7 +570,7 @@ impl TrimPanelInner {
             return;
         };
         if let Some(pos_ns) = self.apply_handle_x(handle, self.drag_start_x.get() + offset_x) {
-            self.maybe_preview_video_frame(pos_ns, true);
+            self.maybe_scrub_preview(pos_ns, true);
         }
     }
 
@@ -591,20 +595,17 @@ impl TrimPanelInner {
         Some(applied_ns)
     }
 
-    fn maybe_preview_video_frame(&self, position_ns: u64, force: bool) {
-        if self.source_kind.get() != MediaKind::Video {
-            return;
-        }
+    fn maybe_scrub_preview(&self, position_ns: u64, force: bool) {
         let now = Instant::now();
         if !force
             && self
-                .last_video_seek
+                .last_scrub_seek
                 .get()
-                .is_some_and(|prev| now.duration_since(prev) < VIDEO_SCRUB_SEEK_INTERVAL)
+                .is_some_and(|prev| now.duration_since(prev) < TRIM_SCRUB_SEEK_INTERVAL)
         {
             return;
         }
-        self.last_video_seek.set(Some(now));
+        self.last_scrub_seek.set(Some(now));
         self.player.seek_to_ns(position_ns);
     }
 
@@ -1031,26 +1032,19 @@ fn x_to_fraction(x: f64, width: f64) -> f64 {
     ((x - TIMELINE_PADDING_X) / usable).clamp(0.0, 1.0)
 }
 
-fn pick_drag_handle(x: f64, width: f64, start_frac: f64, end_frac: f64) -> DragHandle {
-    let start_x = fraction_to_x(start_frac, width);
-    let end_x = fraction_to_x(end_frac, width);
-    let dist_start = (x - start_x).abs();
-    let dist_end = (x - end_x).abs();
-
-    if dist_start <= HANDLE_HIT_RADIUS_PX && dist_start <= dist_end {
-        DragHandle::Start
-    } else if dist_end <= HANDLE_HIT_RADIUS_PX {
-        DragHandle::End
-    } else if dist_start <= dist_end {
-        DragHandle::Start
-    } else {
-        DragHandle::End
+fn handle_for_mouse_button(button: u32) -> Option<DragHandle> {
+    match button {
+        gtk::gdk::BUTTON_PRIMARY => Some(DragHandle::Start),
+        gtk::gdk::BUTTON_SECONDARY => Some(DragHandle::End),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fraction_to_x, pick_drag_handle, x_to_fraction, DragHandle, TIMELINE_PADDING_X};
+    use super::{
+        fraction_to_x, handle_for_mouse_button, x_to_fraction, DragHandle, TIMELINE_PADDING_X,
+    };
 
     #[test]
     fn maps_timeline_x_and_fractions_reversibly() {
@@ -1063,11 +1057,15 @@ mod tests {
     }
 
     #[test]
-    fn selects_nearest_trim_handle_for_drag() {
-        let width = 500.0;
-        assert_eq!(pick_drag_handle(80.0, width, 0.2, 0.8), DragHandle::Start);
-        assert_eq!(pick_drag_handle(410.0, width, 0.2, 0.8), DragHandle::End);
-        assert_eq!(pick_drag_handle(200.0, width, 0.2, 0.8), DragHandle::Start);
-        assert_eq!(pick_drag_handle(310.0, width, 0.2, 0.8), DragHandle::End);
+    fn maps_mouse_buttons_to_trim_handles() {
+        assert_eq!(
+            handle_for_mouse_button(gtk::gdk::BUTTON_PRIMARY),
+            Some(DragHandle::Start)
+        );
+        assert_eq!(
+            handle_for_mouse_button(gtk::gdk::BUTTON_SECONDARY),
+            Some(DragHandle::End)
+        );
+        assert_eq!(handle_for_mouse_button(gtk::gdk::BUTTON_MIDDLE), None);
     }
 }
