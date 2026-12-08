@@ -1,14 +1,20 @@
-//! Compact dark-themed RGB / HSL / HEX color picker popover for the image
-//! editor's Draw rail. Uses only GTK4 widgets and Cairo with zero background
-//! work.
+//! Minimal 2D HSV color picker popover (Saturation×Value field, Hue slider,
+//! and HEX input) drawn directly with Cairo gradients and zero background work.
 
 use std::cell::{Cell, RefCell};
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::rc::Rc;
 
+use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
-use gtk::{DrawingArea, Entry, Label, MenuButton, Orientation, Popover, Scale, Separator};
+use gtk::{DrawingArea, Entry, GestureDrag, MenuButton, Orientation, Popover};
 
 use crate::image::edit_model::EditColor;
+
+const SV_WIDTH: i32 = 228;
+const SV_HEIGHT: i32 = 132;
+const HUE_HEIGHT: i32 = 20;
+const HUE_PAD_X: f64 = 4.0;
 
 type ColorSelectedCallback = Box<dyn Fn(EditColor)>;
 
@@ -16,21 +22,15 @@ struct ColorPickerInner {
     trigger: MenuButton,
     popover: Popover,
     trigger_swatch: DrawingArea,
-    preview_bar: DrawingArea,
+    sv_area: DrawingArea,
+    hue_area: DrawingArea,
     hex_entry: Entry,
-    r_scale: Scale,
-    g_scale: Scale,
-    b_scale: Scale,
-    r_val: Label,
-    g_val: Label,
-    b_val: Label,
-    h_scale: Scale,
-    s_scale: Scale,
-    l_scale: Scale,
-    h_val: Label,
-    s_val: Label,
-    l_val: Label,
+    hue: Cell<f64>,
+    sat: Cell<f64>,
+    val: Cell<f64>,
     color: Cell<EditColor>,
+    sv_drag_start: Cell<(f64, f64)>,
+    hue_drag_start_x: Cell<f64>,
     syncing: Cell<bool>,
     on_changed: RefCell<Option<ColorSelectedCallback>>,
 }
@@ -42,7 +42,7 @@ pub(super) struct ColorPicker {
 
 impl ColorPicker {
     pub(super) fn new(initial: EditColor) -> Self {
-        let color = Cell::new(initial);
+        let (h, s, v) = initial.to_hsv();
 
         let trigger_swatch = DrawingArea::builder()
             .content_width(44)
@@ -53,55 +53,34 @@ impl ColorPicker {
 
         let container = gtk::Box::builder()
             .orientation(Orientation::Vertical)
-            .spacing(8)
+            .spacing(10)
             .build();
         container.add_css_class("edit-color-popover");
 
-        // Top row: live color preview + HEX input.
-        let top_row = gtk::Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
+        let sv_area = DrawingArea::builder()
+            .content_width(SV_WIDTH)
+            .content_height(SV_HEIGHT)
             .build();
-        let preview_bar = DrawingArea::builder()
-            .content_width(56)
-            .content_height(26)
+
+        let hue_area = DrawingArea::builder()
+            .content_width(SV_WIDTH)
+            .content_height(HUE_HEIGHT)
             .build();
-        let hex_label = Label::new(Some("HEX"));
-        hex_label.add_css_class("edit-color-channel");
+
         let hex_entry = Entry::new();
+        hex_entry.add_css_class("edit-color-hex-entry");
+        hex_entry.set_halign(gtk::Align::Start);
         hex_entry.set_width_chars(9);
         hex_entry.set_max_length(7);
         hex_entry.set_placeholder_text(Some("#RRGGBB"));
 
-        top_row.append(&preview_bar);
-        top_row.append(&hex_label);
-        top_row.append(&hex_entry);
-
-        let rgb_heading = section_label("RGB");
-        let (r_row, r_scale, r_val) = build_channel_row("R", 0.0, 255.0);
-        let (g_row, g_scale, g_val) = build_channel_row("G", 0.0, 255.0);
-        let (b_row, b_scale, b_val) = build_channel_row("B", 0.0, 255.0);
-
-        let hsl_heading = section_label("HSL");
-        let (h_row, h_scale, h_val) = build_channel_row("H", 0.0, 360.0);
-        let (s_row, s_scale, s_val) = build_channel_row("S", 0.0, 100.0);
-        let (l_row, l_scale, l_val) = build_channel_row("L", 0.0, 100.0);
-
-        container.append(&top_row);
-        container.append(&Separator::new(Orientation::Horizontal));
-        container.append(&rgb_heading);
-        container.append(&r_row);
-        container.append(&g_row);
-        container.append(&b_row);
-        container.append(&Separator::new(Orientation::Horizontal));
-        container.append(&hsl_heading);
-        container.append(&h_row);
-        container.append(&s_row);
-        container.append(&l_row);
+        container.append(&sv_area);
+        container.append(&hue_area);
+        container.append(&hex_entry);
 
         let popover = Popover::builder().child(&container).build();
         let trigger = MenuButton::builder()
-            .tooltip_text("Custom color (RGB / HSL / HEX)")
+            .tooltip_text("Custom color")
             .popover(&popover)
             .halign(gtk::Align::Center)
             .build();
@@ -112,27 +91,21 @@ impl ColorPicker {
             trigger,
             popover,
             trigger_swatch,
-            preview_bar,
+            sv_area,
+            hue_area,
             hex_entry,
-            r_scale,
-            g_scale,
-            b_scale,
-            r_val,
-            g_val,
-            b_val,
-            h_scale,
-            s_scale,
-            l_scale,
-            h_val,
-            s_val,
-            l_val,
-            color,
+            hue: Cell::new(h),
+            sat: Cell::new(s),
+            val: Cell::new(v),
+            color: Cell::new(initial),
+            sv_drag_start: Cell::new((0.0, 0.0)),
+            hue_drag_start_x: Cell::new(0.0),
             syncing: Cell::new(false),
             on_changed: RefCell::new(None),
         });
 
         inner.install_signals();
-        inner.sync_ui_from_color(initial, true);
+        inner.sync_hex_and_redraw(true);
         Self { inner }
     }
 
@@ -149,8 +122,14 @@ impl ColorPicker {
     }
 
     pub(super) fn set_color(&self, color: EditColor) {
+        let (h, s, v) = color.to_hsv();
+        if s > 1e-4 {
+            self.inner.hue.set(h);
+        }
+        self.inner.sat.set(s);
+        self.inner.val.set(v);
         self.inner.color.set(color);
-        self.inner.sync_ui_from_color(color, true);
+        self.inner.sync_hex_and_redraw(true);
     }
 }
 
@@ -165,30 +144,61 @@ impl ColorPickerInner {
             });
 
         let weak = Rc::downgrade(self);
-        self.preview_bar
+        self.sv_area.set_draw_func(move |_area, cr, width, height| {
+            if let Some(inner) = weak.upgrade() {
+                draw_sv_field(
+                    cr,
+                    f64::from(width),
+                    f64::from(height),
+                    inner.hue.get(),
+                    inner.sat.get(),
+                    inner.val.get(),
+                );
+            }
+        });
+
+        let sv_drag = GestureDrag::new();
+        sv_drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let weak_begin = Rc::downgrade(self);
+        sv_drag.connect_drag_begin(move |_gesture, x, y| {
+            if let Some(inner) = weak_begin.upgrade() {
+                inner.sv_drag_start.set((x, y));
+                inner.update_sv_from_coords(x, y);
+            }
+        });
+        let weak_update = Rc::downgrade(self);
+        sv_drag.connect_drag_update(move |_gesture, dx, dy| {
+            if let Some(inner) = weak_update.upgrade() {
+                let (sx, sy) = inner.sv_drag_start.get();
+                inner.update_sv_from_coords(sx + dx, sy + dy);
+            }
+        });
+        self.sv_area.add_controller(sv_drag);
+
+        let weak = Rc::downgrade(self);
+        self.hue_area
             .set_draw_func(move |_area, cr, width, height| {
                 if let Some(inner) = weak.upgrade() {
-                    draw_color_fill(cr, inner.color.get(), f64::from(width), f64::from(height));
+                    draw_hue_bar(cr, f64::from(width), f64::from(height), inner.hue.get());
                 }
             });
 
-        for scale in [&self.r_scale, &self.g_scale, &self.b_scale] {
-            let weak = Rc::downgrade(self);
-            scale.connect_value_changed(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.on_rgb_sliders_changed();
-                }
-            });
-        }
-
-        for scale in [&self.h_scale, &self.s_scale, &self.l_scale] {
-            let weak = Rc::downgrade(self);
-            scale.connect_value_changed(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.on_hsl_sliders_changed();
-                }
-            });
-        }
+        let hue_drag = GestureDrag::new();
+        hue_drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let weak_begin = Rc::downgrade(self);
+        hue_drag.connect_drag_begin(move |_gesture, x, _y| {
+            if let Some(inner) = weak_begin.upgrade() {
+                inner.hue_drag_start_x.set(x);
+                inner.update_hue_from_x(x);
+            }
+        });
+        let weak_update = Rc::downgrade(self);
+        hue_drag.connect_drag_update(move |_gesture, dx, _dy| {
+            if let Some(inner) = weak_update.upgrade() {
+                inner.update_hue_from_x(inner.hue_drag_start_x.get() + dx);
+            }
+        });
+        self.hue_area.add_controller(hue_drag);
 
         let weak = Rc::downgrade(self);
         self.hex_entry.connect_changed(move |entry| {
@@ -205,25 +215,24 @@ impl ColorPickerInner {
         });
     }
 
-    fn on_rgb_sliders_changed(&self) {
-        if self.syncing.get() {
-            return;
-        }
-        let r = self.r_scale.value().round().clamp(0.0, 255.0) as u8;
-        let g = self.g_scale.value().round().clamp(0.0, 255.0) as u8;
-        let b = self.b_scale.value().round().clamp(0.0, 255.0) as u8;
-        let color = EditColor::from_rgb8(r, g, b);
+    fn update_sv_from_coords(&self, x: f64, y: f64) {
+        let w = f64::from(self.sv_area.width().max(1));
+        let h = f64::from(self.sv_area.height().max(1));
+        let sat = (x / w).clamp(0.0, 1.0);
+        let val = (1.0 - y / h).clamp(0.0, 1.0);
+        self.sat.set(sat);
+        self.val.set(val);
+        let color = EditColor::from_hsv(self.hue.get(), sat, val);
         self.apply_from_picker(color, true);
     }
 
-    fn on_hsl_sliders_changed(&self) {
-        if self.syncing.get() {
-            return;
-        }
-        let h = self.h_scale.value();
-        let s = self.s_scale.value();
-        let l = self.l_scale.value();
-        let color = EditColor::from_hsl(h, s, l);
+    fn update_hue_from_x(&self, x: f64) {
+        let w = f64::from(self.hue_area.width().max(1));
+        let usable = (w - 2.0 * HUE_PAD_X).max(1.0);
+        let frac = ((x - HUE_PAD_X) / usable).clamp(0.0, 1.0);
+        let hue = frac * 360.0;
+        self.hue.set(hue);
+        let color = EditColor::from_hsv(hue, self.sat.get(), self.val.get());
         self.apply_from_picker(color, true);
     }
 
@@ -232,89 +241,130 @@ impl ColorPickerInner {
             return;
         }
         let stripped = text.trim().strip_prefix('#').unwrap_or(text.trim());
-        // On live typing, wait for 6 hex digits so typing `#FF` doesn't jump early;
-        // on Enter (`normalize_entry`), also accept 3-digit shorthand like `#F0A`.
         if !normalize_entry && stripped.len() != 6 {
             return;
         }
         if let Some(color) = EditColor::from_hex(text) {
+            let (h, s, v) = color.to_hsv();
+            if s > 1e-4 {
+                self.hue.set(h);
+            }
+            self.sat.set(s);
+            self.val.set(v);
             self.apply_from_picker(color, normalize_entry);
         }
     }
 
     fn apply_from_picker(&self, color: EditColor, update_hex: bool) {
         self.color.set(color);
-        self.sync_ui_from_color(color, update_hex);
+        self.sync_hex_and_redraw(update_hex);
         if let Some(callback) = self.on_changed.borrow().as_ref() {
             callback(color);
         }
     }
 
-    fn sync_ui_from_color(&self, color: EditColor, update_hex: bool) {
+    fn sync_hex_and_redraw(&self, update_hex: bool) {
         self.syncing.set(true);
-        let (r, g, b) = color.to_rgb8();
-        let (h, s, l) = color.to_hsl();
-
-        self.r_scale.set_value(f64::from(r));
-        self.g_scale.set_value(f64::from(g));
-        self.b_scale.set_value(f64::from(b));
-        self.r_val.set_text(&r.to_string());
-        self.g_val.set_text(&g.to_string());
-        self.b_val.set_text(&b.to_string());
-
-        self.h_scale.set_value(h.round());
-        self.s_scale.set_value(s.round());
-        self.l_scale.set_value(l.round());
-        self.h_val.set_text(&format!("{}°", h.round() as i32));
-        self.s_val.set_text(&format!("{}%", s.round() as i32));
-        self.l_val.set_text(&format!("{}%", l.round() as i32));
-
         if update_hex {
-            self.hex_entry.set_text(&color.to_hex());
+            self.hex_entry.set_text(&self.color.get().to_hex());
         }
-
         self.trigger_swatch.queue_draw();
-        self.preview_bar.queue_draw();
+        self.sv_area.queue_draw();
+        self.hue_area.queue_draw();
         self.syncing.set(false);
     }
 }
 
-fn section_label(text: &str) -> Label {
-    let label = Label::new(Some(text));
-    label.add_css_class("edit-rail-heading");
-    label.set_halign(gtk::Align::Start);
-    label
+fn rounded_rect_path(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+    cr.arc(x + r, y + r, r, PI, 3.0 * FRAC_PI_2);
+    cr.close_path();
 }
 
-fn build_channel_row(name: &str, min: f64, max: f64) -> (gtk::Box, Scale, Label) {
-    let row = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .build();
+fn draw_sv_field(cr: &Context, w: f64, h: f64, hue: f64, sat: f64, val: f64) {
+    let pure_hue = EditColor::from_hsv(hue, 1.0, 1.0);
 
-    let name_label = Label::new(Some(name));
-    name_label.add_css_class("edit-color-channel");
-    name_label.set_width_chars(2);
-    name_label.set_xalign(0.0);
+    cr.save().ok();
+    rounded_rect_path(cr, 0.0, 0.0, w, h, 4.0);
+    cr.clip();
 
-    let scale = Scale::with_range(Orientation::Horizontal, min, max, 1.0);
-    scale.set_draw_value(false);
-    scale.set_width_request(132);
-    scale.set_hexpand(true);
+    // Horizontal saturation gradient: white (left) -> pure hue (right)
+    let horiz = LinearGradient::new(0.0, 0.0, w, 0.0);
+    horiz.add_color_stop_rgb(0.0, 1.0, 1.0, 1.0);
+    horiz.add_color_stop_rgb(1.0, pure_hue.r, pure_hue.g, pure_hue.b);
+    let _ = cr.set_source(&horiz);
+    let _ = cr.paint();
 
-    let value_label = Label::new(Some("0"));
-    value_label.add_css_class("edit-color-value");
-    value_label.set_width_chars(4);
-    value_label.set_xalign(1.0);
+    // Vertical value gradient: transparent (top) -> black (bottom)
+    let vert = LinearGradient::new(0.0, 0.0, 0.0, h);
+    vert.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
+    vert.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
+    let _ = cr.set_source(&vert);
+    let _ = cr.paint();
 
-    row.append(&name_label);
-    row.append(&scale);
-    row.append(&value_label);
+    // Circular cursor at (sat, 1 - val)
+    let cx = sat.clamp(0.0, 1.0) * w;
+    let cy = (1.0 - val.clamp(0.0, 1.0)) * h;
+    let radius = 7.0;
 
-    (row, scale, value_label)
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+    cr.set_line_width(2.6);
+    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+    cr.set_line_width(1.5);
+    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+
+    cr.restore().ok();
 }
 
-fn draw_color_fill(cr: &gtk::cairo::Context, color: EditColor, w: f64, h: f64) {
+fn draw_hue_bar(cr: &Context, w: f64, h: f64, hue: f64) {
+    let track_x = HUE_PAD_X;
+    let track_w = (w - 2.0 * HUE_PAD_X).max(1.0);
+    let track_y = 3.0;
+    let track_h = (h - 6.0).max(4.0);
+
+    cr.save().ok();
+    rounded_rect_path(cr, track_x, track_y, track_w, track_h, 3.0);
+    cr.clip();
+
+    let grad = LinearGradient::new(track_x, 0.0, track_x + track_w, 0.0);
+    grad.add_color_stop_rgb(0.0, 1.0, 0.0, 0.0);
+    grad.add_color_stop_rgb(1.0 / 6.0, 1.0, 1.0, 0.0);
+    grad.add_color_stop_rgb(2.0 / 6.0, 0.0, 1.0, 0.0);
+    grad.add_color_stop_rgb(3.0 / 6.0, 0.0, 1.0, 1.0);
+    grad.add_color_stop_rgb(4.0 / 6.0, 0.0, 0.0, 1.0);
+    grad.add_color_stop_rgb(5.0 / 6.0, 1.0, 0.0, 1.0);
+    grad.add_color_stop_rgb(1.0, 1.0, 0.0, 0.0);
+    let _ = cr.set_source(&grad);
+    let _ = cr.paint();
+    cr.restore().ok();
+
+    // Tall rounded-rectangle hue thumb matching the clean reference layout
+    let frac = (hue.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0);
+    let thumb_w = 6.0;
+    let thumb_h = (h - 2.0).max(8.0);
+    let thumb_x = (track_x + frac * track_w - thumb_w / 2.0).clamp(1.0, w - thumb_w - 1.0);
+    let thumb_y = (h - thumb_h) / 2.0;
+
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+    cr.set_line_width(2.4);
+    rounded_rect_path(cr, thumb_x, thumb_y, thumb_w, thumb_h, 2.0);
+    let _ = cr.stroke();
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+    cr.set_line_width(1.3);
+    rounded_rect_path(cr, thumb_x, thumb_y, thumb_w, thumb_h, 2.0);
+    let _ = cr.stroke();
+}
+
+fn draw_color_fill(cr: &Context, color: EditColor, w: f64, h: f64) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
     cr.rectangle(0.0, 0.0, w, h);
     let _ = cr.fill();

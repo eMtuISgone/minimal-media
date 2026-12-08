@@ -276,17 +276,13 @@ window.minimal-media menubutton.edit-color-trigger > button {
 }
 
 window.minimal-media .edit-color-popover {
-  padding: 10px 12px;
+  padding: 10px;
 }
 
-window.minimal-media label.edit-color-channel {
-  color: #9aa3b5;
-  font-size: 0.82em;
-  font-weight: 600;
-}
-
-window.minimal-media label.edit-color-value {
-  color: #d6dce8;
-  font-size: 0.82em;
-  font-variant-numeric: tabular-nums;
+window.minimal-media entry.edit-color-hex-entry {
+  min-height: 30px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: monospace;
+  font-size: 0.95em;
 }

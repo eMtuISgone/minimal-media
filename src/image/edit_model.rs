@@ -1,5 +1,5 @@
 //! Non-destructive image editing operation list, geometry helpers, color
-//! conversions (RGB/HSL/HEX), and safe atomic save-path helpers.
+//! conversions (RGB/HSL/HSV/HEX), and safe atomic save-path helpers.
 //!
 //! All edits are stored as an ordered list of [`EditOp`] values layered over
 //! the untouched original image surface. Each operation acts on the canvas
@@ -106,7 +106,11 @@ impl EditColor {
         if h < 0.0 {
             h += 360.0;
         }
-        (h % 360.0, (s * 100.0).clamp(0.0, 100.0), (l * 100.0).clamp(0.0, 100.0))
+        (
+            h % 360.0,
+            (s * 100.0).clamp(0.0, 100.0),
+            (l * 100.0).clamp(0.0, 100.0),
+        )
     }
 
     /// Constructs a color from `(hue_deg, sat_pct, light_pct)`.
@@ -119,25 +123,76 @@ impl EditColor {
         let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
         let m = l - c / 2.0;
 
-        let (r1, g1, b1) = if h < 60.0 {
-            (c, x, 0.0)
-        } else if h < 120.0 {
-            (x, c, 0.0)
-        } else if h < 180.0 {
-            (0.0, c, x)
-        } else if h < 240.0 {
-            (0.0, x, c)
-        } else if h < 300.0 {
-            (x, 0.0, c)
-        } else {
-            (c, 0.0, x)
-        };
-
+        let (r1, g1, b1) = hue_sector_rgb(h, c, x);
         Self::rgb(
             (r1 + m).clamp(0.0, 1.0),
             (g1 + m).clamp(0.0, 1.0),
             (b1 + m).clamp(0.0, 1.0),
         )
+    }
+
+    /// Converts to `(hue_deg, sat, val)` where `hue_deg` is in `0.0..360.0` and
+    /// `sat`, `val` are in `0.0..=1.0`.
+    pub fn to_hsv(self) -> (f64, f64, f64) {
+        let r = self.r.clamp(0.0, 1.0);
+        let g = self.g.clamp(0.0, 1.0);
+        let b = self.b.clamp(0.0, 1.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+
+        let v = max;
+        let s = if max <= 1e-9 { 0.0 } else { delta / max };
+        if delta <= 1e-9 {
+            return (0.0, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        }
+
+        let mut h = if (max - r).abs() <= 1e-9 {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if (max - g).abs() <= 1e-9 {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        if h < 0.0 {
+            h += 360.0;
+        }
+        (h % 360.0, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+    }
+
+    /// Constructs a color from `(hue_deg, sat, val)` where `hue_deg` is in
+    /// `0.0..360.0` and `sat`, `val` are in `0.0..=1.0`.
+    pub fn from_hsv(hue_deg: f64, sat: f64, val: f64) -> Self {
+        let h = hue_deg.rem_euclid(360.0);
+        let s = sat.clamp(0.0, 1.0);
+        let v = val.clamp(0.0, 1.0);
+
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+
+        let (r1, g1, b1) = hue_sector_rgb(h, c, x);
+        Self::rgb(
+            (r1 + m).clamp(0.0, 1.0),
+            (g1 + m).clamp(0.0, 1.0),
+            (b1 + m).clamp(0.0, 1.0),
+        )
+    }
+}
+
+fn hue_sector_rgb(h: f64, c: f64, x: f64) -> (f64, f64, f64) {
+    if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
     }
 }
 
@@ -462,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn converts_edit_color_between_rgb_hex_and_hsl() {
+    fn converts_edit_color_between_rgb_hex_hsl_and_hsv() {
         let color = EditColor::from_hex("#3a7bd5").expect("valid 6-char hex");
         assert_eq!(color.to_rgb8(), (0x3A, 0x7B, 0xD5));
         assert_eq!(color.to_hex(), "#3A7BD5");
@@ -473,12 +528,19 @@ mod tests {
         assert_eq!(EditColor::from_hex("#12345"), None);
 
         let (h, s, l) = color.to_hsl();
-        let roundtrip = EditColor::from_hsl(h, s, l);
+        let roundtrip_hsl = EditColor::from_hsl(h, s, l);
         let (r1, g1, b1) = color.to_rgb8();
-        let (r2, g2, b2) = roundtrip.to_rgb8();
+        let (r2, g2, b2) = roundtrip_hsl.to_rgb8();
         assert!((i16::from(r1) - i16::from(r2)).abs() <= 1);
         assert!((i16::from(g1) - i16::from(g2)).abs() <= 1);
         assert!((i16::from(b1) - i16::from(b2)).abs() <= 1);
+
+        let (vh, vs, vv) = color.to_hsv();
+        let roundtrip_hsv = EditColor::from_hsv(vh, vs, vv);
+        let (vr, vg, vb) = roundtrip_hsv.to_rgb8();
+        assert!((i16::from(r1) - i16::from(vr)).abs() <= 1);
+        assert!((i16::from(g1) - i16::from(vg)).abs() <= 1);
+        assert!((i16::from(b1) - i16::from(vb)).abs() <= 1);
 
         let gray = EditColor::from_rgb8(128, 128, 128);
         let (_gh, gs, gl) = gray.to_hsl();

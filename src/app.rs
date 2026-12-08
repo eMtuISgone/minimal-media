@@ -885,7 +885,8 @@ impl AppController {
     fn open_path(&self, path: PathBuf) {
         info!(path = %path.display(), "Opening media file");
         match MediaLibrary::from_file(&path) {
-            Ok(library) => {
+            Ok(mut library) => {
+                library.set_looping(true);
                 let current = library.current().cloned();
                 *self.library.borrow_mut() = Some(library);
                 self.update_navigation_buttons();
