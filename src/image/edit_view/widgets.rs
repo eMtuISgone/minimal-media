@@ -7,6 +7,104 @@ use gtk::{Button, DrawingArea, Label, Orientation, ToggleButton};
 
 use super::DrawTool;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TopBarIcon {
+    RotateCw,
+    Undo,
+    Redo,
+    Reset,
+}
+
+pub(super) fn top_bar_icon_button(icon_kind: TopBarIcon, tooltip: &str) -> Button {
+    let button = Button::new();
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.add_css_class("toolbar-icon-btn");
+
+    let icon = DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        draw_top_bar_icon(cr, icon_kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    button
+}
+
+fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
+    cr.set_source_rgba(0.91, 0.92, 0.95, 0.94);
+    cr.set_line_width(1.6);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+
+    match kind {
+        TopBarIcon::RotateCw => {
+            let cx = w * 0.50;
+            let cy = h * 0.52;
+            let r = w.min(h) * 0.30;
+            cr.arc(
+                cx,
+                cy,
+                r,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI * 0.85,
+            );
+            let _ = cr.stroke();
+
+            let tip_x = cx + r * (-std::f64::consts::FRAC_PI_2).cos();
+            let tip_y = cy + r * (-std::f64::consts::FRAC_PI_2).sin();
+            cr.move_to(tip_x - w * 0.14, tip_y - h * 0.10);
+            cr.line_to(tip_x + w * 0.04, tip_y);
+            cr.line_to(tip_x - w * 0.12, tip_y + h * 0.12);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::Undo => {
+            // Curved left-pointing undo arrow
+            cr.move_to(w * 0.38, h * 0.24);
+            cr.line_to(w * 0.18, h * 0.42);
+            cr.line_to(w * 0.38, h * 0.60);
+            cr.move_to(w * 0.20, h * 0.42);
+            cr.line_to(w * 0.62, h * 0.42);
+            cr.curve_to(w * 0.84, h * 0.42, w * 0.84, h * 0.76, w * 0.58, h * 0.76);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::Redo => {
+            // Curved right-pointing redo arrow
+            cr.move_to(w * 0.62, h * 0.24);
+            cr.line_to(w * 0.82, h * 0.42);
+            cr.line_to(w * 0.62, h * 0.60);
+            cr.move_to(w * 0.80, h * 0.42);
+            cr.line_to(w * 0.38, h * 0.42);
+            cr.curve_to(w * 0.16, h * 0.42, w * 0.16, h * 0.76, w * 0.42, h * 0.76);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::Reset => {
+            // Counter-clockwise refresh/reset loop
+            let cx = w * 0.50;
+            let cy = h * 0.52;
+            let r = w.min(h) * 0.30;
+            cr.arc_negative(
+                cx,
+                cy,
+                r,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI * 0.20,
+            );
+            let _ = cr.stroke();
+
+            let tip_x = cx;
+            let tip_y = cy - r;
+            cr.move_to(tip_x + w * 0.14, tip_y - h * 0.10);
+            cr.line_to(tip_x - w * 0.04, tip_y);
+            cr.line_to(tip_x + w * 0.12, tip_y + h * 0.12);
+            let _ = cr.stroke();
+        }
+    }
+}
+
 pub(super) fn build_compact_stepper(
     title: &str,
     initial_value: &str,
@@ -112,6 +210,25 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
             cr.line_to(w * 0.64, h * 0.80);
             let _ = cr.stroke();
         }
+        DrawTool::Eyedropper => {
+            // Pipette: bulb at top-right, collar, tapered tube to bottom-left tip
+            cr.move_to(w * 0.20, h * 0.80);
+            cr.line_to(w * 0.28, h * 0.62);
+            cr.line_to(w * 0.58, h * 0.32);
+            cr.line_to(w * 0.68, h * 0.42);
+            cr.line_to(w * 0.38, h * 0.72);
+            cr.close_path();
+            let _ = cr.stroke();
+
+            // Collar + bulb
+            cr.move_to(w * 0.52, h * 0.26);
+            cr.line_to(w * 0.74, h * 0.48);
+            cr.move_to(w * 0.62, h * 0.28);
+            cr.line_to(w * 0.72, h * 0.18);
+            cr.line_to(w * 0.82, h * 0.28);
+            cr.line_to(w * 0.72, h * 0.38);
+            let _ = cr.stroke();
+        }
     }
 }
 
@@ -119,6 +236,7 @@ pub(super) fn mode_toggle(label: &str, tooltip: &str, group: Option<&ToggleButto
     let button = ToggleButton::with_label(label);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
+    button.add_css_class("toolbar-text-btn");
     if let Some(group) = group {
         button.set_group(Some(group));
     }
@@ -129,5 +247,6 @@ pub(super) fn flat_button(label: &str, tooltip: &str) -> Button {
     let button = Button::with_label(label);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
+    button.add_css_class("toolbar-text-btn");
     button
 }
