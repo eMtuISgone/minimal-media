@@ -7,12 +7,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::gdk;
 use gtk::gio;
 use gtk::gio::prelude::*;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow, Button, CssProvider, HeaderBar, Label, Orientation};
+use gtk::{
+    Application, ApplicationWindow, Button, CssProvider, DrawingArea, HeaderBar, Label, Orientation,
+};
 use tracing::{info, warn};
 
 #[cfg(feature = "image-edit")]
@@ -132,38 +135,32 @@ impl AppController {
         header_bar.set_title_widget(Some(&Label::new(Some(WINDOW_TITLE))));
         header_bar.set_show_title_buttons(true);
 
-        let open_button = toolbar_button("Open", "Open a media file (Ctrl+O)");
-        let previous_button = toolbar_button("Previous", "Previous media (Alt+Left / Page Up)");
-        let next_button = toolbar_button("Next", "Next media (Alt+Right / Page Down)");
+        let open_button = toolbar_icon_button(HeaderIcon::Open, "Open a media file (Ctrl+O)");
+        let previous_button =
+            toolbar_icon_button(HeaderIcon::Previous, "Previous media (Alt+Left / Page Up)");
+        let next_button =
+            toolbar_icon_button(HeaderIcon::Next, "Next media (Alt+Right / Page Down)");
+        let zoom_out_button = toolbar_icon_button(HeaderIcon::ZoomOut, "Zoom out (−)");
+        let zoom_in_button = toolbar_icon_button(HeaderIcon::ZoomIn, "Zoom in (+)");
+        let fit_button = toolbar_icon_button(HeaderIcon::Fit, "Fit image to the view (0)");
+        let rotate_button =
+            toolbar_icon_button(HeaderIcon::RotateCw, "Rotate image clockwise");
         let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen");
-        let fit_button = toolbar_button("Fit", "Fit image to the view (0)");
-        let zoom_out_button = toolbar_button("−", "Zoom out (−)");
-        let zoom_in_button = toolbar_button("+", "Zoom in (+)");
-        let rotate_button = toolbar_button("Rotate", "Rotate image clockwise");
-        #[cfg(feature = "trim")]
-        let trim_button = toolbar_button("Trim", "Open audio or video trim editor");
-        #[cfg(feature = "trim")]
-        trim_button.set_sensitive(false);
-        #[cfg(feature = "image-edit")]
-        let edit_button = toolbar_button("Edit", "Open image annotation and transform editor");
-        #[cfg(not(feature = "image-edit"))]
-        let edit_button = toolbar_button(
-            "Edit",
-            "Image editing is disabled in this build (Cargo feature: image-edit)",
-        );
+        let edit_button = toolbar_button("Edit", "Open a media file to edit");
         edit_button.set_sensitive(false);
 
         header_bar.pack_start(&open_button);
         header_bar.pack_start(&previous_button);
         header_bar.pack_start(&next_button);
+
+        // `pack_end` arranges children right-to-left, so packing `zoom_in`
+        // before `zoom_out` places `[ − ] [ + ] [ Fit ] [ Rotate ] [ Fullscreen ] [ Edit ]`.
         header_bar.pack_end(&edit_button);
-        #[cfg(feature = "trim")]
-        header_bar.pack_end(&trim_button);
         header_bar.pack_end(&fullscreen_button);
         header_bar.pack_end(&rotate_button);
         header_bar.pack_end(&fit_button);
-        header_bar.pack_end(&zoom_out_button);
         header_bar.pack_end(&zoom_in_button);
+        header_bar.pack_end(&zoom_out_button);
 
         let content = gtk::Box::builder()
             .orientation(Orientation::Vertical)
@@ -233,9 +230,6 @@ impl AppController {
                 zoom_out: zoom_out_button,
                 zoom_in: zoom_in_button,
                 rotate: rotate_button,
-                #[cfg(feature = "trim")]
-                trim: trim_button,
-                #[cfg(feature = "image-edit")]
                 edit: edit_button,
             },
             fullscreen_hide_source: RefCell::new(None),
@@ -306,15 +300,15 @@ impl AppController {
             }
         });
 
+        let weak = Rc::downgrade(self);
+        self.toolbar.edit.connect_clicked(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                controller.toggle_contextual_edit();
+            }
+        });
+
         #[cfg(feature = "trim")]
         {
-            let weak = Rc::downgrade(self);
-            self.toolbar.trim.connect_clicked(move |_| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.toggle_trim_panel();
-                }
-            });
-
             let weak = Rc::downgrade(self);
             self.trim_panel.set_on_exported(move |saved_path| {
                 if let Some(controller) = weak.upgrade() {
@@ -325,13 +319,6 @@ impl AppController {
 
         #[cfg(feature = "image-edit")]
         {
-            let weak = Rc::downgrade(self);
-            self.toolbar.edit.connect_clicked(move |_| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.toggle_image_editor();
-                }
-            });
-
             let weak = Rc::downgrade(self);
             self.image_editor.set_on_saved(move |saved_path| {
                 if let Some(controller) = weak.upgrade() {
@@ -540,6 +527,30 @@ impl AppController {
             gtk::glib::Propagation::Stop
         });
         self.window.add_controller(key_controller);
+    }
+
+    /// Routes the unified `Edit` header button to the appropriate editor for
+    /// the currently open media item (ImageEditor for images, TrimPanel for
+    /// audio and video).
+    fn toggle_contextual_edit(&self) {
+        let current_kind = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .map(|item| item.kind);
+
+        match current_kind {
+            Some(MediaKind::Image) => {
+                #[cfg(feature = "image-edit")]
+                self.toggle_image_editor();
+            }
+            Some(MediaKind::Audio | MediaKind::Video) => {
+                #[cfg(feature = "trim")]
+                self.toggle_trim_panel();
+            }
+            None => {}
+        }
     }
 
     #[cfg(feature = "image-edit")]
@@ -1033,12 +1044,36 @@ impl AppController {
         self.toolbar.zoom_out.set_sensitive(has_image && !editing);
         self.toolbar.zoom_in.set_sensitive(has_image && !editing);
         self.toolbar.rotate.set_sensitive(has_image && !editing);
-        #[cfg(feature = "trim")]
-        self.toolbar
-            .trim
-            .set_sensitive(matches!(current_kind, Some(MediaKind::Audio | MediaKind::Video)));
-        #[cfg(feature = "image-edit")]
-        self.toolbar.edit.set_sensitive(has_image);
+
+        let (can_edit, edit_tooltip) = match current_kind {
+            Some(MediaKind::Image) => (
+                cfg!(feature = "image-edit"),
+                if cfg!(feature = "image-edit") {
+                    "Edit image (crop, rotate, annotate)"
+                } else {
+                    "Image editing is disabled in this build (Cargo feature: image-edit)"
+                },
+            ),
+            Some(MediaKind::Audio) => (
+                cfg!(feature = "trim"),
+                if cfg!(feature = "trim") {
+                    "Trim audio"
+                } else {
+                    "Audio trimming is disabled in this build (Cargo feature: trim)"
+                },
+            ),
+            Some(MediaKind::Video) => (
+                cfg!(feature = "trim"),
+                if cfg!(feature = "trim") {
+                    "Trim video"
+                } else {
+                    "Video trimming is disabled in this build (Cargo feature: trim)"
+                },
+            ),
+            None => (false, "Open a media file to edit"),
+        };
+        self.toolbar.edit.set_sensitive(can_edit);
+        self.toolbar.edit.set_tooltip_text(Some(edit_tooltip));
     }
 
     #[cfg(feature = "playback")]
@@ -1065,14 +1100,18 @@ impl AppController {
     #[cfg(not(feature = "playback"))]
     fn set_player_chrome_visible(&self, _visible: bool) {}
 
-    #[cfg(feature = "playback")]
     fn is_any_popover_open(&self) -> bool {
-        self.player.is_popover_open()
-    }
+        #[cfg(feature = "playback")]
+        let playback_open = self.player.is_popover_open();
+        #[cfg(not(feature = "playback"))]
+        let playback_open = false;
 
-    #[cfg(not(feature = "playback"))]
-    fn is_any_popover_open(&self) -> bool {
-        false
+        #[cfg(feature = "image-edit")]
+        let editor_open = self.image_editor.is_popover_open();
+        #[cfg(not(feature = "image-edit"))]
+        let editor_open = false;
+
+        playback_open || editor_open
     }
 }
 
@@ -1089,17 +1128,128 @@ struct ToolbarButtons {
     zoom_out: Button,
     zoom_in: Button,
     rotate: Button,
-    #[cfg(feature = "trim")]
-    trim: Button,
-    #[cfg(feature = "image-edit")]
     edit: Button,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderIcon {
+    Open,
+    Previous,
+    Next,
+    ZoomOut,
+    ZoomIn,
+    Fit,
+    RotateCw,
 }
 
 fn toolbar_button(label: &str, tooltip: &str) -> Button {
     let button = Button::with_label(label);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
+    button.add_css_class("toolbar-text-btn");
     button
+}
+
+fn toolbar_icon_button(icon_kind: HeaderIcon, tooltip: &str) -> Button {
+    let button = Button::new();
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.add_css_class("toolbar-icon-btn");
+
+    let icon = DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        draw_header_icon(cr, icon_kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    button
+}
+
+fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
+    cr.set_source_rgba(0.91, 0.92, 0.95, 0.94);
+    cr.set_line_width(1.6);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+
+    match kind {
+        HeaderIcon::Open => {
+            // Minimal folder outline
+            cr.move_to(w * 0.14, h * 0.28);
+            cr.line_to(w * 0.42, h * 0.28);
+            cr.line_to(w * 0.50, h * 0.38);
+            cr.line_to(w * 0.86, h * 0.38);
+            cr.line_to(w * 0.86, h * 0.78);
+            cr.line_to(w * 0.14, h * 0.78);
+            cr.close_path();
+            let _ = cr.stroke();
+        }
+        HeaderIcon::Previous => {
+            cr.move_to(w * 0.64, h * 0.22);
+            cr.line_to(w * 0.34, h * 0.50);
+            cr.line_to(w * 0.64, h * 0.78);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::Next => {
+            cr.move_to(w * 0.36, h * 0.22);
+            cr.line_to(w * 0.66, h * 0.50);
+            cr.line_to(w * 0.36, h * 0.78);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::ZoomOut => {
+            cr.move_to(w * 0.22, h * 0.50);
+            cr.line_to(w * 0.78, h * 0.50);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::ZoomIn => {
+            cr.move_to(w * 0.22, h * 0.50);
+            cr.line_to(w * 0.78, h * 0.50);
+            cr.move_to(w * 0.50, h * 0.22);
+            cr.line_to(w * 0.50, h * 0.78);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::Fit => {
+            // Four corner brackets representing fit-to-view
+            let o = 0.18;
+            let i = 0.38;
+            let f = 0.82;
+            let k = 0.62;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * o, h * o);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * f, h * o);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * f, h * f);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * o, h * f);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::RotateCw => {
+            // Clockwise circular arc + arrowhead
+            let cx = w * 0.50;
+            let cy = h * 0.52;
+            let r = w.min(h) * 0.30;
+            cr.arc(cx, cy, r, -std::f64::consts::FRAC_PI_2, std::f64::consts::PI * 0.85);
+            let _ = cr.stroke();
+
+            let tip_x = cx + r * (-std::f64::consts::FRAC_PI_2).cos();
+            let tip_y = cy + r * (-std::f64::consts::FRAC_PI_2).sin();
+            cr.move_to(tip_x - w * 0.14, tip_y - h * 0.10);
+            cr.line_to(tip_x + w * 0.04, tip_y);
+            cr.line_to(tip_x - w * 0.12, tip_y + h * 0.12);
+            let _ = cr.stroke();
+        }
+    }
 }
 
 #[cfg(any(feature = "trim", feature = "image-edit"))]

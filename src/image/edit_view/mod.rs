@@ -1,16 +1,19 @@
 //! Interactive Cairo/GdkPixbuf image annotation and transform editor.
 //!
 //! Compact single-header layout:
-//! - Top bar: `Pan / Crop / Draw / Rotate / Undo / Redo / Reset / Fullscreen / Save… / Done`.
+//! - Top bar: `Pan / Crop / Draw` + vector icon actions (`Rotate`, `Undo`,
+//!   `Redo`, `Reset`) + `Fullscreen / Save… / Done`.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
-//!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`), 2×3
-//!   color palette, and compact Stroke & Font steppers. Starts with no draw
-//!   tool selected (canvas pans like `Pan` mode) and clicking an active tool
-//!   returns to that unfocused state without closing the Draw rail.
+//!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
+//!   `Eyedropper`), 2×3 quick color palette, RGB/HSL/HEX custom color picker
+//!   popover, and compact Stroke & Font steppers. Starts with no draw tool
+//!   selected (canvas pans like `Pan` mode) and clicking an active tool returns
+//!   to that unfocused state without closing the Draw rail.
 //! - Floating bottom overlays over the canvas for Crop confirmation, Text
 //!   entry, and subtle dimensions/status feedback.
 
 mod canvas;
+mod color_picker;
 mod save;
 mod widgets;
 
@@ -28,7 +31,11 @@ use super::edit_render::{
     apply_operation_in_place, load_original_surface, preferred_fallback_extension,
     render_operations,
 };
-use widgets::{build_compact_stepper, flat_button, icon_tool_toggle, mode_toggle};
+use color_picker::ColorPicker;
+use widgets::{
+    build_compact_stepper, flat_button, icon_tool_toggle, mode_toggle, top_bar_icon_button,
+    TopBarIcon,
+};
 
 const MIN_STROKE: i32 = 1;
 const MAX_STROKE: i32 = 48;
@@ -53,6 +60,7 @@ pub(super) enum DrawTool {
     Ellipse,
     Arrow,
     Text,
+    Eyedropper,
 }
 
 #[derive(Debug, Clone)]
@@ -119,8 +127,10 @@ pub(super) struct ImageEditorInner {
     draw_tool_buttons: Vec<(ToggleButton, DrawTool)>,
     syncing_draw_tools: Cell<bool>,
     color_buttons: Vec<(Button, EditColor)>,
+    color_picker: ColorPicker,
     pub(super) top_mode: Cell<TopMode>,
     pub(super) draw_tool: Cell<Option<DrawTool>>,
+    pub(super) previous_draw_tool: Cell<Option<DrawTool>>,
     pub(super) color: Cell<EditColor>,
     pub(super) stroke_width: Cell<i32>,
     pub(super) font_size: Cell<i32>,
@@ -155,7 +165,7 @@ impl ImageEditor {
         // Single clean top bar replacing the main HeaderBar while editing.
         let top_bar = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(6)
+            .spacing(4)
             .hexpand(true)
             .build();
         top_bar.add_css_class("edit-toolbar");
@@ -165,16 +175,17 @@ impl ImageEditor {
         let crop_btn = mode_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
         let draw_btn = mode_toggle("Draw", "Toggle drawing & annotation sidebar", Some(&pan_btn));
 
-        let rotate_btn = flat_button("Rotate", "Rotate 90° clockwise");
-        let undo_button = flat_button("Undo", "Undo last edit (Ctrl+Z)");
-        let redo_button = flat_button("Redo", "Redo edit (Ctrl+Shift+Z)");
-        let reset_button = flat_button("Reset", "Discard all edits");
+        let rotate_btn = top_bar_icon_button(TopBarIcon::RotateCw, "Rotate 90° clockwise");
+        let undo_button = top_bar_icon_button(TopBarIcon::Undo, "Undo last edit (Ctrl+Z)");
+        let redo_button = top_bar_icon_button(TopBarIcon::Redo, "Redo edit (Ctrl+Shift+Z)");
+        let reset_button = top_bar_icon_button(TopBarIcon::Reset, "Discard all edits");
 
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
 
         let fullscreen_button = flat_button("Fullscreen", "Toggle fullscreen");
         let save_button = Button::with_label("Save…");
+        save_button.add_css_class("toolbar-text-btn");
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
 
@@ -283,12 +294,17 @@ impl ImageEditor {
             icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
         let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow (click again to unselect)");
         let text_btn = icon_tool_toggle(DrawTool::Text, "Text (click again to unselect)");
+        let eyedropper_btn = icon_tool_toggle(
+            DrawTool::Eyedropper,
+            "Eyedropper: click canvas to sample color",
+        );
 
         tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
         tools_grid.attach(&rect_btn, 1, 0, 1, 1);
         tools_grid.attach(&ellipse_btn, 0, 1, 1, 1);
         tools_grid.attach(&arrow_btn, 1, 1, 1, 1);
-        tools_grid.attach(&text_btn, 0, 2, 2, 1);
+        tools_grid.attach(&text_btn, 0, 2, 1, 1);
+        tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
         let draw_tool_buttons = vec![
             (freehand_btn, DrawTool::Freehand),
@@ -296,6 +312,7 @@ impl ImageEditor {
             (ellipse_btn, DrawTool::Ellipse),
             (arrow_btn, DrawTool::Arrow),
             (text_btn, DrawTool::Text),
+            (eyedropper_btn, DrawTool::Eyedropper),
         ];
 
         let color_grid = Grid::builder()
@@ -326,6 +343,8 @@ impl ImageEditor {
             color_buttons.push((swatch, color));
         }
 
+        let color_picker = ColorPicker::new(EditColor::RED);
+
         let (stroke_box, stroke_minus, stroke_value_label, stroke_plus) =
             build_compact_stepper("Stroke", "4");
         let (font_box, font_minus, font_value_label, font_plus) =
@@ -334,6 +353,7 @@ impl ImageEditor {
         draw_sidebar.append(&tools_grid);
         draw_sidebar.append(&Separator::new(Orientation::Horizontal));
         draw_sidebar.append(&color_grid);
+        draw_sidebar.append(color_picker.widget());
         draw_sidebar.append(&Separator::new(Orientation::Horizontal));
         draw_sidebar.append(&stroke_box);
         draw_sidebar.append(&font_box);
@@ -366,8 +386,10 @@ impl ImageEditor {
             draw_tool_buttons,
             syncing_draw_tools: Cell::new(false),
             color_buttons,
+            color_picker,
             top_mode: Cell::new(TopMode::Pan),
             draw_tool: Cell::new(None),
+            previous_draw_tool: Cell::new(None),
             color: Cell::new(EditColor::RED),
             stroke_width: Cell::new(4),
             font_size: Cell::new(28),
@@ -446,6 +468,10 @@ impl ImageEditor {
             .is_some_and(EditDocument::is_dirty)
     }
 
+    pub fn is_popover_open(&self) -> bool {
+        self.inner.color_picker.is_open()
+    }
+
     pub fn undo(&self) {
         self.inner.undo();
     }
@@ -510,15 +536,22 @@ impl ImageEditorInner {
             });
         }
 
-        for (index, (btn, color)) in self.color_buttons.iter().enumerate() {
+        for (btn, color) in &self.color_buttons {
             let weak = Rc::downgrade(self);
             let chosen_color = *color;
             btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.select_color(index, chosen_color);
+                    inner.set_active_color(chosen_color);
                 }
             });
         }
+
+        let weak = Rc::downgrade(self);
+        self.color_picker.set_on_changed(move |color| {
+            if let Some(inner) = weak.upgrade() {
+                inner.apply_color_from_picker(color);
+            }
+        });
 
         let weak = Rc::downgrade(self);
         stroke_minus.connect_clicked(move |_| {
@@ -635,7 +668,7 @@ impl ImageEditorInner {
         self.draw_sidebar.set_visible(false);
     }
 
-    fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
+    pub(super) fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
         self.syncing_draw_tools.set(true);
         for (btn, tool) in &self.draw_tool_buttons {
             let should_be_active = selected == Some(*tool);
@@ -661,6 +694,7 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
+        self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
         *self.view.borrow_mut() = ViewTransform::default();
@@ -689,6 +723,7 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         self.pending_crop.set(None);
         self.drag_origin_widget.set(None);
+        self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
         self.status_label.set_text("");
@@ -716,6 +751,13 @@ impl ImageEditorInner {
             return;
         }
         if active {
+            if tool == DrawTool::Eyedropper {
+                let current = self.draw_tool.get();
+                if current != Some(DrawTool::Eyedropper) {
+                    self.previous_draw_tool.set(current);
+                }
+                self.status_label.set_text("Click image to pick color");
+            }
             self.set_draw_tool_selection(Some(tool));
         } else if self.draw_tool.get() == Some(tool) {
             self.set_draw_tool_selection(None);
@@ -728,10 +770,21 @@ impl ImageEditorInner {
         self.area.queue_draw();
     }
 
-    fn select_color(&self, selected_index: usize, color: EditColor) {
+    pub(super) fn set_active_color(&self, color: EditColor) {
         self.color.set(color);
-        for (index, (btn, _)) in self.color_buttons.iter().enumerate() {
-            if index == selected_index {
+        self.sync_swatch_highlight(color);
+        self.color_picker.set_color(color);
+    }
+
+    fn apply_color_from_picker(&self, color: EditColor) {
+        self.color.set(color);
+        self.sync_swatch_highlight(color);
+    }
+
+    fn sync_swatch_highlight(&self, color: EditColor) {
+        let target = color.to_rgb8();
+        for (btn, swatch_color) in &self.color_buttons {
+            if swatch_color.to_rgb8() == target {
                 btn.add_css_class("is-selected");
             } else {
                 btn.remove_css_class("is-selected");

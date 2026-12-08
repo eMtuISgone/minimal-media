@@ -1,5 +1,5 @@
-//! Non-destructive image editing operation list, geometry helpers, and safe
-//! atomic save-path helpers.
+//! Non-destructive image editing operation list, geometry helpers, color
+//! conversions (RGB/HSL/HEX), and safe atomic save-path helpers.
 //!
 //! All edits are stored as an ordered list of [`EditOp`] values layered over
 //! the untouched original image surface. Each operation acts on the canvas
@@ -16,7 +16,7 @@ pub const MIN_IMAGE_DIMENSION: i32 = 1;
 
 static NEXT_TEMP_SAVE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// RGBA color in `0.0..=1.0` linear channel range.
+/// RGBA color in `0.0..=1.0` channel range.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditColor {
     pub r: f64,
@@ -35,6 +35,109 @@ impl EditColor {
 
     pub const fn rgb(r: f64, g: f64, b: f64) -> Self {
         Self { r, g, b, a: 1.0 }
+    }
+
+    pub fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::rgb(
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        )
+    }
+
+    pub fn to_rgb8(self) -> (u8, u8, u8) {
+        (
+            (self.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (self.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (self.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    }
+
+    /// Formats the color as an uppercase `#RRGGBB` hex string.
+    pub fn to_hex(self) -> String {
+        let (r, g, b) = self.to_rgb8();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    /// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` (case-insensitive).
+    pub fn from_hex(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        match hex.len() {
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Self::from_rgb8(r, g, b))
+            }
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+                Some(Self::from_rgb8(r * 17, g * 17, b * 17))
+            }
+            _ => None,
+        }
+    }
+
+    /// Converts to `(hue_deg, sat_pct, light_pct)` where `hue_deg` is in
+    /// `0.0..360.0` and `sat_pct`, `light_pct` are in `0.0..=100.0`.
+    pub fn to_hsl(self) -> (f64, f64, f64) {
+        let r = self.r.clamp(0.0, 1.0);
+        let g = self.g.clamp(0.0, 1.0);
+        let b = self.b.clamp(0.0, 1.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let l = (max + min) / 2.0;
+
+        if delta <= 1e-9 {
+            return (0.0, 0.0, l * 100.0);
+        }
+
+        let s = delta / (1.0 - (2.0 * l - 1.0).abs());
+        let mut h = if (max - r).abs() <= 1e-9 {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if (max - g).abs() <= 1e-9 {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        if h < 0.0 {
+            h += 360.0;
+        }
+        (h % 360.0, (s * 100.0).clamp(0.0, 100.0), (l * 100.0).clamp(0.0, 100.0))
+    }
+
+    /// Constructs a color from `(hue_deg, sat_pct, light_pct)`.
+    pub fn from_hsl(hue_deg: f64, sat_pct: f64, light_pct: f64) -> Self {
+        let h = hue_deg.rem_euclid(360.0);
+        let s = (sat_pct / 100.0).clamp(0.0, 1.0);
+        let l = (light_pct / 100.0).clamp(0.0, 1.0);
+
+        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = l - c / 2.0;
+
+        let (r1, g1, b1) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+
+        Self::rgb(
+            (r1 + m).clamp(0.0, 1.0),
+            (g1 + m).clamp(0.0, 1.0),
+            (b1 + m).clamp(0.0, 1.0),
+        )
     }
 }
 
@@ -356,6 +459,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn converts_edit_color_between_rgb_hex_and_hsl() {
+        let color = EditColor::from_hex("#3a7bd5").expect("valid 6-char hex");
+        assert_eq!(color.to_rgb8(), (0x3A, 0x7B, 0xD5));
+        assert_eq!(color.to_hex(), "#3A7BD5");
+
+        let short = EditColor::from_hex("f0a").expect("valid 3-char hex");
+        assert_eq!(short.to_rgb8(), (0xFF, 0x00, 0xAA));
+        assert_eq!(EditColor::from_hex("not-hex"), None);
+        assert_eq!(EditColor::from_hex("#12345"), None);
+
+        let (h, s, l) = color.to_hsl();
+        let roundtrip = EditColor::from_hsl(h, s, l);
+        let (r1, g1, b1) = color.to_rgb8();
+        let (r2, g2, b2) = roundtrip.to_rgb8();
+        assert!((i16::from(r1) - i16::from(r2)).abs() <= 1);
+        assert!((i16::from(g1) - i16::from(g2)).abs() <= 1);
+        assert!((i16::from(b1) - i16::from(b2)).abs() <= 1);
+
+        let gray = EditColor::from_rgb8(128, 128, 128);
+        let (_gh, gs, gl) = gray.to_hsl();
+        assert!(gs < 0.1);
+        assert!((gl - 50.2).abs() < 0.5);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Canvas interaction (pan, zoom, drag-to-draw, crop selection, text placement)
-//! and Cairo viewport rendering for [`ImageEditorInner`].
+//! Canvas interaction (pan, zoom, drag-to-draw, crop selection, text placement,
+//! eyedropper color sampling) and Cairo viewport rendering for [`ImageEditorInner`].
 
 use std::rc::Rc;
 
@@ -12,7 +12,9 @@ use gtk::{
 
 use super::{DrawTool, ImageEditorInner, LiveDraft, TopMode};
 use crate::image::edit_model::{CanvasPoint, CropRect, EditOp};
-use crate::image::edit_render::{draw_arrow, draw_ellipse, draw_freehand, draw_rect};
+use crate::image::edit_render::{
+    draw_arrow, draw_ellipse, draw_freehand, draw_rect, sample_surface_color,
+};
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
 const MAX_ZOOM: f64 = 16.0;
@@ -59,10 +61,12 @@ impl ImageEditorInner {
         let weak = Rc::downgrade(self);
         click.connect_released(move |_gesture, _n_press, x, y| {
             if let Some(inner) = weak.upgrade() {
-                if inner.top_mode.get() == TopMode::Draw
-                    && inner.draw_tool.get() == Some(DrawTool::Text)
-                {
-                    inner.place_text_at_widget(x, y);
+                if inner.top_mode.get() == TopMode::Draw {
+                    match inner.draw_tool.get() {
+                        Some(DrawTool::Text) => inner.place_text_at_widget(x, y),
+                        Some(DrawTool::Eyedropper) => inner.pick_color_at_widget(x, y),
+                        _ => {}
+                    }
                 }
             }
         });
@@ -91,6 +95,28 @@ impl ImageEditorInner {
         self.area.add_controller(drag);
     }
 
+    fn pick_color_at_widget(&self, vx: f64, vy: f64) {
+        let Some(pos) = self.widget_to_canvas_point(vx, vy) else {
+            return;
+        };
+        let px = pos.x.floor() as i32;
+        let py = pos.y.floor() as i32;
+        let sampled = self
+            .rendered_surface
+            .borrow_mut()
+            .as_mut()
+            .and_then(|surface| sample_surface_color(surface, px, py));
+
+        if let Some(color) = sampled {
+            self.set_active_color(color);
+            self.status_label
+                .set_text(&format!("Picked {}", color.to_hex()));
+            let restore_tool = self.previous_draw_tool.get();
+            self.set_draw_tool_selection(restore_tool);
+            self.refresh_controls();
+        }
+    }
+
     fn place_text_at_widget(&self, vx: f64, vy: f64) {
         let text = self.text_entry.text().trim().to_string();
         if text.is_empty() {
@@ -109,6 +135,14 @@ impl ImageEditorInner {
             font_size,
         });
         self.status_label.set_text("Text placed");
+    }
+
+    fn is_click_only_draw_tool(&self) -> bool {
+        self.top_mode.get() == TopMode::Draw
+            && matches!(
+                self.draw_tool.get(),
+                Some(DrawTool::Text | DrawTool::Eyedropper)
+            )
     }
 
     fn begin_drag(&self, start_x: f64, start_y: f64) {
@@ -130,7 +164,7 @@ impl ImageEditorInner {
                 }
             }
             TopMode::Draw => match self.draw_tool.get() {
-                None | Some(DrawTool::Text) => {}
+                None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
@@ -176,7 +210,7 @@ impl ImageEditorInner {
             }
             return;
         }
-        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
+        if self.is_click_only_draw_tool() {
             return;
         }
 
@@ -209,7 +243,7 @@ impl ImageEditorInner {
             self.area.queue_draw();
             return;
         }
-        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
+        if self.is_click_only_draw_tool() {
             return;
         }
 
