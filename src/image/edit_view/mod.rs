@@ -5,7 +5,7 @@
 //!   `Redo`, `Reset`) + `Fullscreen / Save… / Done`.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
-//!   `Eyedropper`), 2×3 quick color palette, RGB/HSL/HEX custom color picker
+//!   `Eyedropper`), 2×3 quick color palette, 2D HSV custom color picker
 //!   popover, and compact Stroke & Font steppers. Starts with no draw tool
 //!   selected (canvas pans like `Pan` mode) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
@@ -478,6 +478,10 @@ impl ImageEditor {
 
     pub fn redo(&self) {
         self.inner.redo();
+    }
+
+    pub fn copy_to_clipboard(&self) {
+        self.inner.copy_to_clipboard();
     }
 
     pub fn open_save_dialog(&self) {

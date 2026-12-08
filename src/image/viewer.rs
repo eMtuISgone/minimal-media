@@ -1,8 +1,10 @@
 //! Asynchronous image viewer widget with preview/full-resolution decoding,
-//! bounded LRU cache, pointer-centered zoom, drag pan, and rotation.
+//! bounded LRU cache, pointer-centered zoom, drag pan, rotation, and clipboard
+//! copy support.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -11,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use gtk::cairo::{Context, Filter, Format, ImageSurface};
+use gtk::gdk;
 use gtk::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::glib::SourceId;
 use gtk::prelude::*;
@@ -188,10 +191,27 @@ impl ImageViewer {
     }
 
     /// Removes `path` from the preview cache so the next `load` decodes it
-    /// fresh from disk (used when an edited image overwrites an existing file).
-    #[cfg(feature = "image-edit")]
+    /// fresh from disk (used when an edited image overwrites an existing file
+    /// or when a file is moved to trash).
     pub fn invalidate_cache(&self, path: &Path) {
         self.inner.cache.borrow_mut().retain(|entry| entry.path != path);
+    }
+
+    /// Copies the currently displayed image (including any active viewer
+    /// rotation) to the system clipboard as a `gdk::MemoryTexture`.
+    pub fn copy_to_clipboard(&self) -> Result<(), String> {
+        let rotation = self.inner.view.borrow().rotation.rem_euclid(360);
+        let mut image_ref = self.inner.current_image.borrow_mut();
+        let Some(image) = image_ref.as_mut() else {
+            return Err("No image is loaded to copy.".to_string());
+        };
+
+        if rotation == 0 {
+            copy_surface_to_clipboard(&mut image.surface)
+        } else {
+            let mut rotated = render_rotated_surface(&image.surface, rotation)?;
+            copy_surface_to_clipboard(&mut rotated)
+        }
     }
 
     /// Loads `path` into the viewer. Large images decode a preview first; full
@@ -666,6 +686,127 @@ impl Drop for ImageViewerInner {
     }
 }
 
+/// Copies a Cairo `ARgb32` `ImageSurface` onto the default display clipboard
+/// as an un-premultiplied `R8g8b8a8` `gdk::MemoryTexture`.
+pub(crate) fn copy_surface_to_clipboard(surface: &mut ImageSurface) -> Result<(), String> {
+    surface.flush();
+    let width = surface.width();
+    let height = surface.height();
+    let src_stride = surface.stride();
+
+    let (pixels, dst_stride) = {
+        let data = surface
+            .data()
+            .map_err(|error| format!("Could not read image pixels: {error}"))?;
+        cairo_argb32_to_rgba_bytes(&data, width, height, src_stride)?
+    };
+
+    let bytes = gtk::glib::Bytes::from_owned(pixels);
+    let texture = gdk::MemoryTexture::new(
+        width,
+        height,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        dst_stride,
+    );
+    let display =
+        gdk::Display::default().ok_or_else(|| "No display available for clipboard.".to_string())?;
+    display.clipboard().set_texture(&texture);
+    Ok(())
+}
+
+fn render_rotated_surface(source: &ImageSurface, rotation_deg: i32) -> Result<ImageSurface, String> {
+    let sw = source.width().max(1);
+    let sh = source.height().max(1);
+    let (dw, dh) = if rotation_deg % 180 == 90 {
+        (sh, sw)
+    } else {
+        (sw, sh)
+    };
+    let dst = ImageSurface::create(Format::ARgb32, dw, dh)
+        .map_err(|error| format!("Could not allocate rotated surface: {error}"))?;
+    let cr = Context::new(&dst)
+        .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+    cr.translate(f64::from(dw) / 2.0, f64::from(dh) / 2.0);
+    cr.rotate(f64::from(rotation_deg).to_radians());
+    cr.translate(-f64::from(sw) / 2.0, -f64::from(sh) / 2.0);
+    cr.set_source_surface(source, 0.0, 0.0)
+        .map_err(|error| format!("Could not bind source surface: {error}"))?;
+    cr.paint()
+        .map_err(|error| format!("Could not paint rotated image: {error}"))?;
+    Ok(dst)
+}
+
+fn cairo_argb32_to_rgba_bytes(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    src_stride: i32,
+) -> Result<(Vec<u8>, usize), String> {
+    if width <= 0 || height <= 0 {
+        return Err("Cannot copy an image with non-positive dimensions.".to_string());
+    }
+    let width =
+        usize::try_from(width).map_err(|_| "Image width is invalid for copying.".to_string())?;
+    let height =
+        usize::try_from(height).map_err(|_| "Image height is invalid for copying.".to_string())?;
+    let src_stride = usize::try_from(src_stride)
+        .map_err(|_| "Cairo surface stride is invalid.".to_string())?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "Image row is too large.".to_string())?;
+    let src_required = src_stride
+        .checked_mul(height - 1)
+        .and_then(|bytes| bytes.checked_add(row_bytes))
+        .ok_or_else(|| "Image pixel buffer is too large.".to_string())?;
+    if src_stride < row_bytes || source.len() < src_required {
+        return Err("Cairo surface pixel buffer is truncated.".to_string());
+    }
+
+    let dst_len = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| "Output image buffer is too large.".to_string())?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(dst_len)
+        .map_err(|_| "Not enough memory to copy image to clipboard.".to_string())?;
+    dst.resize(dst_len, 0u8);
+
+    for y in 0..height {
+        let src_row = &source[y * src_stride..y * src_stride + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width {
+            let pixel = u32::from_ne_bytes([
+                src_row[x * 4],
+                src_row[x * 4 + 1],
+                src_row[x * 4 + 2],
+                src_row[x * 4 + 3],
+            ]);
+            let a = ((pixel >> 24) & 0xff) as u8;
+            let r = ((pixel >> 16) & 0xff) as u8;
+            let g = ((pixel >> 8) & 0xff) as u8;
+            let b = (pixel & 0xff) as u8;
+
+            let out = &mut dst_row[x * 4..x * 4 + 4];
+            out[0] = unpremultiply_channel(r, a);
+            out[1] = unpremultiply_channel(g, a);
+            out[2] = unpremultiply_channel(b, a);
+            out[3] = a;
+        }
+    }
+
+    Ok((dst, row_bytes))
+}
+
+fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        0
+    } else if alpha == 255 {
+        channel
+    } else {
+        ((u16::from(channel) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255) as u8
+    }
+}
+
 fn decode_worker(
     shared: Arc<(Mutex<WorkerQueue>, Condvar)>,
     response_tx: Sender<DecodeResponse>,
@@ -712,24 +853,44 @@ fn decode_worker(
     }
 }
 
-fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
-    let pixbuf = Pixbuf::from_file(&request.path).map_err(|error| error.to_string())?;
-    let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
-    let original_width = oriented.width().max(1);
-    let original_height = oriented.height().max(1);
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
 
-    let (target_pixbuf, is_full_res) = match request.max_size {
-        Some((max_w, max_h)) if original_width > max_w || original_height > max_h => {
-            let scale = (f64::from(max_w) / f64::from(original_width))
-                .min(f64::from(max_h) / f64::from(original_height));
-            let scaled_w = ((f64::from(original_width) * scale).round() as i32).max(1);
-            let scaled_h = ((f64::from(original_height) * scale).round() as i32).max(1);
-            let scaled = oriented
-                .scale_simple(scaled_w, scaled_h, InterpType::Bilinear)
-                .ok_or_else(|| "Could not scale image preview.".to_string())?;
-            (scaled, false)
-        }
-        _ => (oriented, true),
+fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
+    let (target_pixbuf, original_width, original_height, is_full_res) = if is_svg_path(&request.path)
+    {
+        // Rasterize SVG vectors crisply at up to preview bounds via librsvg.
+        let (max_w, max_h) = request
+            .max_size
+            .unwrap_or((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT));
+        let pixbuf = Pixbuf::from_file_at_scale(&request.path, max_w, max_h, true)
+            .map_err(|error| error.to_string())?;
+        let w = pixbuf.width().max(1);
+        let h = pixbuf.height().max(1);
+        (pixbuf, w, h, true)
+    } else {
+        let pixbuf = Pixbuf::from_file(&request.path).map_err(|error| error.to_string())?;
+        let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+        let original_width = oriented.width().max(1);
+        let original_height = oriented.height().max(1);
+
+        let (target, is_full) = match request.max_size {
+            Some((max_w, max_h)) if original_width > max_w || original_height > max_h => {
+                let scale = (f64::from(max_w) / f64::from(original_width))
+                    .min(f64::from(max_h) / f64::from(original_height));
+                let scaled_w = ((f64::from(original_width) * scale).round() as i32).max(1);
+                let scaled_h = ((f64::from(original_height) * scale).round() as i32).max(1);
+                let scaled = oriented
+                    .scale_simple(scaled_w, scaled_h, InterpType::Bilinear)
+                    .ok_or_else(|| "Could not scale image preview.".to_string())?;
+                (scaled, false)
+            }
+            _ => (oriented, true),
+        };
+        (target, original_width, original_height, is_full)
     };
 
     let width = target_pixbuf.width();
@@ -901,10 +1062,22 @@ fn minimum_zoom_for_fit(fit: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        fit_zoom, minimum_zoom_for_fit, premultiply_channel, to_cairo_pixels, DecodeRequest,
-        WorkerQueue,
+        cairo_argb32_to_rgba_bytes, fit_zoom, minimum_zoom_for_fit, premultiply_channel,
+        to_cairo_pixels, DecodeRequest, WorkerQueue,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn converts_cairo_argb32_back_to_unpremultiplied_rgba_for_clipboard() {
+        let pixel: u32 = (128 << 24) | (100 << 16) | (50 << 8) | 25;
+        let (rgba, stride) =
+            cairo_argb32_to_rgba_bytes(&pixel.to_ne_bytes(), 1, 1, 4).expect("convert");
+        assert_eq!(stride, 4);
+        assert_eq!(rgba[3], 128);
+        assert!((i16::from(rgba[0]) - 200).abs() <= 2);
+        assert!((i16::from(rgba[1]) - 100).abs() <= 2);
+        assert!((i16::from(rgba[2]) - 50).abs() <= 2);
+    }
 
     #[test]
     fn fit_zoom_keeps_an_image_inside_the_viewport() {

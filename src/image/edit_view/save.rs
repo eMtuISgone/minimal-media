@@ -1,5 +1,5 @@
-//! Safe save dialog, overwrite confirmation, and dirty-close confirmation
-//! workflows for [`ImageEditorInner`].
+//! Safe save dialog, overwrite confirmation, clipboard copy, and dirty-close
+//! confirmation workflows for [`ImageEditorInner`].
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,8 +15,30 @@ use crate::image::edit_model::{default_edited_output_path, EditDocument};
 use crate::image::edit_render::{
     preferred_fallback_extension, resolve_writable_format, save_surface_atomic,
 };
+use crate::image::viewer::copy_surface_to_clipboard;
 
 impl ImageEditorInner {
+    pub(super) fn copy_to_clipboard(&self) {
+        let result = {
+            let mut surface_ref = self.rendered_surface.borrow_mut();
+            match surface_ref.as_mut() {
+                Some(surface) => copy_surface_to_clipboard(surface),
+                None => Err("No image is loaded to copy.".to_string()),
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                info!("Copied edited image to clipboard");
+                self.status_label.set_text("Copied to clipboard");
+            }
+            Err(error) => {
+                warn!(%error, "Could not copy edited image to clipboard");
+                self.status_label.set_text(&error);
+            }
+        }
+    }
+
     pub(super) fn open_save_dialog(self: &Rc<Self>) {
         let Some(source) = self.source_path.borrow().clone() else {
             return;

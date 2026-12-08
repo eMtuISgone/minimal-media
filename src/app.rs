@@ -12,6 +12,7 @@ use gtk::gdk;
 use gtk::gio;
 use gtk::gio::prelude::*;
 use gtk::glib::SourceId;
+use gtk::pango::EllipsizeMode;
 use gtk::prelude::*;
 use gtk::{
     Application, ApplicationWindow, Button, CssProvider, DrawingArea, HeaderBar, Label, Orientation,
@@ -110,6 +111,7 @@ fn load_application_css() {
 struct AppController {
     window: ApplicationWindow,
     header_bar: HeaderBar,
+    title_label: Label,
     content: gtk::Box,
     viewer: ImageViewer,
     #[cfg(feature = "image-edit")]
@@ -132,7 +134,10 @@ impl AppController {
     fn new(application: &Application) -> Self {
         let viewer = ImageViewer::new();
         let header_bar = HeaderBar::new();
-        header_bar.set_title_widget(Some(&Label::new(Some(WINDOW_TITLE))));
+        let title_label = Label::new(Some(WINDOW_TITLE));
+        title_label.set_ellipsize(EllipsizeMode::Middle);
+        title_label.set_single_line_mode(true);
+        header_bar.set_title_widget(Some(&title_label));
         header_bar.set_show_title_buttons(true);
 
         let open_button = toolbar_icon_button(HeaderIcon::Open, "Open a media file (Ctrl+O)");
@@ -214,6 +219,7 @@ impl AppController {
         let controller = Self {
             window,
             header_bar,
+            title_label,
             content,
             viewer,
             #[cfg(feature = "image-edit")]
@@ -357,6 +363,29 @@ impl AppController {
         });
         self.content.add_controller(motion);
 
+        // Drag-and-drop local files onto the window to open them.
+        let drop_target = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+        let weak = Rc::downgrade(self);
+        drop_target.connect_drop(move |_target, value, _x, _y| {
+            let Some(controller) = weak.upgrade() else {
+                return false;
+            };
+            let Ok(file) = value.get::<gio::File>() else {
+                return false;
+            };
+            match file.path() {
+                Some(path) => {
+                    controller.confirm_before_media_switch(move |c| c.open_path(path.clone()));
+                    true
+                }
+                None => {
+                    controller.show_unsupported_location();
+                    true
+                }
+            }
+        });
+        self.content.add_controller(drop_target);
+
         let weak = Rc::downgrade(self);
         let double_click = gtk::GestureClick::new();
         double_click.set_button(gdk::BUTTON_PRIMARY);
@@ -408,6 +437,10 @@ impl AppController {
             if controller.is_image_editor_open() {
                 if control_pressed {
                     if let Some(ch) = key.to_unicode() {
+                        if ch.eq_ignore_ascii_case(&'c') {
+                            controller.image_editor.copy_to_clipboard();
+                            return gtk::glib::Propagation::Stop;
+                        }
                         if ch.eq_ignore_ascii_case(&'s') {
                             controller.image_editor.open_save_dialog();
                             return gtk::glib::Propagation::Stop;
@@ -438,16 +471,17 @@ impl AppController {
             }
             let _ = shift_pressed;
 
-            if control_pressed
-                && key
-                    .to_unicode()
-                    .is_some_and(|character| character.eq_ignore_ascii_case(&'o'))
-            {
-                controller.open_dialog();
-                return gtk::glib::Propagation::Stop;
-            }
-
             if control_pressed {
+                if let Some(ch) = key.to_unicode() {
+                    if ch.eq_ignore_ascii_case(&'o') {
+                        controller.open_dialog();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    if ch.eq_ignore_ascii_case(&'c') {
+                        controller.copy_current_image();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                }
                 return gtk::glib::Propagation::Proceed;
             }
 
@@ -476,6 +510,11 @@ impl AppController {
                     controller.trim_panel.close();
                     return gtk::glib::Propagation::Stop;
                 }
+            }
+
+            if key == gdk::Key::Delete || key == gdk::Key::KP_Delete {
+                controller.request_trash_current();
+                return gtk::glib::Propagation::Stop;
             }
 
             #[cfg(feature = "playback")]
@@ -527,6 +566,125 @@ impl AppController {
             gtk::glib::Propagation::Stop
         });
         self.window.add_controller(key_controller);
+    }
+
+    fn copy_current_image(&self) {
+        let is_image = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .is_some_and(|item| item.kind == MediaKind::Image);
+        if !is_image {
+            return;
+        }
+        match self.viewer.copy_to_clipboard() {
+            Ok(()) => info!("Copied image to clipboard"),
+            Err(error) => warn!(%error, "Could not copy image to clipboard"),
+        }
+    }
+
+    fn request_trash_current(self: &Rc<Self>) {
+        let current = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .cloned();
+        let Some(item) = current else {
+            return;
+        };
+
+        let path = item.path;
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let alert = gtk::AlertDialog::builder()
+            .message("Move to Trash?")
+            .detail(format!("\"{file_name}\" will be moved to the system trash."))
+            .modal(true)
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        alert.set_buttons(&["Cancel", "Move to Trash"]);
+
+        let weak = Rc::downgrade(self);
+        alert.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |choice| {
+                if matches!(choice, Ok(1)) {
+                    if let Some(controller) = weak.upgrade() {
+                        controller.trash_media_file(path);
+                    }
+                }
+            },
+        );
+    }
+
+    fn trash_media_file(&self, path: PathBuf) {
+        self.close_trim_panel();
+        self.stop_playback();
+
+        if let Err(error) = gio::File::for_path(&path).trash(None::<&gio::Cancellable>) {
+            warn!(path = %path.display(), %error, "Could not move file to trash");
+            let alert = gtk::AlertDialog::builder()
+                .message("Could not move file to trash")
+                .detail(error.to_string())
+                .modal(true)
+                .build();
+            alert.show(Some(&self.window));
+            return;
+        }
+
+        info!(path = %path.display(), "Moved media file to system trash");
+        self.viewer.invalidate_cache(&path);
+        let next_item = self
+            .library
+            .borrow_mut()
+            .as_mut()
+            .and_then(|lib| lib.remove_path_and_select_neighbor(&path));
+
+        if let Some(item) = next_item {
+            self.show_item(item);
+        } else {
+            self.show_image_page();
+            self.viewer
+                .show_message("Folder has no remaining media files.");
+            self.update_navigation_buttons();
+            self.update_window_title();
+        }
+    }
+
+    fn update_window_title(&self) {
+        let library = self.library.borrow();
+        let formatted = library.as_ref().and_then(|lib| {
+            let item = lib.current()?;
+            let index = lib.current_index()? + 1;
+            let total = lib.len();
+            let name = item
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| WINDOW_TITLE.to_string());
+            Some((
+                format!("{name}  ({index}/{total})"),
+                format!("{name} ({index}/{total}) — {WINDOW_TITLE}"),
+            ))
+        });
+
+        match formatted {
+            Some((bar_title, window_title)) => {
+                self.title_label.set_text(&bar_title);
+                self.window.set_title(Some(&window_title));
+            }
+            None => {
+                self.title_label.set_text(WINDOW_TITLE);
+                self.window.set_title(Some(WINDOW_TITLE));
+            }
+        }
     }
 
     /// Routes the unified `Edit` header button to the appropriate editor for
@@ -642,6 +800,7 @@ impl AppController {
             self.viewer.load(path);
         }
         self.update_navigation_buttons();
+        self.update_window_title();
     }
 
     #[cfg(feature = "trim")]
@@ -678,6 +837,7 @@ impl AppController {
             }
         };
         self.update_navigation_buttons();
+        self.update_window_title();
 
         if let Some(item) = reload_item {
             info!(
@@ -876,7 +1036,7 @@ impl AppController {
         self.stop_playback();
         *self.library.borrow_mut() = None;
         self.update_navigation_buttons();
-        self.window.set_title(Some(WINDOW_TITLE));
+        self.update_window_title();
         self.show_image_page();
         self.viewer
             .show_message("Only local files are supported by this version of Minimal Media.");
@@ -897,7 +1057,7 @@ impl AppController {
                     self.close_image_editor();
                     self.close_trim_panel();
                     self.stop_playback();
-                    self.window.set_title(Some(WINDOW_TITLE));
+                    self.update_window_title();
                     self.show_image_page();
                     self.viewer
                         .show_message("This file type is not in the supported media list.");
@@ -910,7 +1070,7 @@ impl AppController {
                 self.stop_playback();
                 *self.library.borrow_mut() = None;
                 self.update_navigation_buttons();
-                self.window.set_title(Some(WINDOW_TITLE));
+                self.update_window_title();
                 self.show_image_page();
                 self.viewer
                     .show_message(&format!("Could not open file.\n{error}"));
@@ -921,13 +1081,7 @@ impl AppController {
     fn show_item(&self, item: MediaItem) {
         self.close_image_editor();
         self.close_trim_panel();
-        let title = item
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| WINDOW_TITLE.to_string());
-        self.window
-            .set_title(Some(&format!("{title} — {WINDOW_TITLE}")));
+        self.update_window_title();
 
         match item.kind {
             MediaKind::Image => {
