@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Minimal Media
+GenericName=Media Viewer and Trimmer
+Comment=Fast image, audio, and video viewer with lossless and accurate trimming
+Exec=mm %F
+Icon=app.minimalmedia.viewer
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;Graphics;Viewer;
+MimeType=image/jpeg;image/png;image/apng;image/webp;image/bmp;image/x-ms-bmp;image/gif;image/svg+xml;image/heic;image/heif;image/jxl;image/avif;image/tiff;audio/mpeg;audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/vnd.wave;audio/ogg;application/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-speex+ogg;audio/aac;audio/x-aac;video/mp4;video/matroska;video/x-matroska;video/vnd.avi;video/x-msvideo;video/avi;video/quicktime;
+StartupNotify=true

@@ -5,11 +5,9 @@ edition = "2021"
 rust-version = "1.92"
 description = "A lightweight personal Linux media viewer"
 license = "MIT"
-publish = false
-
-[lib]
-name = "minimal_media"
-path = "src/lib.rs"
+repository = "https://github.com/eMtuISgone/minimal-media"
+keywords = ["media", "viewer", "video", "gtk4", "gstreamer"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 
 [[bin]]
 name = "mm"
@@ -30,3 +28,9 @@ tracing-subscriber = "0.3"
 gstreamer = { version = "=0.25.4", optional = true }
 gstreamer-app = { version = "=0.25.2", optional = true }
 pangocairo = { version = "0.22", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
