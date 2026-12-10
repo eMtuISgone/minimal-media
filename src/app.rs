@@ -387,14 +387,24 @@ impl AppController {
         });
         self.content.add_controller(drop_target);
 
-        let weak = Rc::downgrade(self);
+        let popover_was_open = Rc::new(Cell::new(false));
         let media_click = gtk::GestureClick::new();
         media_click.set_button(gdk::BUTTON_PRIMARY);
+        let weak_press = Rc::downgrade(self);
+        let popover_on_press = Rc::clone(&popover_was_open);
+        media_click.connect_pressed(move |_gesture, _n_press, _x, _y| {
+            let open = weak_press
+                .upgrade()
+                .is_some_and(|controller| controller.is_any_popover_open());
+            popover_on_press.set(open);
+        });
+        let weak = Rc::downgrade(self);
+        let popover_on_release = Rc::clone(&popover_was_open);
         media_click.connect_released(move |_gesture, n_press, _x, _y| {
             let Some(controller) = weak.upgrade() else {
                 return;
             };
-            if controller.is_any_popover_open() {
+            if popover_on_release.replace(false) || controller.is_any_popover_open() {
                 return;
             }
             if n_press == 1 {
@@ -600,6 +610,19 @@ impl AppController {
     }
 
     fn request_trash_current(self: &Rc<Self>) {
+        let has_current = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .is_some();
+        if !has_current {
+            return;
+        }
+        self.confirm_before_media_switch(|controller| controller.request_trash_current_now());
+    }
+
+    fn request_trash_current_now(self: &Rc<Self>) {
         let current = self
             .library
             .borrow()
@@ -895,13 +918,17 @@ impl AppController {
             alert.set_buttons(&["Keep Editing", "Discard"]);
 
             let weak = Rc::downgrade(self);
-            alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
-                if matches!(choice, Ok(1)) {
-                    if let Some(controller) = weak.upgrade() {
-                        on_confirmed(&controller);
+            alert.choose(
+                Some(&self.window),
+                None::<&gio::Cancellable>,
+                move |choice| {
+                    if matches!(choice, Ok(1)) {
+                        if let Some(controller) = weak.upgrade() {
+                            on_confirmed(&controller);
+                        }
                     }
-                }
-            });
+                },
+            );
             return;
         }
 
@@ -917,13 +944,17 @@ impl AppController {
             alert.set_buttons(&["Keep Exporting", "Cancel Export"]);
 
             let weak = Rc::downgrade(self);
-            alert.choose(Some(&self.window), None::<&gio::Cancellable>, move |choice| {
-                if matches!(choice, Ok(1)) {
-                    if let Some(controller) = weak.upgrade() {
-                        on_confirmed(&controller);
+            alert.choose(
+                Some(&self.window),
+                None::<&gio::Cancellable>,
+                move |choice| {
+                    if matches!(choice, Ok(1)) {
+                        if let Some(controller) = weak.upgrade() {
+                            on_confirmed(&controller);
+                        }
                     }
-                }
-            });
+                },
+            );
             return;
         }
 
