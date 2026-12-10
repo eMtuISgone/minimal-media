@@ -666,11 +666,20 @@ impl ImageEditorInner {
     }
 
     fn reset_top_mode_to_pan(&self) {
+        self.color_picker.close();
         self.top_mode.set(TopMode::Pan);
         if !self.pan_button.is_active() {
             self.pan_button.set_active(true);
         }
         self.draw_sidebar.set_visible(false);
+    }
+
+    fn reset_view_preserving_pointer(&self) {
+        let pointer_pos = self.view.borrow().pointer_pos;
+        *self.view.borrow_mut() = ViewTransform {
+            pointer_pos,
+            ..ViewTransform::default()
+        };
     }
 
     pub(super) fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
@@ -702,6 +711,7 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
+        self.text_entry.set_text("");
         *self.view.borrow_mut() = ViewTransform::default();
 
         if let Some(fallback) = preferred_fallback_extension(&path) {
@@ -731,6 +741,7 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
+        self.text_entry.set_text("");
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
         self.crop_pill.set_visible(false);
@@ -742,6 +753,9 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         if mode != TopMode::Crop {
             self.pending_crop.set(None);
+        }
+        if mode != TopMode::Draw {
+            self.color_picker.close();
         }
         self.draw_sidebar.set_visible(mode == TopMode::Draw);
         self.refresh_controls();
@@ -834,11 +848,7 @@ impl ImageEditorInner {
             doc.push(op);
         }
         if reset_view {
-            let pointer_pos = self.view.borrow().pointer_pos;
-            *self.view.borrow_mut() = ViewTransform {
-                pointer_pos,
-                ..ViewTransform::default()
-            };
+            self.reset_view_preserving_pointer();
         }
         if applied_in_place {
             self.refresh_controls();
@@ -851,11 +861,20 @@ impl ImageEditorInner {
     fn undo(&self) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let changed = self
-            .document
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(EditDocument::undo);
+        let (changed, reset_view) = match self.document.borrow_mut().as_mut() {
+            Some(doc) => {
+                let geometry_op = doc
+                    .ops()
+                    .last()
+                    .is_some_and(|op| matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_)));
+                let undone = doc.undo();
+                (undone, undone && geometry_op)
+            }
+            None => (false, false),
+        };
+        if reset_view {
+            self.reset_view_preserving_pointer();
+        }
         if changed {
             self.rebuild_rendered_surface();
         }
@@ -864,11 +883,21 @@ impl ImageEditorInner {
     fn redo(&self) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let changed = self
-            .document
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(EditDocument::redo);
+        let (changed, reset_view) = match self.document.borrow_mut().as_mut() {
+            Some(doc) => {
+                let redone = doc.redo();
+                let geometry_op = redone
+                    && doc
+                        .ops()
+                        .last()
+                        .is_some_and(|op| matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_)));
+                (redone, geometry_op)
+            }
+            None => (false, false),
+        };
+        if reset_view {
+            self.reset_view_preserving_pointer();
+        }
         if changed {
             self.rebuild_rendered_surface();
         }
@@ -880,7 +909,7 @@ impl ImageEditorInner {
         if let Some(doc) = self.document.borrow_mut().as_mut() {
             doc.reset();
         }
-        *self.view.borrow_mut() = ViewTransform::default();
+        self.reset_view_preserving_pointer();
         self.rebuild_rendered_surface();
     }
 
