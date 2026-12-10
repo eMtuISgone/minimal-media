@@ -11,8 +11,8 @@ use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, EventControllerLegacy, FileFilter, Label, MenuButton, Orientation,
-    Popover, PropagationPhase, Scale, Separator,
+    Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
+    FileFilter, Label, MenuButton, Orientation, Popover, PropagationPhase, Scale, Separator,
 };
 use tracing::{info, warn};
 
@@ -21,7 +21,9 @@ use crate::library::{MediaItem, MediaKind};
 
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const UNKNOWN_PROGRESS_TEXT: &str = "0:00 / --:--";
+const DEFAULT_VOLUME: f64 = 0.7;
 const DEFAULT_UNMUTE_VOLUME: f64 = 0.5;
+const SCROLL_VOLUME_STEP: f64 = 0.05;
 
 type PlaybackChangeCallback = Box<dyn Fn()>;
 
@@ -153,8 +155,8 @@ impl PlayerView {
         volume_scale.set_width_request(96);
         volume_scale.set_draw_value(false);
         volume_scale.set_increments(0.05, 0.10);
-        volume_scale.set_value(1.0);
-        volume_scale.set_tooltip_text(Some("Volume (Up/Down)"));
+        volume_scale.set_value(DEFAULT_VOLUME);
+        volume_scale.set_tooltip_text(Some("Volume (Up/Down / Scroll)"));
 
         controls.append(&play_pause_button);
         controls.append(&seek_scale);
@@ -191,9 +193,32 @@ impl PlayerView {
             known_duration: Cell::new(None),
             seek_scale_duration: Cell::new(None),
             last_known_position: Cell::new(None),
-            volume: Cell::new(1.0),
+            volume: Cell::new(DEFAULT_VOLUME),
             muted: Cell::new(false),
         });
+
+        // Adjust audio/video volume with mouse wheel scrolling over the
+        // playback view without affecting image zoom scrolling.
+        let volume_scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+        let weak_scroll = Rc::downgrade(&inner);
+        volume_scroll.connect_scroll(move |_controller, _dx, dy| {
+            let Some(inner) = weak_scroll.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            if inner.session.borrow().is_none() || inner.tracks_popover.is_visible() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            if dy < 0.0 {
+                inner.adjust_volume(SCROLL_VOLUME_STEP);
+                return gtk::glib::Propagation::Stop;
+            }
+            if dy > 0.0 {
+                inner.adjust_volume(-SCROLL_VOLUME_STEP);
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        playback_page.add_controller(volume_scroll);
 
         let weak = Rc::downgrade(&inner);
         inner.play_pause_button.connect_clicked(move |_| {
@@ -1152,9 +1177,15 @@ fn format_progress(
 mod tests {
     use super::{
         clamp_seek_seconds, clamp_volume, compute_relative_seek_seconds, format_progress,
-        format_seconds, ui_volume_to_linear,
+        format_seconds, ui_volume_to_linear, DEFAULT_VOLUME,
     };
     use gstreamer as gst;
+
+    #[test]
+    fn default_volume_starts_at_seventy_percent() {
+        assert!((DEFAULT_VOLUME - 0.7).abs() < 1e-6);
+        assert_eq!(clamp_volume(DEFAULT_VOLUME), DEFAULT_VOLUME);
+    }
 
     #[test]
     fn formats_timestamps_as_minutes_and_padded_seconds() {

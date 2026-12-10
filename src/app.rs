@@ -136,7 +136,7 @@ impl AppController {
         let header_bar = HeaderBar::new();
         let title_label = Label::new(Some(WINDOW_TITLE));
         title_label.set_ellipsize(EllipsizeMode::Middle);
-        title_label.set_single_line_mode(true);
+        title_label.set_valign(gtk::Align::Center);
         header_bar.set_title_widget(Some(&title_label));
         header_bar.set_show_title_buttons(true);
 
@@ -387,21 +387,40 @@ impl AppController {
         self.content.add_controller(drop_target);
 
         let weak = Rc::downgrade(self);
-        let double_click = gtk::GestureClick::new();
-        double_click.set_button(gdk::BUTTON_PRIMARY);
-        double_click.connect_released(move |_gesture, n_press, _x, _y| {
-            if n_press == 2 {
-                if let Some(controller) = weak.upgrade() {
+        let canvas_click = gtk::GestureClick::new();
+        canvas_click.set_button(gdk::BUTTON_PRIMARY);
+        canvas_click.connect_released(move |_gesture, n_press, _x, _y| {
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            if controller.is_any_popover_open() {
+                return;
+            }
+            match n_press {
+                1 => {
+                    #[cfg(feature = "playback")]
+                    if controller.player.is_active() {
+                        controller.player.toggle_play_pause();
+                    }
+                }
+                2 => {
                     if !controller.is_image_editor_open() {
+                        #[cfg(feature = "playback")]
+                        if controller.player.is_active() {
+                            // Revert the first click's pause/play toggle so double-clicking
+                            // cleanly toggles fullscreen without changing playback state.
+                            controller.player.toggle_play_pause();
+                        }
                         controller.toggle_fullscreen();
                     }
                 }
+                _ => {}
             }
         });
         #[cfg(feature = "playback")]
-        self.player.stack_widget().add_controller(double_click);
+        self.player.stack_widget().add_controller(canvas_click);
         #[cfg(not(feature = "playback"))]
-        self.viewer.widget().add_controller(double_click);
+        self.viewer.widget().add_controller(canvas_click);
 
         let weak = Rc::downgrade(self);
         let key_controller = gtk::EventControllerKey::new();

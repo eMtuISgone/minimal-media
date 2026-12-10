@@ -1,8 +1,8 @@
 //! Interactive Cairo/GdkPixbuf image annotation and transform editor.
 //!
 //! Compact single-header layout:
-//! - Top bar: `Pan / Crop / Draw` + vector icon actions (`Rotate`, `Undo`,
-//!   `Redo`, `Reset`) + `Fullscreen / Save… / Done`.
+//! - Top bar: `Fullscreen / Save… / Done` on the left, `Pan / Crop / Draw` +
+//!   vector icon actions (`Rotate`, `Undo`, `Redo`, `Reset`) on the right.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
 //!   `Eyedropper`), 2×3 quick color palette, 2D HSV custom color picker
@@ -189,6 +189,10 @@ impl ImageEditor {
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
 
+        top_bar.append(&fullscreen_button);
+        top_bar.append(&save_button);
+        top_bar.append(&done_button);
+        top_bar.append(&spacer);
         top_bar.append(&pan_btn);
         top_bar.append(&crop_btn);
         top_bar.append(&draw_btn);
@@ -198,10 +202,6 @@ impl ImageEditor {
         top_bar.append(&undo_button);
         top_bar.append(&redo_button);
         top_bar.append(&reset_button);
-        top_bar.append(&spacer);
-        top_bar.append(&fullscreen_button);
-        top_bar.append(&save_button);
-        top_bar.append(&done_button);
 
         // Workspace: Canvas overlay on left + collapsible compact Draw rail on right.
         let workspace = gtk::Box::builder()
