@@ -1,8 +1,8 @@
 //! Core modules for Minimal Media.
 //!
-//! The GTK application, mixed-media library, image viewer and GStreamer
-//! playback spike are implemented. Trimming and image editing remain behind
-//! their Cargo feature gates until their corresponding milestones.
+//! Provides the GTK4 application shell, mixed-media directory library,
+//! asynchronous image viewer, optional GStreamer audio/video playback,
+//! audio/video trim editor, and non-destructive Cairo/PangoCairo image editor.
 
 pub mod app;
 pub mod image;
