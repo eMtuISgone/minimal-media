@@ -433,7 +433,7 @@ impl TrimPanelInner {
                 Err(error) => {
                     warn!(%error, "Could not start waveform extraction");
                     self.status_label.set_text(&error);
-                    if self.range.get().is_none() {
+                    if self.range.get().is_none() && self.player.is_active() {
                         self.ensure_job_poll_timer();
                     }
                 }
@@ -441,7 +441,7 @@ impl TrimPanelInner {
         } else {
             self.status_label
                 .set_text("Left-click/drag sets start, right-click/drag sets end.");
-            if self.range.get().is_none() {
+            if self.range.get().is_none() && self.player.is_active() {
                 self.ensure_job_poll_timer();
             }
         }
@@ -542,7 +542,7 @@ impl TrimPanelInner {
     }
 
     fn begin_handle_drag(&self, button: u32, start_x: f64) {
-        if self.range.get().is_none() {
+        if self.range.get().is_none() || self.export_job.borrow().is_some() {
             return;
         }
         let Some(handle) = handle_for_mouse_button(button) else {
@@ -870,7 +870,7 @@ impl TrimPanelInner {
 
         self.waveform_job.borrow().is_some()
             || self.export_job.borrow().is_some()
-            || self.range.get().is_none()
+            || (self.range.get().is_none() && self.player.is_active())
     }
 
     fn ensure_playhead_timer(self: &Rc<Self>) {
