@@ -29,12 +29,12 @@ window.minimal-media headerbar > windowhandle > box > box.end {
   border-spacing: 2px;
 }
 
-window.minimal-media headerbar label {
-  padding: 2px 0;
+window.minimal-media headerbar label.header-title {
+  padding: 2px 4px;
   margin: 0;
   font-size: 0.92em;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 window.minimal-media headerbar button,

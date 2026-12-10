@@ -135,6 +135,7 @@ impl AppController {
         let viewer = ImageViewer::new();
         let header_bar = HeaderBar::new();
         let title_label = Label::new(Some(WINDOW_TITLE));
+        title_label.add_css_class("header-title");
         title_label.set_ellipsize(EllipsizeMode::Middle);
         title_label.set_valign(gtk::Align::Center);
         header_bar.set_title_widget(Some(&title_label));
@@ -387,40 +388,35 @@ impl AppController {
         self.content.add_controller(drop_target);
 
         let weak = Rc::downgrade(self);
-        let canvas_click = gtk::GestureClick::new();
-        canvas_click.set_button(gdk::BUTTON_PRIMARY);
-        canvas_click.connect_released(move |_gesture, n_press, _x, _y| {
+        let media_click = gtk::GestureClick::new();
+        media_click.set_button(gdk::BUTTON_PRIMARY);
+        media_click.connect_released(move |_gesture, n_press, _x, _y| {
             let Some(controller) = weak.upgrade() else {
                 return;
             };
             if controller.is_any_popover_open() {
                 return;
             }
-            match n_press {
-                1 => {
-                    #[cfg(feature = "playback")]
-                    if controller.player.is_active() {
-                        controller.player.toggle_play_pause();
-                    }
+            if n_press == 1 {
+                #[cfg(feature = "playback")]
+                if controller.player.is_active() {
+                    controller.player.toggle_play_pause();
                 }
-                2 => {
-                    if !controller.is_image_editor_open() {
-                        #[cfg(feature = "playback")]
-                        if controller.player.is_active() {
-                            // Revert the first click's pause/play toggle so double-clicking
-                            // cleanly toggles fullscreen without changing playback state.
-                            controller.player.toggle_play_pause();
-                        }
-                        controller.toggle_fullscreen();
-                    }
+            } else if n_press == 2 && !controller.is_image_editor_open() {
+                // Restore play/pause state toggled by the first click of the
+                // double-click so double-clicking to fullscreen keeps playback
+                // in its prior state.
+                #[cfg(feature = "playback")]
+                if controller.player.is_active() {
+                    controller.player.toggle_play_pause();
                 }
-                _ => {}
+                controller.toggle_fullscreen();
             }
         });
         #[cfg(feature = "playback")]
-        self.player.stack_widget().add_controller(canvas_click);
+        self.player.stack_widget().add_controller(media_click);
         #[cfg(not(feature = "playback"))]
-        self.viewer.widget().add_controller(canvas_click);
+        self.viewer.widget().add_controller(media_click);
 
         let weak = Rc::downgrade(self);
         let key_controller = gtk::EventControllerKey::new();

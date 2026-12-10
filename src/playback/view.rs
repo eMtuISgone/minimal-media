@@ -11,8 +11,9 @@ use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
-    FileFilter, Label, MenuButton, Orientation, Popover, PropagationPhase, Scale, Separator,
+    Button, CheckButton, EventControllerLegacy, EventControllerScroll,
+    EventControllerScrollFlags, FileFilter, Label, MenuButton, Orientation, Popover,
+    PropagationPhase, Scale, Separator,
 };
 use tracing::{info, warn};
 
@@ -156,7 +157,7 @@ impl PlayerView {
         volume_scale.set_draw_value(false);
         volume_scale.set_increments(0.05, 0.10);
         volume_scale.set_value(DEFAULT_VOLUME);
-        volume_scale.set_tooltip_text(Some("Volume (Up/Down / Scroll)"));
+        volume_scale.set_tooltip_text(Some("Volume (Scroll / Up / Down)"));
 
         controls.append(&play_pause_button);
         controls.append(&seek_scale);
@@ -197,15 +198,22 @@ impl PlayerView {
             muted: Cell::new(false),
         });
 
-        // Adjust audio/video volume with mouse wheel scrolling over the
-        // playback view without affecting image zoom scrolling.
-        let volume_scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+        let weak = Rc::downgrade(&inner);
+        inner.play_pause_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.toggle_play_pause();
+            }
+        });
+
+        // Scroll wheel over audio/video adjusts volume smoothly without
+        // affecting image-viewer zoom (which lives on the separate "image" page).
+        let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
         let weak_scroll = Rc::downgrade(&inner);
-        volume_scroll.connect_scroll(move |_controller, _dx, dy| {
+        scroll.connect_scroll(move |_controller, _dx, dy| {
             let Some(inner) = weak_scroll.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
             };
-            if inner.session.borrow().is_none() || inner.tracks_popover.is_visible() {
+            if inner.tracks_popover.is_visible() {
                 return gtk::glib::Propagation::Proceed;
             }
             if dy < 0.0 {
@@ -218,14 +226,7 @@ impl PlayerView {
             }
             gtk::glib::Propagation::Proceed
         });
-        playback_page.add_controller(volume_scroll);
-
-        let weak = Rc::downgrade(&inner);
-        inner.play_pause_button.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.toggle_play_pause();
-            }
-        });
+        playback_page.add_controller(scroll);
 
         // Use EventControllerLegacy in Capture phase instead of GestureClick:
         // GtkScale's internal GtkRange gestures immediately claim the pointer
@@ -462,7 +463,8 @@ impl PlayerViewInner {
             }
             Err(error) => {
                 warn!(path = %item.path.display(), %error, "Could not start media playback");
-                self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+                self.picture
+                    .set_paintable(None::<&gtk::gdk::Paintable>);
                 self.status.set_text(&error);
                 self.play_pause_button.set_sensitive(false);
                 self.tracks_button.set_visible(false);
@@ -625,7 +627,8 @@ impl PlayerViewInner {
         self.desired_playing.set(false);
         self.stop_progress_timer();
         let was_active = self.session.borrow_mut().take().is_some();
-        self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+        self.picture
+            .set_paintable(None::<&gtk::gdk::Paintable>);
         self.audio_card.set_visible(false);
         self.audio_title.set_text("");
         self.audio_duration_label.set_text("");
@@ -952,8 +955,10 @@ impl PlayerViewInner {
                     self.seek_scale.set_range(0.0, duration_secs);
                     self.seek_scale_duration.set(Some(duration));
                     if self.audio_card.is_visible() {
-                        self.audio_duration_label
-                            .set_text(&format!("Duration: {}", format_seconds(duration.seconds())));
+                        self.audio_duration_label.set_text(&format!(
+                            "Duration: {}",
+                            format_seconds(duration.seconds())
+                        ));
                     }
                 }
                 self.seek_scale.set_value(position_secs);
@@ -1182,12 +1187,6 @@ mod tests {
     use gstreamer as gst;
 
     #[test]
-    fn default_volume_starts_at_seventy_percent() {
-        assert!((DEFAULT_VOLUME - 0.7).abs() < 1e-6);
-        assert_eq!(clamp_volume(DEFAULT_VOLUME), DEFAULT_VOLUME);
-    }
-
-    #[test]
     fn formats_timestamps_as_minutes_and_padded_seconds() {
         assert_eq!(format_seconds(0), "0:00");
         assert_eq!(format_seconds(9), "0:09");
@@ -1241,6 +1240,8 @@ mod tests {
     fn maps_ui_volume_with_cubic_curve() {
         assert_eq!(ui_volume_to_linear(0.0), 0.0);
         assert!((ui_volume_to_linear(0.5) - 0.125).abs() < 1e-6);
+        assert!((DEFAULT_VOLUME - 0.7).abs() < 1e-6);
+        assert!((ui_volume_to_linear(DEFAULT_VOLUME) - 0.343).abs() < 1e-6);
         assert_eq!(ui_volume_to_linear(1.0), 1.0);
         assert_eq!(ui_volume_to_linear(1.5), 1.0);
         assert_eq!(ui_volume_to_linear(-0.3), 0.0);
