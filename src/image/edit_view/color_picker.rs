@@ -117,6 +117,10 @@ impl ColorPicker {
         self.inner.popover.is_visible()
     }
 
+    pub(super) fn close(&self) {
+        self.inner.popover.popdown();
+    }
+
     pub(super) fn set_on_changed(&self, callback: impl Fn(EditColor) + 'static) {
         *self.inner.on_changed.borrow_mut() = Some(Box::new(callback));
     }
@@ -275,6 +279,14 @@ impl ColorPickerInner {
     }
 }
 
+fn hue_to_bar_fraction(hue: f64) -> f64 {
+    if hue.is_finite() {
+        (hue / 360.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn rounded_rect_path(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     cr.new_sub_path();
@@ -346,8 +358,9 @@ fn draw_hue_bar(cr: &Context, w: f64, h: f64, hue: f64) {
     let _ = cr.paint();
     cr.restore().ok();
 
-    // Tall rounded-rectangle hue thumb matching the clean reference layout
-    let frac = (hue.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0);
+    // Tall rounded-rectangle hue thumb matching the clean reference layout.
+    // Do not wrap 360.0 to 0.0 so dragging to the far right edge keeps the thumb there.
+    let frac = hue_to_bar_fraction(hue);
     let thumb_w = 6.0;
     let thumb_h = (h - 2.0).max(8.0);
     let thumb_x = (track_x + frac * track_w - thumb_w / 2.0).clamp(1.0, w - thumb_w - 1.0);
@@ -373,4 +386,17 @@ fn draw_color_fill(cr: &Context, color: EditColor, w: f64, h: f64) {
     cr.set_line_width(1.0);
     cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
     let _ = cr.stroke();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hue_to_bar_fraction;
+
+    #[test]
+    fn maps_hue_slider_endpoints_without_wrapping_max_to_zero() {
+        assert_eq!(hue_to_bar_fraction(0.0), 0.0);
+        assert!((hue_to_bar_fraction(180.0) - 0.5).abs() < 1e-6);
+        assert_eq!(hue_to_bar_fraction(360.0), 1.0);
+        assert_eq!(hue_to_bar_fraction(f64::NAN), 0.0);
+    }
 }
