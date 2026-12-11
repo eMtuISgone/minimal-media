@@ -108,7 +108,6 @@ make install
 
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
-  - `F` or `F11`: Toggle fullscreen
   - `Esc`: Exit fullscreen or close active editor
   - `Delete`: Move current file to Trash (guarded during active exports)
 - **Images:**
@@ -118,7 +117,7 @@ make install
   - `Ctrl+S`: Save edited image
 - **Audio & Video:**
   - `Space` or `Click`: Play / pause
-  - **Edit** button: Open the interactive trim & waveform panel (`Fast Cut` / `Accurate Cut`)
+  - `Mouse wheel`: controls the sound
 
 ---
 
