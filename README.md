@@ -1,7 +1,7 @@
 <div align="center">
   <img src="data/icons/app.minimalmedia.viewer.svg" alt="Minimal Media Icon" width="96" height="96" />
   <h1>Minimal Media (<code>mm</code>)</h1>
-  <p>A fast, lightweight (~1.2 MB) GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux.</p>
+  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux.</p>
 </div>
 
 ## Screenshots
