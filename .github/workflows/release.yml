@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-linux-x86_64:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,7 +24,7 @@ jobs:
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             gstreamer1.0-libav gstreamer1.0-gtk4 \
-            librsvg2-bin libfuse2
+            librsvg2-bin
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
