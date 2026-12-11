@@ -37,7 +37,7 @@ jobs:
           cargo build --release --manifest-path /tmp/gst-plugins-rs/Cargo.toml -p gst-plugin-gtk4
 
       - name: Build portable release binary
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Package lightweight tar.gz archive
         run: |
