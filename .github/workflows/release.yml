@@ -23,14 +23,18 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav gstreamer1.0-gtk4 \
-            librsvg2-bin
+            gstreamer1.0-libav librsvg2-bin
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Build gst-plugin-gtk4 for AppImage video sink
+        run: |
+          git clone --depth 1 --branch 0.12.7 https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
+          cargo build --release --manifest-path /tmp/gst-plugins-rs/Cargo.toml -p gst-plugin-gtk4
 
       - name: Build portable release binary
         run: cargo build --release --locked
@@ -66,6 +70,7 @@ jobs:
             -o AppDir/usr/share/icons/hicolor/256x256/apps/app.minimalmedia.viewer.png
 
           cp -r /usr/lib/x86_64-linux-gnu/gstreamer-1.0/*.so AppDir/usr/lib/gstreamer-1.0/
+          cp /tmp/gst-plugins-rs/target/release/libgstgtk4.so AppDir/usr/lib/gstreamer-1.0/
           cp /usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner \
              AppDir/usr/libexec/gstreamer-1.0/
 
