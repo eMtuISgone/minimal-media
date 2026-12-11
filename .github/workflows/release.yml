@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK4, GStreamer, and AppImage build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev build-essential pkg-config file desktop-file-utils \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav gstreamer1.0-gtk4 \
+            librsvg2-bin libfuse2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build portable release binary
+        run: cargo build --release --locked
+
+      - name: Package lightweight tar.gz archive
+        run: |
+          PKG_DIR="minimal-media-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "$PKG_DIR/target/release" "$PKG_DIR/data/icons" "$PKG_DIR/scripts"
+          cp target/release/mm "$PKG_DIR/target/release/"
+          cp data/app.minimalmedia.viewer.desktop "$PKG_DIR/data/"
+          cp data/icons/app.minimalmedia.viewer.svg "$PKG_DIR/data/icons/"
+          cp scripts/install.sh "$PKG_DIR/scripts/"
+          cp LICENSE README.md "$PKG_DIR/"
+          tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ARCH: x86_64
+          DEPLOY_GTK_VERSION: "4"
+        run: |
+          mkdir -p AppDir/usr/bin \
+                   AppDir/usr/share/applications \
+                   AppDir/usr/share/icons/hicolor/scalable/apps \
+                   AppDir/usr/share/icons/hicolor/256x256/apps \
+                   AppDir/usr/lib/gstreamer-1.0 \
+                   AppDir/usr/libexec/gstreamer-1.0
+
+          cp target/release/mm AppDir/usr/bin/mm
+          cp data/app.minimalmedia.viewer.desktop AppDir/usr/share/applications/
+          cp data/icons/app.minimalmedia.viewer.svg AppDir/usr/share/icons/hicolor/scalable/apps/
+          rsvg-convert -w 256 -h 256 data/icons/app.minimalmedia.viewer.svg \
+            -o AppDir/usr/share/icons/hicolor/256x256/apps/app.minimalmedia.viewer.png
+
+          cp -r /usr/lib/x86_64-linux-gnu/gstreamer-1.0/*.so AppDir/usr/lib/gstreamer-1.0/
+          cp /usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner \
+             AppDir/usr/libexec/gstreamer-1.0/
+
+          curl -fSL https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy
+          curl -fSL https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh -o linuxdeploy-plugin-gtk.sh
+          chmod +x linuxdeploy linuxdeploy-plugin-gtk.sh
+
+          ./linuxdeploy --appdir AppDir \
+            --desktop-file AppDir/usr/share/applications/app.minimalmedia.viewer.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/app.minimalmedia.viewer.png \
+            --plugin gtk
+
+          rm -f AppDir/usr/lib/libwayland-*
+
+          mkdir -p AppDir/apprun-hooks
+          printf '%s\n' 'export GST_PLUGIN_SYSTEM_PATH_1_0="$APPDIR/usr/lib/gstreamer-1.0"' 'export GST_PLUGIN_SCANNER_1_0="$APPDIR/usr/libexec/gstreamer-1.0/gst-plugin-scanner"' > AppDir/apprun-hooks/gstreamer-hook.sh
+
+          OUTPUT="MinimalMedia-${GITHUB_REF_NAME}-x86_64.AppImage" \
+            ./linuxdeploy --appdir AppDir --output appimage
+
+          sha256sum MinimalMedia-*.AppImage minimal-media-*.tar.gz > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            MinimalMedia-*.AppImage
+            minimal-media-*.tar.gz
+            SHA256SUMS.txt
