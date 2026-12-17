@@ -147,7 +147,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `2560×1440` with `InterpType::Bilinear` (intentional maintainer preference
   for crisp landscape fit scaling); full resolution loads at `1.05x` zoom. SVGs
   rasterize via `Pixbuf::from_file_at_scale` up to preview bounds. Cache holds
-  up to 3 preview surfaces within a 32 MiB pixel budget; `invalidate_cache` drops overwritten/trashed paths.
+  up to 3 preview surfaces within a 32 MiB pixel budget. Reserve space before
+  prefetching during image navigation. Release the current image and previews
+  before playback. `invalidate_cache` drops overwritten/trashed paths.
   `copy_to_clipboard` converts the Cairo `ARgb32` surface (applying any active
   viewer rotation) to an un-premultiplied `gdk::MemoryTexture`.
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):

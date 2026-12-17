@@ -1134,18 +1134,18 @@ impl AppController {
                 self.stop_playback();
                 self.show_image_page();
                 self.viewer.load(item.path.clone());
+                if let Some(next_image) = self.next_item_path() {
+                    self.viewer.prefetch(next_image);
+                }
             }
             MediaKind::Audio | MediaKind::Video => self.open_playback_item(&item),
-        }
-
-        if let Some(next_image) = self.next_item_path() {
-            self.viewer.prefetch(next_image);
         }
         self.update_navigation_buttons();
     }
 
     #[cfg(feature = "playback")]
     fn open_playback_item(&self, item: &MediaItem) {
+        self.viewer.release_images();
         self.player.open(item);
     }
 

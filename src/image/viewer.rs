@@ -24,6 +24,7 @@ const PREVIEW_MAX_WIDTH: i32 = 2560;
 const PREVIEW_MAX_HEIGHT: i32 = 1440;
 const CACHE_CAPACITY: usize = 3;
 const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = PREVIEW_MAX_WIDTH as usize * PREVIEW_MAX_HEIGHT as usize * 4;
 const MIN_ZOOM_FLOOR: f64 = 0.01;
 const MAX_ZOOM: f64 = 16.0;
 const FULL_RESOLUTION_ZOOM_THRESHOLD: f64 = 1.05;
@@ -74,12 +75,19 @@ fn cache_preview(cache: &mut VecDeque<CachedImage>, image: CachedImage, budget: 
     if bytes > budget {
         return;
     }
+    reserve_preview(cache, budget, bytes);
+    cache.push_back(image);
+}
+
+// Evict before allocating the next preview so the old and new buffers
+// need not coexist. This reserves space without allocating any pixels.
+fn reserve_preview(cache: &mut VecDeque<CachedImage>, budget: usize, incoming: usize) {
     while cache.len() >= CACHE_CAPACITY
-        || cache.iter().map(CachedImage::pixel_bytes).sum::<usize>() > budget - bytes
+        || cache.iter().map(CachedImage::pixel_bytes).sum::<usize>()
+            > budget.saturating_sub(incoming)
     {
         cache.pop_front();
     }
-    cache.push_back(image);
 }
 
 #[derive(Default)]
@@ -286,6 +294,11 @@ impl ImageViewer {
             return;
         }
 
+        reserve_preview(
+            &mut self.inner.cache.borrow_mut(),
+            CACHE_MAX_BYTES,
+            MAX_PREVIEW_BYTES,
+        );
         self.inner.enqueue_decode(DecodeRequest {
             path,
             max_size: Some((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)),
@@ -321,16 +334,23 @@ impl ImageViewer {
         self.inner.area.queue_draw();
     }
 
-    pub fn show_message(&self, message: &str) {
+    /// Drop hidden images and invalidate outstanding decodes before playback.
+    pub(crate) fn release_images(&self) {
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
         self.inner.clear_pending_decodes();
         *self.inner.current_path.borrow_mut() = None;
         *self.inner.current_image.borrow_mut() = None;
         *self.inner.full_res_requested_for.borrow_mut() = None;
+        self.inner.cache.borrow_mut().clear();
+        self.inner.drain_available_responses();
+        self.inner.area.queue_draw();
+    }
+
+    pub fn show_message(&self, message: &str) {
+        self.release_images();
         self.inner.status.set_text(message);
         self.inner.status.set_visible(true);
-        self.inner.area.queue_draw();
     }
 }
 
@@ -1112,6 +1132,19 @@ mod tests {
         super::cache_preview(&mut cache, preview("e", 4), 16);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache[0].path, PathBuf::from("e"));
+    }
+
+    #[test]
+    fn prefetch_reserves_space_before_decoding() {
+        let mut cache = super::VecDeque::new();
+        for name in ["a", "b", "c"] {
+            super::cache_preview(&mut cache, preview(name, 2), 24);
+        }
+        super::reserve_preview(&mut cache, 24, 16);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].path, PathBuf::from("c"));
+        super::reserve_preview(&mut cache, 24, 24);
+        assert!(cache.is_empty());
     }
 
     #[test]
