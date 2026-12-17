@@ -86,19 +86,16 @@ impl MediaLibrary {
                 continue;
             };
 
-            // DirEntry::metadata does not follow symlinks. Only regular
-            // files are included; directories and symlink entries are skipped.
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
-            }
-
+            // Reject unrelated names before asking the filesystem for type
+            // information. file_type does not follow symlinks and can often
+            // use the directory entry directly, without a separate stat.
             let path = entry.path();
             let Some(kind) = detect_media_kind(&path) else {
                 continue;
             };
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
 
             items.push(MediaItem { path, kind });
         }
@@ -659,6 +656,9 @@ mod tests {
         let target = target_dir.add_file("target-image.png", b"not decoded here");
         let link = link_dir.path().join("opened-through-link.png");
         symlink(&target, &link).expect("create symbolic link");
+
+        let links = MediaLibrary::scan_directory(link_dir.path()).expect("scan link directory");
+        assert!(links.is_empty(), "directory scans must skip symlinks");
 
         let library = MediaLibrary::from_file(&link).expect("scan target directory");
         let current = library.current().expect("select canonical target");

@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 const PREVIEW_MAX_WIDTH: i32 = 2560;
 const PREVIEW_MAX_HEIGHT: i32 = 1440;
 const CACHE_CAPACITY: usize = 3;
+const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const MIN_ZOOM_FLOOR: f64 = 0.01;
 const MAX_ZOOM: f64 = 16.0;
 const FULL_RESOLUTION_ZOOM_THRESHOLD: f64 = 1.05;
@@ -59,6 +60,26 @@ struct CachedImage {
     original_width: i32,
     original_height: i32,
     is_full_res: bool,
+}
+
+impl CachedImage {
+    fn pixel_bytes(&self) -> usize {
+        self.surface.stride() as usize * self.surface.height() as usize
+    }
+}
+
+fn cache_preview(cache: &mut VecDeque<CachedImage>, image: CachedImage, budget: usize) {
+    cache.retain(|entry| entry.path != image.path);
+    let bytes = image.pixel_bytes();
+    if bytes > budget {
+        return;
+    }
+    while cache.len() >= CACHE_CAPACITY
+        || cache.iter().map(CachedImage::pixel_bytes).sum::<usize>() > budget - bytes
+    {
+        cache.pop_front();
+    }
+    cache.push_back(image);
 }
 
 #[derive(Default)]
@@ -223,6 +244,9 @@ impl ImageViewer {
         *self.inner.current_path.borrow_mut() = Some(path.clone());
         *self.inner.full_res_requested_for.borrow_mut() = None;
 
+        // Take the requested preview before inserting the outgoing image,
+        // which could otherwise evict the preview we are about to display.
+        let requested = self.inner.take_from_cache(&path);
         let pointer_pos = self.inner.view.borrow().pointer_pos;
         if let Some(previous) = self.inner.current_image.borrow_mut().take() {
             if previous.path != path
@@ -237,7 +261,7 @@ impl ImageViewer {
             ..ViewState::default()
         };
 
-        if let Some(cached) = self.inner.take_from_cache(&path) {
+        if let Some(cached) = requested {
             *self.inner.current_image.borrow_mut() = Some(cached);
             self.inner.status.set_visible(false);
             self.inner.area.queue_draw();
@@ -588,8 +612,12 @@ impl ImageViewerInner {
 
     fn handle_response(&self, response: DecodeResponse) {
         let is_current = self.current_path.borrow().as_ref() == Some(&response.path);
-        let is_stale_foreground =
-            !response.is_prefetch && response.generation != self.generation.get();
+        // Navigation invalidates both foreground and speculative requests.
+        // Discard their buffers before allocating a Cairo surface.
+        if response.generation != self.generation.get() || (!is_current && !response.is_prefetch) {
+            debug!(path = %response.path.display(), "Discarded stale image decode");
+            return;
+        }
 
         match response.result {
             Ok(raw) => {
@@ -603,7 +631,7 @@ impl ImageViewerInner {
                     Ok(surface) => surface,
                     Err(error) => {
                         warn!(path = %raw.path.display(), %error, "Could not create Cairo surface");
-                        if is_current && !is_stale_foreground {
+                        if is_current {
                             self.status.set_text("Could not display decoded image.");
                             self.status.set_visible(true);
                         }
@@ -619,7 +647,7 @@ impl ImageViewerInner {
                     is_full_res: raw.is_full_res,
                 };
 
-                if is_current && !is_stale_foreground {
+                if is_current {
                     if let Some(previous) = self.current_image.borrow().as_ref() {
                         if previous.path == cached.path && previous.surface.width() > 0 {
                             let mut view = self.view.borrow_mut();
@@ -632,14 +660,12 @@ impl ImageViewerInner {
                     *self.current_image.borrow_mut() = Some(cached);
                     self.status.set_visible(false);
                     self.area.queue_draw();
-                } else if response.is_prefetch {
-                    self.insert_into_cache(cached);
                 } else {
-                    debug!(path = %raw.path.display(), "Discarded stale image decode");
+                    self.insert_into_cache(cached);
                 }
             }
             Err(error) => {
-                if is_current && !is_stale_foreground {
+                if is_current {
                     warn!(path = %response.path.display(), %error, "Image decode failed");
                     *self.current_image.borrow_mut() = None;
                     self.status
@@ -662,14 +688,7 @@ impl ImageViewerInner {
     }
 
     fn insert_into_cache(&self, image: CachedImage) {
-        let mut cache = self.cache.borrow_mut();
-        if let Some(existing) = cache.iter().position(|entry| entry.path == image.path) {
-            cache.remove(existing);
-        }
-        while cache.len() >= CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back(image);
+        cache_preview(&mut self.cache.borrow_mut(), image, CACHE_MAX_BYTES);
     }
 }
 
@@ -1066,6 +1085,44 @@ mod tests {
         to_cairo_pixels, DecodeRequest, WorkerQueue,
     };
     use std::path::PathBuf;
+
+    fn preview(name: &str, width: i32) -> super::CachedImage {
+        super::CachedImage {
+            path: name.into(),
+            surface: super::ImageSurface::create(super::Format::ARgb32, width, 1).expect("surface"),
+            original_width: width,
+            original_height: 1,
+            is_full_res: true,
+        }
+    }
+
+    #[test]
+    fn preview_cache_enforces_byte_budget_and_replaces_duplicates() {
+        let mut cache = super::VecDeque::new();
+        for name in ["a", "b", "c"] {
+            super::cache_preview(&mut cache, preview(name, 2), 16);
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].path, PathBuf::from("b"));
+        super::cache_preview(&mut cache, preview("b", 1), 16);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[1].pixel_bytes(), 4);
+        super::cache_preview(&mut cache, preview("d", 5), 16);
+        assert_eq!(cache.len(), 2);
+        super::cache_preview(&mut cache, preview("e", 4), 16);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].path, PathBuf::from("e"));
+    }
+
+    #[test]
+    fn preview_cache_still_limits_small_images() {
+        let mut cache = super::VecDeque::new();
+        for name in ["a", "b", "c", "d"] {
+            super::cache_preview(&mut cache, preview(name, 1), super::CACHE_MAX_BYTES);
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache[0].path, PathBuf::from("b"));
+    }
 
     #[test]
     fn converts_cairo_argb32_back_to_unpremultiplied_rgba_for_clipboard() {
