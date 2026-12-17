@@ -28,8 +28,7 @@ use tracing::warn;
 
 use super::edit_model::{CanvasPoint, CropRect, EditColor, EditDocument, EditOp};
 use super::edit_render::{
-    apply_operation_in_place, load_original_surface, preferred_fallback_extension,
-    render_operations,
+    apply_next_operation, load_original_surface, preferred_fallback_extension, render_operations,
 };
 use color_picker::ColorPicker;
 use widgets::{
@@ -826,35 +825,42 @@ impl ImageEditorInner {
     pub(super) fn push_op(&self, op: EditOp) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let reset_view = matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_));
-        let applied_in_place = if !reset_view {
-            let rendered_ref = self.rendered_surface.borrow();
-            match rendered_ref.as_ref() {
-                Some(surface) => match apply_operation_in_place(surface, &op) {
-                    Ok(applied) => applied,
-                    Err(error) => {
-                        warn!(%error, "Failed to apply edit operation incrementally");
-                        self.status_label.set_text(&error);
-                        false
-                    }
-                },
-                None => false,
-            }
-        } else {
-            false
-        };
-
         if let Some(doc) = self.document.borrow_mut().as_mut() {
             doc.push(op);
         }
-        if reset_view {
+        self.render_last_op();
+    }
+
+    // Push and redo both advance by one operation. Keep the previous surface
+    // as input, including for crops and rotations, without replaying history.
+    fn render_last_op(&self) {
+        let (geometry, result) = {
+            let document = self.document.borrow();
+            let Some(op) = document.as_ref().and_then(|doc| doc.ops().last()) else {
+                return;
+            };
+            let geometry = matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_));
+            let result = self
+                .rendered_surface
+                .borrow_mut()
+                .as_mut()
+                .map(|surface| apply_next_operation(surface, op));
+            (geometry, result)
+        };
+        if geometry {
             self.reset_view_preserving_pointer();
         }
-        if applied_in_place {
-            self.refresh_controls();
-            self.area.queue_draw();
-        } else {
-            self.rebuild_rendered_surface();
+        match result {
+            Some(Ok(())) => {
+                self.refresh_controls();
+                self.area.queue_draw();
+            }
+            failure => {
+                if let Some(Err(error)) = failure {
+                    warn!(%error, "Could not apply edit incrementally");
+                }
+                self.rebuild_rendered_surface();
+            }
         }
     }
 
@@ -883,23 +889,13 @@ impl ImageEditorInner {
     fn redo(&self) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let (changed, reset_view) = match self.document.borrow_mut().as_mut() {
-            Some(doc) => {
-                let redone = doc.redo();
-                let geometry_op = redone
-                    && doc
-                        .ops()
-                        .last()
-                        .is_some_and(|op| matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_)));
-                (redone, geometry_op)
-            }
-            None => (false, false),
-        };
-        if reset_view {
-            self.reset_view_preserving_pointer();
-        }
+        let changed = self
+            .document
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(EditDocument::redo);
         if changed {
-            self.rebuild_rendered_surface();
+            self.render_last_op();
         }
     }
 
@@ -914,6 +910,9 @@ impl ImageEditorInner {
     }
 
     fn rebuild_rendered_surface(&self) {
+        // The old surface no longer matches the document. Free it before
+        // allocating the replacement and never save it after a failed replay.
+        self.rendered_surface.borrow_mut().take();
         let result = {
             let orig_ref = self.original_surface.borrow();
             let doc_ref = self.document.borrow();
@@ -955,7 +954,8 @@ impl ImageEditorInner {
         self.undo_button.set_sensitive(can_undo);
         self.redo_button.set_sensitive(can_redo);
         self.reset_button.set_sensitive(has_edits);
-        self.save_button.set_sensitive(dims.is_some());
+        self.save_button
+            .set_sensitive(dims.is_some() && self.rendered_surface.borrow().is_some());
 
         let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
         self.crop_pill.set_visible(has_crop);

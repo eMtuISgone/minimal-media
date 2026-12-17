@@ -247,10 +247,23 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
     }
 }
 
+/// Advance a rendered document by one operation without replaying history.
+pub(super) fn apply_next_operation(surface: &mut ImageSurface, op: &EditOp) -> Result<(), String> {
+    if !apply_operation_in_place(surface, op)? {
+        *surface = render_operations(surface, std::slice::from_ref(op))?;
+    }
+    Ok(())
+}
+
 /// Renders `ops` sequentially over a copy of `original`, returning a new
 /// `ImageSurface` without mutating `original`.
 pub fn render_operations(original: &ImageSurface, ops: &[EditOp]) -> Result<ImageSurface, String> {
-    let mut current = clone_surface(original)?;
+    // Geometry operations read from the source and paint into a new surface.
+    // Share only the initial read-only handle until that first transform.
+    let mut current = match ops.first() {
+        Some(EditOp::Rotate90Cw | EditOp::Crop(_)) => original.clone(),
+        _ => clone_surface(original)?,
+    };
 
     for op in ops {
         match op {
@@ -765,6 +778,36 @@ mod tests {
             data.iter().any(|&byte| byte != 0),
             "expected Pango text rendering to paint non-empty pixels"
         );
+    }
+
+    #[test]
+    fn incremental_transforms_match_replay_and_preserve_source_pixels() {
+        let mut original = ImageSurface::create(Format::ARgb32, 64, 48).expect("surface");
+        let ops = [
+            EditOp::Rect {
+                x: 5.0,
+                y: 6.0,
+                width: 15.0,
+                height: 10.0,
+                color: EditColor::RED,
+                line_width: 3.0,
+            },
+            EditOp::Crop(CropRect {
+                x: 2,
+                y: 3,
+                width: 42,
+                height: 30,
+            }),
+            EditOp::Rotate90Cw,
+        ];
+        let mut replay = render_operations(&original, &ops).expect("replay");
+        let mut incremental = render_operations(&original, &[]).expect("copy");
+        for op in &ops {
+            super::apply_next_operation(&mut incremental, op).expect("advance");
+        }
+        assert_eq!((incremental.width(), incremental.height()), (30, 42));
+        assert_eq!(&*incremental.data().unwrap(), &*replay.data().unwrap());
+        assert!(original.data().unwrap().iter().all(|&byte| byte == 0));
     }
 
     #[test]

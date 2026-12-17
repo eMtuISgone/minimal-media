@@ -119,6 +119,7 @@ struct AppController {
     #[cfg(feature = "image-edit")]
     image_editor: ImageEditor,
     library: RefCell<Option<MediaLibrary>>,
+    pending_open: RefCell<Option<gio::Cancellable>>,
     previous_button: Button,
     next_button: Button,
     toolbar: ToolbarButtons,
@@ -228,6 +229,7 @@ impl AppController {
             #[cfg(feature = "image-edit")]
             image_editor,
             library: RefCell::new(None),
+            pending_open: RefCell::new(None),
             previous_button,
             next_button,
             toolbar: ToolbarButtons {
@@ -251,6 +253,14 @@ impl AppController {
     }
 
     fn install_actions(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.window.connect_close_request(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                controller.cancel_open();
+            }
+            gtk::glib::Propagation::Proceed
+        });
+
         let weak = Rc::downgrade(self);
         self.previous_button.connect_clicked(move |_| {
             if let Some(controller) = weak.upgrade() {
@@ -1076,7 +1086,14 @@ impl AppController {
         );
     }
 
-    fn show_unsupported_location(&self) {
+    fn cancel_open(&self) {
+        if let Some(pending) = self.pending_open.take() {
+            pending.cancel();
+        }
+    }
+
+    fn clear_media(&self, message: &str) {
+        self.cancel_open();
         self.close_image_editor();
         self.close_trim_panel();
         self.stop_playback();
@@ -1084,44 +1101,56 @@ impl AppController {
         self.update_navigation_buttons();
         self.update_window_title();
         self.show_image_page();
-        self.viewer
-            .show_message("Only local files are supported by this version of Minimal Media.");
+        self.viewer.show_message(message);
     }
 
-    fn open_path(&self, path: PathBuf) {
-        info!(path = %path.display(), "Opening media file");
-        match MediaLibrary::from_file(&path) {
-            Ok(mut library) => {
-                library.set_looping(true);
-                let current = library.current().cloned();
-                *self.library.borrow_mut() = Some(library);
-                self.update_navigation_buttons();
+    fn show_unsupported_location(&self) {
+        self.clear_media("Only local files are supported by this version of Minimal Media.");
+    }
 
-                if let Some(item) = current {
-                    self.show_item(item);
-                } else {
-                    self.close_image_editor();
-                    self.close_trim_panel();
-                    self.stop_playback();
-                    self.update_window_title();
-                    self.show_image_page();
-                    self.viewer
-                        .show_message("This file type is not in the supported media list.");
+    fn open_path(self: &Rc<Self>, path: PathBuf) {
+        info!(path = %path.display(), "Opening media file");
+        self.clear_media("Opening media…");
+        let pending = gio::Cancellable::new();
+        *self.pending_open.borrow_mut() = Some(pending.clone());
+        let worker = pending.clone();
+        let weak = Rc::downgrade(self);
+        let scan = gio::spawn_blocking(move || {
+            MediaLibrary::from_file_cancellable(&path, || worker.is_cancelled())
+        });
+        gtk::glib::MainContext::default().spawn_local(async move {
+            let result = scan.await;
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            // A newer request may have finished before this one.
+            if pending.is_cancelled() {
+                return;
+            }
+            controller.pending_open.take();
+            match result {
+                Ok(Ok(mut library)) => {
+                    library.set_looping(true);
+                    if let Some(item) = library.current().cloned() {
+                        *controller.library.borrow_mut() = Some(library);
+                        controller.show_item(item);
+                    } else {
+                        controller
+                            .viewer
+                            .show_message("This file type is not in the supported media list.");
+                    }
                 }
+                Ok(Err(error)) => {
+                    warn!(%error, "Could not open media path");
+                    controller
+                        .viewer
+                        .show_message(&format!("Could not open file.\n{error}"));
+                }
+                Err(_) => controller
+                    .viewer
+                    .show_message("Could not scan the media folder."),
             }
-            Err(error) => {
-                warn!(path = %path.display(), %error, "Could not open media path");
-                self.close_image_editor();
-                self.close_trim_panel();
-                self.stop_playback();
-                *self.library.borrow_mut() = None;
-                self.update_navigation_buttons();
-                self.update_window_title();
-                self.show_image_page();
-                self.viewer
-                    .show_message(&format!("Could not open file.\n{error}"));
-            }
-        }
+        });
     }
 
     fn show_item(&self, item: MediaItem) {
@@ -1318,6 +1347,7 @@ impl AppController {
 
 impl Drop for AppController {
     fn drop(&mut self) {
+        self.cancel_open();
         self.cancel_fullscreen_hide_timer();
     }
 }

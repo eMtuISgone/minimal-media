@@ -84,7 +84,8 @@ impl PlaybackSession {
     ) -> Result<Self, String> {
         initialize_gstreamer()?;
         if kind == MediaKind::Video {
-            log_available_va_decoders();
+            static LOG_DECODERS: std::sync::Once = std::sync::Once::new();
+            LOG_DECODERS.call_once(log_available_va_decoders);
         }
 
         let playbin_name = selected_playbin_name()?;
@@ -130,7 +131,10 @@ impl PlaybackSession {
         )?;
 
         if kind == MediaKind::Video {
+            // The GTK paintable owns the frame it displays. We never read
+            // GstBaseSink's additional last-sample reference.
             let video_sink = gst::ElementFactory::make("gtk4paintablesink")
+                .property("enable-last-sample", false)
                 .build()
                 .map_err(|error| {
                     format!(
@@ -629,22 +633,20 @@ pub fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
     }
 
     let prefix = format!("{stem}.");
-    let mut suffixed_matches: Vec<PathBuf> = std::fs::read_dir(parent)
+    // Only stat plausible subtitles. Keep the first match in lexical
+    // order without collecting or sorting the directory.
+    std::fs::read_dir(parent)
         .ok()?
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|candidate| {
-            candidate.is_file()
-                && is_subtitle_file(candidate)
-                && candidate
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.starts_with(&prefix))
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if !name.to_str()?.starts_with(&prefix) || !is_subtitle_file(Path::new(&name)) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_file().then_some(path)
         })
-        .collect();
-
-    suffixed_matches.sort();
-    suffixed_matches.into_iter().next()
+        .min()
 }
 
 fn format_track_label(
@@ -989,6 +991,12 @@ mod tests {
         let lang_srt = dir.join("film.tr.srt");
         fs::write(&lang_srt, b"1\n00:00:01,000 --> 00:00:02,000\nMerhaba\n").unwrap();
         assert_eq!(find_sidecar_subtitle(&video), Some(lang_srt));
+
+        fs::create_dir(dir.join("film.aa.srt")).unwrap();
+        fs::write(dir.join("film.en.txt"), b"ignore").unwrap();
+        let english = dir.join("film.en.srt");
+        fs::write(&english, b"subtitle").unwrap();
+        assert_eq!(find_sidecar_subtitle(&video), Some(english));
 
         let exact_ass = dir.join("film.ass");
         fs::write(&exact_ass, b"[Script Info]").unwrap();

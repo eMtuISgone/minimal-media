@@ -29,3 +29,20 @@ Check after raster loading and before pixel conversion. An in-flight GdkPixbuf
 call still finishes. If a superseded decode has a foreground replacement,
 the worker waits up to 55 ms once to combine key repeats. The wait releases
 the queue lock and does not run on GTK's main thread. Ordinary opens bypass it.
+
+## File opening, playback and editor memory
+
+File opens use GIO's blocking pool for canonicalization, directory enumeration
+and sorting. A cancellable belongs to each request. Check it during enumeration,
+around sorting and on the GTK thread before publishing results. The selected
+item appears when the scan finishes. Save and export refreshes remain synchronous.
+
+Video playback leaves frame presentation to the GTK paintable and disables
+the unused GstBaseSink last-sample reference. VA decoder discovery logging
+runs once per process. Subtitle lookup keeps exact-name priority, then finds
+the lexical minimum among matching files without sorting all candidates.
+
+Drawing, cropping, rotating and redoing an edit advance the current rendering
+by one operation. Geometry reads the current surface and creates a new one.
+Undo still replays the history, releasing the previous rendering first.
+A failed rebuild cannot leave stale pixels available for saving.

@@ -18,10 +18,11 @@
 
 ## Features
 
-- **Unified Media Library:** Opens single files, directories, or drag-and-drop media in one naturally sorted, looping folder collection.
+- **Unified Media Library:** Opens single files, directories, or drag-and-drop media in one naturally sorted, looping folder collection. Opening a file scans its folder in the background.
 - **Fast Image Viewer & Annotator (`image-edit`):**
   - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
+  - Cropping, rotation, and redo reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.

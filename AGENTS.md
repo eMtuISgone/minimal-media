@@ -135,7 +135,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   case-insensitive, deterministic tie-break).
 - Symlink entries and subdirectories are skipped; an explicitly opened symlink
   canonicalizes to its target before scanning.
-- `AppController::open_path` enables looping directory navigation by default
+- `AppController::open_path` runs the initial scan on the GIO worker pool.
+  A new open or window close cancels the previous request. Only the latest
+  result can update GTK. Successful opens enable looping navigation by default
   (`library.set_looping(true)`). `remove_path_and_select_neighbor` updates the
   in-memory list after moving a file to trash.
 
@@ -155,8 +157,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):
   - Revision-tracked non-destructive `EditDocument` (`Rotate90Cw`, `Crop`,
     `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`) over the untouched original
-    `ImageSurface`. Drawing ops apply incrementally in place via
-    `apply_operation_in_place`; `Flip H`, `Flip V`, and `Resize` were
+    `ImageSurface`. Push and redo apply one operation to the rendered surface.
+    Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line
     support.

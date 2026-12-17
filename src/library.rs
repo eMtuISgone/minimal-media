@@ -41,10 +41,18 @@ impl MediaLibrary {
     /// A bare filename (for example, `photo.jpg`) is resolved from the current
     /// working directory. Unsupported files are not selected.
     pub fn from_file(file_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_file_cancellable(file_path.as_ref(), || false)
+    }
+
+    pub(crate) fn from_file_cancellable(
+        file_path: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        check_cancelled(&cancelled)?;
         // Resolve a symlink before scanning so a file opened through a link
         // selects its real directory entry. The viewer then navigates the
         // directory that contains the actual target file.
-        let canonical_path = fs::canonicalize(file_path.as_ref())?;
+        let canonical_path = fs::canonicalize(file_path)?;
         if !fs::metadata(&canonical_path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -61,7 +69,7 @@ impl MediaLibrary {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        Self::scan_directory_with_current(directory, Some(file_name))
+        Self::scan_directory_with_current(directory, Some(file_name), cancelled)
     }
 
     /// Scans only the immediate children of `directory`.
@@ -70,16 +78,20 @@ impl MediaLibrary {
     /// entries that cannot be inspected are skipped so one inaccessible or
     /// disappearing entry does not abort the entire scan.
     pub fn scan_directory(directory: impl AsRef<Path>) -> io::Result<Self> {
-        Self::scan_directory_with_current(directory.as_ref(), None)
+        Self::scan_directory_with_current(directory.as_ref(), None, || false)
     }
 
     fn scan_directory_with_current(
         directory: &Path,
         selected_name: Option<&OsStr>,
+        cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
         let mut entries = Vec::new();
 
-        for entry_result in fs::read_dir(directory)? {
+        for (index, entry_result) in fs::read_dir(directory)?.enumerate() {
+            if index % 64 == 0 {
+                check_cancelled(&cancelled)?;
+            }
             let Ok(entry) = entry_result else {
                 continue;
             };
@@ -100,7 +112,9 @@ impl MediaLibrary {
 
         // Each name is unique within this directory. Sort just the names to
         // avoid walking the same parent path on every comparison.
+        check_cancelled(&cancelled)?;
         entries.sort_unstable_by(|a, b| compare_names(&a.0, &b.0));
+        check_cancelled(&cancelled)?;
         let current_index = selected_name.and_then(|selected| {
             entries
                 .binary_search_by(|(name, _)| compare_names(name, selected))
@@ -126,7 +140,8 @@ impl MediaLibrary {
     /// still exists. No filesystem watcher or background task is used.
     pub fn refresh(&mut self) -> io::Result<()> {
         let selected_name = self.current().and_then(|item| item.path.file_name());
-        let mut refreshed = Self::scan_directory_with_current(&self.directory, selected_name)?;
+        let mut refreshed =
+            Self::scan_directory_with_current(&self.directory, selected_name, || false)?;
         refreshed.looping = self.looping;
         *self = refreshed;
         Ok(())
@@ -282,6 +297,13 @@ pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
     } else {
         None
     }
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
 }
 
 fn compare_names(left_name: &OsStr, right_name: &OsStr) -> Ordering {
@@ -740,6 +762,25 @@ mod tests {
         assert!(library.previous_item().is_none());
         assert!(library.next_item().is_none());
         assert_eq!(library.current_index(), Some(0));
+    }
+
+    #[test]
+    fn interrupted_open_does_not_publish_a_partial_library() {
+        let dir = TestDirectory::new();
+        let path = dir.add_file("first.jpg", b"");
+        let calls = std::cell::Cell::new(0);
+        let result = MediaLibrary::from_file_cancellable(&path, || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        });
+        assert_eq!(
+            result.expect_err("cancelled").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            MediaLibrary::from_file(path).expect("retry").items().len(),
+            1
+        );
     }
 
     #[test]
