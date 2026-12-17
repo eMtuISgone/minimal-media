@@ -26,6 +26,7 @@
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.
+  - Rapid navigation skips speculative image loads and briefly defers playback so skipped clips do not each start a decoder.
   - Multi-track audio switching, volume/mute control, fullscreen mode, and `0%` idle CPU usage when stopped or exited.
 - **Lossless & Accurate Media Trimming (`trim`):**
   - Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.

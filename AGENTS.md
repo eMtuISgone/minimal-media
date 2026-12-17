@@ -84,6 +84,7 @@ Notes:
 ## 4. Code map
 
 ```text
+src/memory.rs                         Linux/glibc process allocator tuning before GTK startup
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController
@@ -140,6 +141,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   result can update GTK. Successful opens enable looping navigation by default
   (`library.set_looping(true)`). `remove_path_and_select_neighbor` updates the
   in-memory list after moving a file to trash.
+- During rapid navigation, skip prefetch and defer intermediate playback
+  by 160 ms. Cancel pending starts on reselection, close and teardown.
 
 ### Image viewer & editor (`src/image/`)
 

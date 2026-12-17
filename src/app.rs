@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::gdk;
@@ -29,6 +29,9 @@ use crate::playback::PlayerView;
 
 #[cfg(feature = "trim")]
 use crate::trim::TrimPanel;
+
+const RAPID_STEP: Duration = Duration::from_millis(350);
+const PLAYBACK_SETTLE: Duration = Duration::from_millis(160);
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
@@ -120,6 +123,8 @@ struct AppController {
     image_editor: ImageEditor,
     library: RefCell<Option<MediaLibrary>>,
     pending_open: RefCell<Option<gio::Cancellable>>,
+    last_step: Cell<Option<Instant>>,
+    pending_playback: RefCell<Option<SourceId>>,
     previous_button: Button,
     next_button: Button,
     toolbar: ToolbarButtons,
@@ -230,6 +235,8 @@ impl AppController {
             image_editor,
             library: RefCell::new(None),
             pending_open: RefCell::new(None),
+            last_step: Cell::new(None),
+            pending_playback: RefCell::new(None),
             previous_button,
             next_button,
             toolbar: ToolbarButtons {
@@ -673,6 +680,7 @@ impl AppController {
     }
 
     fn trash_media_file(&self, path: PathBuf) {
+        self.cancel_pending_playback();
         self.close_trim_panel();
         self.stop_playback();
 
@@ -739,6 +747,9 @@ impl AppController {
     /// the currently open media item (ImageEditor for images, TrimPanel for
     /// audio and video).
     fn toggle_contextual_edit(&self) {
+        if self.pending_playback.borrow().is_some() {
+            return;
+        }
         let current_kind = self
             .library
             .borrow()
@@ -1086,7 +1097,15 @@ impl AppController {
         );
     }
 
+    fn cancel_pending_playback(&self) {
+        if let Some(source) = self.pending_playback.take() {
+            source.remove();
+        }
+    }
+
     fn cancel_open(&self) {
+        self.cancel_pending_playback();
+        self.last_step.set(None);
         if let Some(pending) = self.pending_open.take() {
             pending.cancel();
         }
@@ -1154,6 +1173,11 @@ impl AppController {
     }
 
     fn show_item(&self, item: MediaItem) {
+        self.cancel_pending_playback();
+        self.display_item(item, true);
+    }
+
+    fn display_item(&self, item: MediaItem, prefetch: bool) {
         self.close_image_editor();
         self.close_trim_panel();
         self.update_window_title();
@@ -1163,8 +1187,10 @@ impl AppController {
                 self.stop_playback();
                 self.show_image_page();
                 self.viewer.load(item.path.clone());
-                if let Some(next_image) = self.next_item_path() {
-                    self.viewer.prefetch(next_image);
+                if prefetch {
+                    if let Some(next_image) = self.next_item_path() {
+                        self.viewer.prefetch(next_image);
+                    }
                 }
             }
             MediaKind::Audio | MediaKind::Video => self.open_playback_item(&item),
@@ -1207,6 +1233,39 @@ impl AppController {
         (item.kind == MediaKind::Image).then(|| item.path.clone())
     }
 
+    fn show_navigation_target(self: &Rc<Self>, item: MediaItem) {
+        self.cancel_pending_playback();
+        let now = Instant::now();
+        let rapid = self
+            .last_step
+            .replace(Some(now))
+            .is_some_and(|previous| now.duration_since(previous) < RAPID_STEP);
+
+        if !rapid || item.kind == MediaKind::Image || !cfg!(feature = "playback") {
+            self.display_item(item, !rapid);
+            return;
+        }
+
+        // Move selection immediately, but avoid creating a pipeline for
+        // every intermediate audio/video item during a burst of clicks.
+        self.close_image_editor();
+        self.close_trim_panel();
+        self.stop_playback();
+        self.show_image_page();
+        self.viewer.show_message("…");
+        self.update_window_title();
+        let weak = Rc::downgrade(self);
+        let source = gtk::glib::timeout_add_local_once(PLAYBACK_SETTLE, move || {
+            if let Some(controller) = weak.upgrade() {
+                controller.pending_playback.take();
+                controller.open_playback_item(&item);
+                controller.update_navigation_buttons();
+            }
+        });
+        *self.pending_playback.borrow_mut() = Some(source);
+        self.update_navigation_buttons();
+    }
+
     fn navigate_previous(self: &Rc<Self>) {
         let can_previous = self
             .library
@@ -1219,7 +1278,7 @@ impl AppController {
         self.confirm_before_media_switch(|controller| controller.navigate_previous_now());
     }
 
-    fn navigate_previous_now(&self) {
+    fn navigate_previous_now(self: &Rc<Self>) {
         let item = {
             let mut library = self.library.borrow_mut();
             library
@@ -1227,7 +1286,7 @@ impl AppController {
                 .and_then(|library| library.previous_item().cloned())
         };
         if let Some(item) = item {
-            self.show_item(item);
+            self.show_navigation_target(item);
         }
     }
 
@@ -1243,7 +1302,7 @@ impl AppController {
         self.confirm_before_media_switch(|controller| controller.navigate_next_now());
     }
 
-    fn navigate_next_now(&self) {
+    fn navigate_next_now(self: &Rc<Self>) {
         let item = {
             let mut library = self.library.borrow_mut();
             library
@@ -1251,7 +1310,7 @@ impl AppController {
                 .and_then(|library| library.next_item().cloned())
         };
         if let Some(item) = item {
-            self.show_item(item);
+            self.show_navigation_target(item);
         }
     }
 
@@ -1302,7 +1361,9 @@ impl AppController {
             ),
             None => (false, "Open a media file to edit"),
         };
-        self.toolbar.edit.set_sensitive(can_edit);
+        self.toolbar
+            .edit
+            .set_sensitive(can_edit && self.pending_playback.borrow().is_none());
         self.toolbar.edit.set_tooltip_text(Some(edit_tooltip));
     }
 

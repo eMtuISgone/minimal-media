@@ -46,3 +46,16 @@ Drawing, cropping, rotating and redoing an edit advance the current rendering
 by one operation. Geometry reads the current surface and creates a new one.
 Undo still replays the history, releasing the previous rendering first.
 A failed rebuild cannot leave stale pixels available for saving.
+
+## Rapid mixed-media navigation
+
+Every step updates the selection immediately. Steps less than 350 ms apart
+skip speculative image decoding. For such steps into audio or video, a single
+160 ms timer starts playback only if the selection survives. Opening a file
+directly and isolated navigation steps start immediately.
+
+On Linux/glibc the executable sets a 512 KiB mmap threshold before GTK starts,
+unless explicit allocator tuning is present. This process-wide choice keeps
+large allocations eligible for separate mappings after repeated video teardown.
+It can increase mapping overhead. It is not a hard RSS limit. Other platforms
+use their normal allocator behavior.
