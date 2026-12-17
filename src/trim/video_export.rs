@@ -23,11 +23,12 @@ use tracing::{debug, info};
 use super::export::{
     apply_tags_to_tail, compute_export_progress, handle_bus_message, install_trim_range_probe,
     resolve_factory, BusOutcome, ExportRequest, FormatExportCapabilities, ModeAvailability,
-    PipelineGuard, TempFileGuard, BUS_POLL_MS,
+    PipelineGuard, BUS_POLL_MS,
 };
 use super::model::{
     commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode,
 };
+use crate::atomic_output::TempFileGuard;
 
 #[derive(Debug, Clone, Copy)]
 struct VideoAccurateSpec {
@@ -194,7 +195,7 @@ pub fn export_video_sync(
     }
 
     let temp_path = temporary_export_path(&request.destination)?;
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
 
     info!(
         source = %request.source.display(),

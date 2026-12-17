@@ -25,6 +25,7 @@ use super::model::{
     commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode, TrimRange,
 };
 use super::video_export::export_video_sync;
+use crate::atomic_output::TempFileGuard;
 
 pub(crate) const BUS_POLL_MS: u64 = 25;
 
@@ -352,32 +353,6 @@ impl Drop for PipelineGuard {
     }
 }
 
-/// Deletes the temporary output file automatically on error or cancellation.
-pub(crate) struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            if let Err(error) = fs::remove_file(&self.path) {
-                warn!(path = %self.path.display(), %error, "Could not remove temporary export file");
-            }
-        }
-    }
-}
-
 struct PendingAudioPad {
     pad: gst::Pad,
     probe_id: gst::PadProbeId,
@@ -418,7 +393,7 @@ pub fn export_audio_sync(
     };
 
     let temp_path = temporary_export_path(&request.destination)?;
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
 
     info!(
         source = %request.source.display(),

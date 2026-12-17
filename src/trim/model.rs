@@ -1,14 +1,10 @@
 //! Shared trim range model and safe output-path helpers for audio and video.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Minimum allowed span between start and end markers (100 ms).
 pub const MIN_SELECTION_NS: u64 = 100_000_000;
-
-static NEXT_TEMP_EXPORT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Export strategy for trimming media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,19 +136,7 @@ pub fn validate_export_extension(source: &Path, destination: &Path) -> Result<()
 /// Returns a unique temporary file path in the same directory as `destination`
 /// so the final rename is atomic on the same filesystem.
 pub fn temporary_export_path(destination: &Path) -> Result<PathBuf, String> {
-    let file_name = destination
-        .file_name()
-        .ok_or_else(|| "Destination path does not contain a filename.".to_string())?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let id = NEXT_TEMP_EXPORT_ID.fetch_add(1, Ordering::Relaxed);
-
-    let mut temp_name = OsString::from(".");
-    temp_name.push(file_name);
-    temp_name.push(format!(".mm-tmp-{}-{id}", std::process::id()));
-    Ok(parent.join(temp_name))
+    crate::atomic_output::temporary_path(destination)
 }
 
 /// Atomically moves a completed temporary export into `destination`.
@@ -164,11 +148,7 @@ pub fn commit_temporary_export(
     destination: &Path,
     allow_overwrite: bool,
 ) -> Result<(), String> {
-    if !allow_overwrite && fs::symlink_metadata(destination).is_ok() {
-        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
-    }
-    fs::rename(temp_path, destination)
-        .map_err(|error| format!("Could not move trimmed file into place: {error}"))
+    crate::atomic_output::commit(temp_path, destination, allow_overwrite)
 }
 
 /// Formats a nanosecond timestamp as `m:ss.d` (or `h:mm:ss.d` for >= 1 hour).

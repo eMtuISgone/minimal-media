@@ -59,3 +59,12 @@ unless explicit allocator tuning is present. This process-wide choice keeps
 large allocations eligible for separate mappings after repeated video teardown.
 It can increase mapping overhead. It is not a hard RSS limit. Other platforms
 use their normal allocator behavior.
+
+## Shared output publication
+
+Image saves and trim exports reserve a sibling temporary file exclusively.
+A shared guard removes incomplete output. A sync failure aborts publication.
+Confirmed replacements use rename. New files use renameat2 with RENAME_NOREPLACE
+on GNU/Linux. On other targets, publication requires filesystem hard-link support
+and fails safely if unavailable. This avoids silently replacing a destination
+created by another writer after the save dialog opened.

@@ -31,6 +31,7 @@
 - **Lossless & Accurate Media Trimming (`trim`):**
   - Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.
   - **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
+  - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
 - **Native Desktop Integration:**
   - Ships with a `256x256` scalable SVG icon, Wayland `app_id` (`app.minimalmedia.viewer`), `.desktop` entry, and one-command default MIME registration.
 

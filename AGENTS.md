@@ -85,6 +85,7 @@ Notes:
 
 ```text
 src/memory.rs                         Linux/glibc process allocator tuning before GTK startup
+src/atomic_output.rs                  shared temporary output, sync and no-overwrite publication
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController

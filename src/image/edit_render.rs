@@ -8,17 +8,18 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gtk::cairo::{Context, Format, ImageSurface, LineCap, LineJoin};
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk::pango::{self, FontDescription, Weight};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::edit_model::{
     commit_temporary_save, temporary_save_path, EditColor, EditOp, MIN_IMAGE_DIMENSION,
 };
 use super::viewer::to_cairo_pixels;
+use crate::atomic_output::TempFileGuard;
 
 /// A writable image format reported by the system's GdkPixbuf registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,7 +505,7 @@ pub fn save_surface_atomic(
     );
 
     let temp_path = temporary_save_path(destination)?;
-    let mut temp_guard = TempSaveGuard::new(temp_path.clone());
+    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
 
     let options: &[(&str, &str)] = if format.format_name == "jpeg" {
         &[("quality", "92")]
@@ -515,12 +516,6 @@ pub fn save_surface_atomic(
     pixbuf
         .savev(&temp_path, &format.format_name, options)
         .map_err(|error| format!("Could not save image as {}: {error}", format.format_name))?;
-
-    if let Ok(file) = fs::File::open(&temp_path) {
-        if let Err(error) = file.sync_all() {
-            warn!(path = %temp_path.display(), %error, "Could not fsync temporary edited image");
-        }
-    }
 
     commit_temporary_save(&temp_path, destination, allow_overwrite)?;
     temp_guard.disarm();
@@ -641,31 +636,6 @@ fn clone_surface(source: &ImageSurface) -> Result<ImageSurface, String> {
     cr.paint()
         .map_err(|error| format!("Could not copy source surface: {error}"))?;
     Ok(copy)
-}
-
-struct TempSaveGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempSaveGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempSaveGuard {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            if let Err(error) = fs::remove_file(&self.path) {
-                warn!(path = %self.path.display(), %error, "Could not remove temporary edited image");
-            }
-        }
-    }
 }
 
 #[cfg(test)]
