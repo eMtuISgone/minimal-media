@@ -18,3 +18,14 @@ Only prefetch while viewing images. On entry to audio or video, release the
 displayed image and cache, clear pending requests and invalidate late results.
 An active decoder can finish in the background. Returning to an image after
 playback can require another decode. The cache budget does not limit total RSS.
+
+## Large folders and rapid image navigation
+
+Filter and sort directory entry names before joining the parent path. Use the
+same natural ordering and exact filename tie-break for binary selection.
+
+A new navigation generation invalidates previous work even on cache hits.
+Check after raster loading and before pixel conversion. An in-flight GdkPixbuf
+call still finishes. If a superseded decode has a foreground replacement,
+the worker waits up to 55 ms once to combine key repeats. The wait releases
+the queue lock and does not run on GTK's main thread. Ordinary opens bypass it.

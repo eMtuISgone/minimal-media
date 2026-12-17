@@ -61,9 +61,7 @@ impl MediaLibrary {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let selected_path = directory.join(file_name);
-
-        Self::scan_directory_with_current(directory, Some(&selected_path))
+        Self::scan_directory_with_current(directory, Some(file_name))
     }
 
     /// Scans only the immediate children of `directory`.
@@ -77,9 +75,9 @@ impl MediaLibrary {
 
     fn scan_directory_with_current(
         directory: &Path,
-        selected_path: Option<&Path>,
+        selected_name: Option<&OsStr>,
     ) -> io::Result<Self> {
-        let mut items = Vec::new();
+        let mut entries = Vec::new();
 
         for entry_result in fs::read_dir(directory)? {
             let Ok(entry) = entry_result else {
@@ -89,23 +87,32 @@ impl MediaLibrary {
             // Reject unrelated names before asking the filesystem for type
             // information. file_type does not follow symlinks and can often
             // use the directory entry directly, without a separate stat.
-            let path = entry.path();
-            let Some(kind) = detect_media_kind(&path) else {
+            let name = entry.file_name();
+            let Some(kind) = detect_media_kind(Path::new(&name)) else {
                 continue;
             };
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
 
-            items.push(MediaItem { path, kind });
+            entries.push((name, kind));
         }
 
-        items.sort_by(compare_media_items);
-        let current_index = selected_path.and_then(|selected| {
-            items
-                .iter()
-                .position(|item| item.path.as_path() == selected)
+        // Each name is unique within this directory. Sort just the names to
+        // avoid walking the same parent path on every comparison.
+        entries.sort_unstable_by(|a, b| compare_names(&a.0, &b.0));
+        let current_index = selected_name.and_then(|selected| {
+            entries
+                .binary_search_by(|(name, _)| compare_names(name, selected))
+                .ok()
         });
+        let items = entries
+            .into_iter()
+            .map(|(name, kind)| MediaItem {
+                path: directory.join(name),
+                kind,
+            })
+            .collect();
 
         Ok(Self {
             directory: directory.to_path_buf(),
@@ -118,9 +125,8 @@ impl MediaLibrary {
     /// Re-scans the original directory, preserving the current path when it
     /// still exists. No filesystem watcher or background task is used.
     pub fn refresh(&mut self) -> io::Result<()> {
-        let selected_path = self.current().map(|item| item.path.clone());
-        let mut refreshed =
-            Self::scan_directory_with_current(&self.directory, selected_path.as_deref())?;
+        let selected_name = self.current().and_then(|item| item.path.file_name());
+        let mut refreshed = Self::scan_directory_with_current(&self.directory, selected_name)?;
         refreshed.looping = self.looping;
         *self = refreshed;
         Ok(())
@@ -278,10 +284,7 @@ pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
     }
 }
 
-fn compare_media_items(left: &MediaItem, right: &MediaItem) -> Ordering {
-    let left_name = left.path.file_name().unwrap_or(OsStr::new(""));
-    let right_name = right.path.file_name().unwrap_or(OsStr::new(""));
-
+fn compare_names(left_name: &OsStr, right_name: &OsStr) -> Ordering {
     natural_cmp(&left_name.to_string_lossy(), &right_name.to_string_lossy())
         // Keep ordering deterministic when names differ only by ASCII case,
         // or when distinct non-UTF-8 names have the same lossy representation.
@@ -737,6 +740,20 @@ mod tests {
         assert!(library.previous_item().is_none());
         assert!(library.next_item().is_none());
         assert_eq!(library.current_index(), Some(0));
+    }
+
+    #[test]
+    fn binary_search_selects_exact_name_in_natural_order() {
+        let directory = TestDirectory::new();
+        let names = ["a10.jpg", "a2.jpg", "a02.jpg", "a1.jpg", "a11.jpg"];
+        for name in names {
+            directory.add_file(name, b"");
+        }
+        for name in names {
+            let library = MediaLibrary::from_file(directory.path().join(name)).expect("open");
+            let selected = library.current().expect("selected item");
+            assert_eq!(selected.path.file_name().expect("name"), name);
+        }
     }
 
     #[test]

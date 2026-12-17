@@ -28,6 +28,7 @@ const MAX_PREVIEW_BYTES: usize = PREVIEW_MAX_WIDTH as usize * PREVIEW_MAX_HEIGHT
 const MIN_ZOOM_FLOOR: f64 = 0.01;
 const MAX_ZOOM: f64 = 16.0;
 const FULL_RESOLUTION_ZOOM_THRESHOLD: f64 = 1.05;
+const INTERRUPTED_DECODE_DELAY: Duration = Duration::from_millis(55);
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 struct DecodeRequest {
@@ -94,6 +95,7 @@ fn reserve_preview(cache: &mut VecDeque<CachedImage>, budget: usize, incoming: u
 struct WorkerQueue {
     foreground: Option<DecodeRequest>,
     prefetch: Option<DecodeRequest>,
+    generation: u64,
     active: bool,
     closed: bool,
 }
@@ -107,7 +109,12 @@ impl WorkerQueue {
         }
     }
 
-    fn clear_pending(&mut self) {
+    fn cancelled(&self, generation: u64) -> bool {
+        self.closed || self.generation != generation
+    }
+
+    fn clear_pending(&mut self, generation: u64) {
+        self.generation = generation;
         self.foreground = None;
         self.prefetch = None;
     }
@@ -564,7 +571,7 @@ impl ImageViewerInner {
 
     fn clear_pending_decodes(&self) {
         if let Ok(mut queue) = self.worker_queue.0.lock() {
-            queue.clear_pending();
+            queue.clear_pending(self.generation.get());
         }
     }
 
@@ -611,9 +618,8 @@ impl ImageViewerInner {
             .map(|queue| queue.is_busy())
             .unwrap_or(false);
         if !busy {
-            // Re-drain after observing `active == false`: the worker always sends
-            // its response before clearing `active`, so this guarantees no final
-            // response is left unread when the poll timer stops.
+            // The worker sends under the queue lock. Re-drain after observing
+            // idle so a final response cannot race the poll timer stopping.
             let _ = self.drain_available_responses();
         }
         busy
@@ -719,7 +725,7 @@ impl Drop for ImageViewerInner {
         }
         if let Ok(mut queue) = self.worker_queue.0.lock() {
             queue.closed = true;
-            queue.clear_pending();
+            queue.clear_pending(self.generation.get());
             self.worker_queue.1.notify_one();
         }
     }
@@ -872,22 +878,38 @@ fn decode_worker(
             request
         };
 
-        let result = decode_image(&request);
-        let send_ok = response_tx
-            .send(DecodeResponse {
+        // GdkPixbuf calls are synchronous. Check between expensive stages
+        // without holding the queue lock during file I/O or pixel processing.
+        let cancelled = || {
+            lock.lock()
+                .map_or(true, |queue| queue.cancelled(request.generation))
+        };
+        let result = decode_image(&request, cancelled).transpose();
+        let Ok(mut queue) = lock.lock() else {
+            break;
+        };
+        queue.active = false;
+        if queue.cancelled(request.generation) {
+            // After an interrupted load, coalesce key repeats before opening
+            // another file. The deadline is fixed so holding a key cannot
+            // postpone decoding indefinitely. Normal loads never wait.
+            if queue.foreground.is_some() {
+                let _ = condvar.wait_timeout_while(queue, INTERRUPTED_DECODE_DELAY, |q| {
+                    !q.closed && q.foreground.is_some()
+                });
+            }
+            continue;
+        }
+        if let Some(result) = result {
+            let response = DecodeResponse {
                 path: request.path,
                 generation: request.generation,
                 is_prefetch: request.is_prefetch,
                 result,
-            })
-            .is_ok();
-
-        if let Ok(mut queue) = lock.lock() {
-            queue.active = false;
-        }
-
-        if !send_ok {
-            break;
+            };
+            if response_tx.send(response).is_err() {
+                break;
+            }
         }
     }
 }
@@ -898,40 +920,49 @@ fn is_svg_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
 }
 
-fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
-    let (target_pixbuf, original_width, original_height, is_full_res) = if is_svg_path(&request.path)
-    {
-        // Rasterize SVG vectors crisply at up to preview bounds via librsvg.
-        let (max_w, max_h) = request
-            .max_size
-            .unwrap_or((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT));
-        let pixbuf = Pixbuf::from_file_at_scale(&request.path, max_w, max_h, true)
-            .map_err(|error| error.to_string())?;
-        let w = pixbuf.width().max(1);
-        let h = pixbuf.height().max(1);
-        (pixbuf, w, h, true)
-    } else {
-        let pixbuf = Pixbuf::from_file(&request.path).map_err(|error| error.to_string())?;
-        let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
-        let original_width = oriented.width().max(1);
-        let original_height = oriented.height().max(1);
-
-        let (target, is_full) = match request.max_size {
-            Some((max_w, max_h)) if original_width > max_w || original_height > max_h => {
-                let scale = (f64::from(max_w) / f64::from(original_width))
-                    .min(f64::from(max_h) / f64::from(original_height));
-                let scaled_w = ((f64::from(original_width) * scale).round() as i32).max(1);
-                let scaled_h = ((f64::from(original_height) * scale).round() as i32).max(1);
-                let scaled = oriented
-                    .scale_simple(scaled_w, scaled_h, InterpType::Bilinear)
-                    .ok_or_else(|| "Could not scale image preview.".to_string())?;
-                (scaled, false)
+fn decode_image(
+    request: &DecodeRequest,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<RawImage>, String> {
+    let (target_pixbuf, original_width, original_height, is_full_res) =
+        if is_svg_path(&request.path) {
+            // Rasterize SVG vectors crisply at up to preview bounds via librsvg.
+            let (max_w, max_h) = request
+                .max_size
+                .unwrap_or((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT));
+            let pixbuf = Pixbuf::from_file_at_scale(&request.path, max_w, max_h, true)
+                .map_err(|error| error.to_string())?;
+            let w = pixbuf.width().max(1);
+            let h = pixbuf.height().max(1);
+            (pixbuf, w, h, true)
+        } else {
+            let pixbuf = Pixbuf::from_file(&request.path).map_err(|error| error.to_string())?;
+            if cancelled() {
+                return Ok(None);
             }
-            _ => (oriented, true),
-        };
-        (target, original_width, original_height, is_full)
-    };
+            let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+            let original_width = oriented.width().max(1);
+            let original_height = oriented.height().max(1);
 
+            let (target, is_full) = match request.max_size {
+                Some((max_w, max_h)) if original_width > max_w || original_height > max_h => {
+                    let scale = (f64::from(max_w) / f64::from(original_width))
+                        .min(f64::from(max_h) / f64::from(original_height));
+                    let scaled_w = ((f64::from(original_width) * scale).round() as i32).max(1);
+                    let scaled_h = ((f64::from(original_height) * scale).round() as i32).max(1);
+                    let scaled = oriented
+                        .scale_simple(scaled_w, scaled_h, InterpType::Bilinear)
+                        .ok_or_else(|| "Could not scale image preview.".to_string())?;
+                    (scaled, false)
+                }
+                _ => (oriented, true),
+            };
+            (target, original_width, original_height, is_full)
+        };
+
+    if cancelled() {
+        return Ok(None);
+    }
     let width = target_pixbuf.width();
     let height = target_pixbuf.height();
     let has_alpha = target_pixbuf.has_alpha();
@@ -942,10 +973,17 @@ fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
         // slice or reference is retained, and no Pixbuf method is called while
         // the returned slice is alive. The conversion reads without mutating it.
         let src_pixels = unsafe { target_pixbuf.pixels() };
-        to_cairo_pixels(src_pixels, width, height, source_stride, channels, has_alpha)?
+        to_cairo_pixels(
+            src_pixels,
+            width,
+            height,
+            source_stride,
+            channels,
+            has_alpha,
+        )?
     };
 
-    Ok(RawImage {
+    Ok(Some(RawImage {
         path: request.path.clone(),
         width,
         height,
@@ -954,7 +992,7 @@ fn decode_image(request: &DecodeRequest) -> Result<RawImage, String> {
         original_width,
         original_height,
         is_full_res,
-    })
+    }))
 }
 
 pub(crate) fn to_cairo_pixels(
@@ -1001,24 +1039,26 @@ pub(crate) fn to_cairo_pixels(
         .map_err(|_| "Not enough memory for the decoded image.".to_string())?;
     destination.resize(destination_len, 0u8);
 
-    let use_alpha = has_alpha && channels == 4;
     for y in 0..height {
         let src_row = &source[y * source_stride..y * source_stride + source_row_bytes];
         let dst_row = &mut destination[y * destination_stride..(y + 1) * destination_stride];
-        for x in 0..width {
-            let src = &src_row[x * channels..x * channels + channels];
-            let dst = &mut dst_row[x * 4..x * 4 + 4];
-            if use_alpha {
-                let alpha = src[3];
-                dst[0] = premultiply_channel(src[2], alpha);
-                dst[1] = premultiply_channel(src[1], alpha);
-                dst[2] = premultiply_channel(src[0], alpha);
-                dst[3] = alpha;
-            } else {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
+        let output = dst_row.as_chunks_mut::<4>().0;
+        if channels == 3 {
+            for (&[r, g, b], dst) in src_row.as_chunks::<3>().0.iter().zip(output) {
+                *dst = [b, g, r, 255];
+            }
+        } else {
+            for (&[r, g, b, a], dst) in src_row.as_chunks::<4>().0.iter().zip(output) {
+                *dst = if has_alpha {
+                    [
+                        premultiply_channel(b, a),
+                        premultiply_channel(g, a),
+                        premultiply_channel(r, a),
+                        a,
+                    ]
+                } else {
+                    [b, g, r, 255]
+                };
             }
         }
     }
@@ -1234,6 +1274,34 @@ mod tests {
         let second_popped = queue.pop_next().expect("prefetch request second");
         assert_eq!(second_popped.path, PathBuf::from("prefetch1.png"));
         assert!(queue.pop_next().is_none());
+    }
+
+    #[test]
+    fn navigation_cancels_active_decode_even_on_a_cache_hit() {
+        let mut queue = WorkerQueue::default();
+        assert!(!queue.cancelled(0));
+        queue.clear_pending(1);
+        assert!(queue.cancelled(0));
+        assert!(!queue.cancelled(1));
+        queue.closed = true;
+        assert!(queue.cancelled(1));
+    }
+
+    #[test]
+    fn converts_multicolor_rows_with_padding_and_optional_alpha() {
+        let src = [
+            1, 2, 3, 0, 4, 5, 6, 255, 9, 9, 9, 9, 7, 8, 9, 128, 10, 11, 12, 255,
+        ];
+        let (pixels, _) = to_cairo_pixels(&src, 2, 2, 12, 4, true).expect("rgba");
+        assert_eq!(
+            pixels,
+            [0, 0, 0, 0, 6, 5, 4, 255, 5, 4, 4, 128, 12, 11, 10, 255]
+        );
+        let (opaque, _) = to_cairo_pixels(&src, 2, 2, 12, 4, false).expect("opaque");
+        assert_eq!(
+            opaque,
+            [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]
+        );
     }
 
     #[test]
