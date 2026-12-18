@@ -68,3 +68,19 @@ Confirmed replacements use rename. New files use renameat2 with RENAME_NOREPLACE
 on GNU/Linux. On other targets, publication requires filesystem hard-link support
 and fails safely if unavailable. This avoids silently replacing a destination
 created by another writer after the save dialog opened.
+
+## Large JPEG previews and image saves
+
+For JPEG previews at or above 12 million pixels, request a reduced decode
+bounded by the longer preview edge before applying EXIF orientation. This
+trades some preview sharpness for lower peak memory. Keep the oriented
+original dimensions for zoom. If scaled loading fails, use the usual full
+decode. Full zoom and the editor always use the original.
+
+Keep Cairo surfaces on the GTK thread. Capture the rendered revision into a
+single RGB or RGBA buffer in strips, yielding to GTK between batches. Pause
+edits during capture and prevent concurrent saves, closing and media switches
+until publication finishes. A GIO worker owns the buffer, encodes and commits
+the file. Only the captured revision becomes clean on success. Insert the
+saved path directly into the current sorted library to avoid a synchronous
+rescan. Unrelated external folder changes appear on the next scan.

@@ -263,6 +263,10 @@ impl AppController {
         let weak = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
             if let Some(controller) = weak.upgrade() {
+                #[cfg(feature = "image-edit")]
+                if controller.image_editor.is_saving() {
+                    return gtk::glib::Propagation::Stop;
+                }
                 controller.cancel_open();
             }
             gtk::glib::Propagation::Proceed
@@ -477,6 +481,9 @@ impl AppController {
 
             #[cfg(feature = "image-edit")]
             if controller.is_image_editor_open() {
+                if !controller.image_editor.widget().is_sensitive() {
+                    return gtk::glib::Propagation::Stop;
+                }
                 if control_pressed {
                     if let Some(ch) = key.to_unicode() {
                         if ch.eq_ignore_ascii_case(&'c') {
@@ -845,11 +852,9 @@ impl AppController {
         let reload_path = {
             let mut lib_ref = self.library.borrow_mut();
             if let Some(lib) = lib_ref.as_mut() {
-                if let Err(error) = lib.refresh() {
-                    warn!(%error, "Could not refresh media library after saving edited image");
-                }
+                lib.include_saved_image(saved_path);
                 lib.current()
-                    .filter(|item| paths_match(&item.path, saved_path))
+                    .filter(|item| item.path == saved_path)
                     .map(|item| item.path.clone())
             } else {
                 None
@@ -927,6 +932,10 @@ impl AppController {
         self: &Rc<Self>,
         on_confirmed: impl Fn(&Rc<Self>) + 'static,
     ) {
+        #[cfg(feature = "image-edit")]
+        if self.image_editor.is_saving() {
+            return;
+        }
         #[cfg(feature = "image-edit")]
         if self.is_image_editor_open() && self.image_editor.is_dirty() {
             let alert = gtk::AlertDialog::builder()
@@ -1124,10 +1133,18 @@ impl AppController {
     }
 
     fn show_unsupported_location(&self) {
+        #[cfg(feature = "image-edit")]
+        if self.image_editor.is_saving() {
+            return;
+        }
         self.clear_media("Only local files are supported by this version of Minimal Media.");
     }
 
     fn open_path(self: &Rc<Self>, path: PathBuf) {
+        #[cfg(feature = "image-edit")]
+        if self.image_editor.is_saving() {
+            return;
+        }
         info!(path = %path.display(), "Opening media file");
         self.clear_media("Opening media…");
         let pending = gio::Cancellable::new();
@@ -1547,7 +1564,7 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
     }
 }
 
-#[cfg(any(feature = "trim", feature = "image-edit"))]
+#[cfg(feature = "trim")]
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;

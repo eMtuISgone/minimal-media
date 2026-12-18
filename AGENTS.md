@@ -92,8 +92,11 @@ src/app.rs                            GTK application, compact header bar, Cairo
 src/library.rs                        MediaKind, MediaItem, MediaLibrary: scan, natural sort, looping navigation, removal
 src/image/mod.rs                      image module exports (`ImageViewer`, feature-gated editor modules)
 src/image/viewer.rs                   ImageViewer: coalescing decode worker, SVG scaling, cache, zoom/pan/rotate, clipboard copy
+src/image/viewer/decode.rs            Preview and full-resolution decoding, EXIF orientation
+src/image/pixels.rs                   Shared Cairo, clipboard and encoder pixel conversions
 src/image/edit_model.rs               EditOp, EditDocument (revision-tracked Undo/Redo/Reset/Save), CropRect, EditColor (RGB/HSL/HSV/HEX)
-src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler, GdkPixbuf atomic saver
+src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler
+src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
 src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
@@ -149,9 +152,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 
 - `viewer.rs`: One named worker thread (`image-decode-worker`) with a
   coalescing `WorkerQueue` (1 foreground slot + 1 prefetch slot). Raster images
-  decode via `Pixbuf::from_file` + EXIF orientation and scale down to
-  `2560×1440` with `InterpType::Bilinear` (intentional maintainer preference
-  for crisp landscape fit scaling); full resolution loads at `1.05x` zoom. SVGs
+  use EXIF orientation and bilinear scaling to fit `2560×1440`. JPEG previews
+  at 12 MP and above request a reduced decode first to limit peak memory.
+  Full resolution loads at `1.05x` zoom and in the editor. SVGs
   rasterize via `Pixbuf::from_file_at_scale` up to preview bounds. Cache holds
   up to 3 preview surfaces within a 32 MiB pixel budget. Reserve space before
   prefetching during image navigation. Release the current image and previews
@@ -177,7 +180,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
     `original_edited.ext` (`.png` fallback for read-only formats like WebP),
     `fsync`s a sibling temp file, and atomically renames after overwrite
-    confirmation.
+    confirmation. Prepare one output buffer in strips on the GTK thread.
+    Encode and publish on a worker, marking only the captured revision saved.
+    Insert the saved image into the active folder in natural order.
 
 ### Playback (`src/playback/`)
 
@@ -250,8 +255,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Extension-only media detection; natural mixed-media sort.
 - Automatic GStreamer decoder selection stays default; software decode is an
   env-var fallback.
-- Full-file decode before `2560×1440` preview downscale in
-  `src/image/viewer.rs` is an intentional maintainer preference.
+- Prefer full decode before bilinear preview downscaling for small JPEGs
+  and other raster formats. For JPEGs of 12 MP or more, prioritize lower
+  preview memory use even if sharpness differs slightly.
 - No `F`/`F11` fullscreen shortcut (Sway `Mod+F` and the Fullscreen button
   handle fullscreen).
 - Dark-to-bright video pixelation reproduced identically in mpv comes from the

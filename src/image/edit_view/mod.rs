@@ -121,6 +121,7 @@ pub(super) struct ImageEditorInner {
     reset_button: Button,
     fullscreen_button: Button,
     save_button: Button,
+    saving: Cell<bool>,
     stroke_value_label: Label,
     font_value_label: Label,
     draw_tool_buttons: Vec<(ToggleButton, DrawTool)>,
@@ -381,6 +382,7 @@ impl ImageEditor {
             reset_button,
             fullscreen_button,
             save_button,
+            saving: Cell::new(false),
             stroke_value_label,
             font_value_label,
             draw_tool_buttons,
@@ -424,6 +426,10 @@ impl ImageEditor {
 
     pub fn widget(&self) -> &gtk::Box {
         &self.inner.root
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.inner.saving.get()
     }
 
     pub fn set_on_saved(&self, callback: impl Fn(&Path) + 'static) {
@@ -954,8 +960,9 @@ impl ImageEditorInner {
         self.undo_button.set_sensitive(can_undo);
         self.redo_button.set_sensitive(can_redo);
         self.reset_button.set_sensitive(has_edits);
-        self.save_button
-            .set_sensitive(dims.is_some() && self.rendered_surface.borrow().is_some());
+        self.save_button.set_sensitive(
+            !self.saving.get() && dims.is_some() && self.rendered_surface.borrow().is_some(),
+        );
 
         let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
         self.crop_pill.set_visible(has_crop);

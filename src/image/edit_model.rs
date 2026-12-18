@@ -322,7 +322,7 @@ impl EditDocument {
         &self.ops
     }
 
-    fn current_revision(&self) -> u64 {
+    pub(super) fn current_revision(&self) -> u64 {
         self.op_revisions.last().copied().unwrap_or(0)
     }
 
@@ -340,7 +340,11 @@ impl EditDocument {
     /// Records the current edit revision as saved so closing does not prompt
     /// about unsaved changes unless further edits are made.
     pub fn mark_saved(&mut self) {
-        self.saved_revision = self.current_revision();
+        self.mark_revision_saved(self.current_revision());
+    }
+
+    pub(super) fn mark_revision_saved(&mut self, revision: u64) {
+        self.saved_revision = revision;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -618,6 +622,20 @@ mod tests {
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn asynchronous_save_marks_only_the_snapshot_revision() {
+        let mut doc = EditDocument::new(640, 480);
+        doc.push(EditOp::Rotate90Cw);
+        let snapshot = doc.current_revision();
+        doc.push(EditOp::Rotate90Cw);
+        doc.mark_revision_saved(snapshot);
+        assert!(doc.is_dirty());
+        assert!(doc.undo());
+        assert!(!doc.is_dirty());
+        assert!(doc.redo());
+        assert!(doc.is_dirty());
     }
 
     #[test]

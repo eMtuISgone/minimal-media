@@ -136,6 +136,36 @@ impl MediaLibrary {
         })
     }
 
+    /// Insert a newly published, canonical path without rescanning the folder.
+    #[cfg(feature = "image-edit")]
+    pub(crate) fn include_saved_image(&mut self, path: &Path) {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        if path.parent() != Some(&self.directory)
+            || detect_media_kind(path) != Some(MediaKind::Image)
+        {
+            return;
+        }
+        let Err(index) = self.items.binary_search_by(|item| {
+            compare_names(item.path.file_name().unwrap_or_default(), name)
+        }) else {
+            return;
+        };
+        self.items.insert(
+            index,
+            MediaItem {
+                path: path.to_owned(),
+                kind: MediaKind::Image,
+            },
+        );
+        if let Some(current) = &mut self.current_index {
+            if *current >= index {
+                *current += 1;
+            }
+        }
+    }
+
     /// Re-scans the original directory, preserving the current path when it
     /// still exists. No filesystem watcher or background task is used.
     pub fn refresh(&mut self) -> io::Result<()> {
@@ -623,6 +653,21 @@ mod tests {
             Some(std::ffi::OsStr::new("track1.mp3"))
         );
         assert!(library.is_first());
+    }
+
+    #[test]
+    #[cfg(feature = "image-edit")]
+    fn saved_images_keep_natural_order_and_current_selection() {
+        let dir = TestDirectory::new();
+        let selected = dir.add_file("pic10.jpg", b"");
+        let mut library = MediaLibrary::from_file(&selected).unwrap();
+        let saved = dir.add_file("pic2.jpg", b"").canonicalize().unwrap();
+        library.include_saved_image(&saved);
+        library.include_saved_image(&saved);
+        library.include_saved_image(&TestDirectory::new().add_file("other.jpg", b""));
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.current_index(), Some(1));
+        assert_eq!(library.previous_item().unwrap().path, saved);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod edit_model;
 pub mod edit_render;
 #[cfg(feature = "image-edit")]
 pub mod edit_view;
+mod pixels;
 mod viewer;
 
 #[cfg(feature = "image-edit")]

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -13,8 +14,9 @@ use tracing::{info, warn};
 use super::ImageEditorInner;
 use crate::image::edit_model::{default_edited_output_path, EditDocument};
 use crate::image::edit_render::{
-    preferred_fallback_extension, resolve_writable_format, save_surface_atomic,
+    output::encode, preferred_fallback_extension, resolve_writable_format, WritableImageFormat,
 };
+use crate::image::pixels::PackedPixels;
 use crate::image::viewer::copy_surface_to_clipboard;
 
 impl ImageEditorInner {
@@ -40,6 +42,9 @@ impl ImageEditorInner {
     }
 
     pub(super) fn open_save_dialog(self: &Rc<Self>) {
+        if self.saving.get() {
+            return;
+        }
         let Some(source) = self.source_path.borrow().clone() else {
             return;
         };
@@ -85,10 +90,13 @@ impl ImageEditorInner {
     }
 
     fn confirm_and_save(self: &Rc<Self>, destination: PathBuf) {
-        if let Err(error) = resolve_writable_format(&destination) {
-            self.status_label.set_text(&error);
-            return;
-        }
+        let format = match resolve_writable_format(&destination) {
+            Ok(format) => format,
+            Err(error) => {
+                self.status_label.set_text(&error);
+                return;
+            }
+        };
 
         if fs::symlink_metadata(&destination).is_ok() {
             let file_name = destination
@@ -117,36 +125,85 @@ impl ImageEditorInner {
                 move |choice| {
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.perform_save(destination, true);
+                            inner.perform_save(destination, format, true);
                         }
                     }
                 },
             );
         } else {
-            self.perform_save(destination, false);
+            self.perform_save(destination, format, false);
         }
     }
 
-    fn perform_save(&self, destination: PathBuf, allow_overwrite: bool) {
-        let save_result = {
-            let mut surface_ref = self.rendered_surface.borrow_mut();
-            match surface_ref.as_mut() {
-                Some(surface) => save_surface_atomic(surface, &destination, allow_overwrite),
-                None => Err("No image is loaded to save.".to_string()),
-            }
+    fn perform_save(
+        self: &Rc<Self>,
+        destination: PathBuf,
+        format: WritableImageFormat,
+        allow_overwrite: bool,
+    ) {
+        if self.saving.get() {
+            return;
+        }
+        let revision = self
+            .document
+            .borrow()
+            .as_ref()
+            .map(EditDocument::current_revision);
+        let (Some(revision), Some(surface)) = (revision, self.rendered_surface.borrow().clone())
+        else {
+            self.status_label.set_text("No image is loaded to save.");
+            return;
         };
 
+        self.saving.set(true);
+        self.save_button.set_sensitive(false);
+        self.root.set_sensitive(false);
+        self.status_label.set_text("Saving…");
+        let inner = Rc::clone(self);
+        gtk::glib::MainContext::default().spawn_local(async move {
+            // Cloning the Cairo handle shares its storage. Keep edits paused
+            // only until we have a consistent snapshot in the encoder layout.
+            let snapshot = snapshot_pixels(&surface, format.supports_alpha).await;
+            drop(surface);
+            inner.root.set_sensitive(true);
+            let result = match snapshot {
+                Ok(pixels) => gio::spawn_blocking(move || {
+                    encode(pixels, format, &destination, allow_overwrite)?;
+                    Ok(destination.canonicalize().unwrap_or(destination))
+                })
+                .await
+                .unwrap_or_else(|_| Err("Image save worker failed.".into())),
+                Err(error) => Err(error),
+            };
+            inner.saving.set(false);
+            inner.refresh_controls();
+            inner.finish_save(revision, result);
+        });
+    }
+
+    fn finish_save(&self, revision: u64, save_result: Result<PathBuf, String>) {
         match save_result {
-            Ok(()) => {
+            Ok(destination) => {
                 if let Some(doc) = self.document.borrow_mut().as_mut() {
-                    doc.mark_saved();
+                    doc.mark_revision_saved(revision);
                 }
-                self.refresh_controls();
+
                 let name = destination
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| destination.display().to_string());
-                self.status_label.set_text(&format!("Saved: {name}"));
+                let suffix = if self
+                    .document
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(EditDocument::is_dirty)
+                {
+                    " · Unsaved changes remain"
+                } else {
+                    ""
+                };
+                self.status_label
+                    .set_text(&format!("Saved: {name}{suffix}"));
                 if let Some(callback) = self.on_saved.borrow().as_ref() {
                     callback(&destination);
                 }
@@ -159,6 +216,11 @@ impl ImageEditorInner {
     }
 
     pub(super) fn request_close(self: &Rc<Self>) {
+        if self.saving.get() {
+            self.status_label
+                .set_text("Please wait for the save to finish.");
+            return;
+        }
         let dirty = self
             .document
             .borrow()
@@ -202,4 +264,24 @@ impl ImageEditorInner {
             callback();
         }
     }
+}
+
+async fn snapshot_pixels(
+    surface: &gtk::cairo::ImageSurface,
+    alpha: bool,
+) -> Result<PackedPixels, String> {
+    let mut pixels = PackedPixels::new(surface.width(), surface.height(), alpha)?;
+    let strip = (65536 / surface.width() as usize).max(1);
+    let mut remaining = surface.height() as usize;
+    let mut start = Instant::now();
+    while remaining > 0 {
+        let rows = remaining.min(strip);
+        pixels.read_strip(surface, rows)?;
+        remaining -= rows;
+        if remaining > 0 && start.elapsed() >= Duration::from_millis(4) {
+            gtk::glib::timeout_future(Duration::from_millis(1)).await;
+            start = Instant::now();
+        }
+    }
+    Ok(pixels)
 }
