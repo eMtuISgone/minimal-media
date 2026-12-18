@@ -432,6 +432,75 @@ impl PlaybackSession {
         self.pipeline.set_property("mute", muted);
     }
 
+    /// Read only the selected tracks from the existing playbin. The optional
+    /// playbin3 backend does not expose the legacy track actions.
+    pub(super) fn append_stream_details(&self, rows: &mut Vec<(&'static str, String)>) {
+        for kind in ["video", "audio"] {
+            let count = format!("n-{kind}");
+            if self.pipeline.find_property(&count).is_none()
+                || self.pipeline.property::<i32>(&count) <= 0
+            {
+                continue;
+            }
+            let index = self
+                .pipeline
+                .property::<i32>(&format!("current-{kind}"))
+                .max(0);
+            let tags = self
+                .pipeline
+                .emit_by_name::<Option<gst::TagList>>(&format!("get-{kind}-tags"), &[&index]);
+            if let Some(tags) = tags {
+                if kind == "video" {
+                    if let Some(codec) = tags.get::<gst::tags::VideoCodec>() {
+                        rows.push(("Video codec", codec.get().to_owned()));
+                    }
+                } else if let Some(codec) = tags.get::<gst::tags::AudioCodec>() {
+                    rows.push(("Audio codec", codec.get().to_owned()));
+                }
+                let rate = tags
+                    .get::<gst::tags::Bitrate>()
+                    .map(|t| t.get())
+                    .or_else(|| tags.get::<gst::tags::NominalBitrate>().map(|t| t.get()));
+                if let Some(rate) = rate.filter(|r| *r > 0) {
+                    let label = if kind == "video" {
+                        "Video bitrate"
+                    } else {
+                        "Audio bitrate"
+                    };
+                    rows.push((label, format!("{:.0} kb/s", rate as f64 / 1000.0)));
+                }
+            }
+
+            let pad = self
+                .pipeline
+                .emit_by_name::<Option<gst::Pad>>(&format!("get-{kind}-pad"), &[&index]);
+            let Some(caps) = pad.and_then(|p| p.current_caps()) else {
+                continue;
+            };
+            let Some(s) = caps.structure(0) else { continue };
+            if kind == "video" {
+                if let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) {
+                    rows.push(("Resolution", format!("{w} × {h}")));
+                }
+                if let Ok(fps) = s.get::<gst::Fraction>("framerate") {
+                    if fps.numer() > 0 && fps.denom() > 0 {
+                        rows.push((
+                            "Frame rate",
+                            format!("{:.2} fps", fps.numer() as f64 / fps.denom() as f64),
+                        ));
+                    }
+                }
+            } else {
+                if let Ok(rate) = s.get::<i32>("rate") {
+                    rows.push(("Sample rate", format!("{rate} Hz")));
+                }
+                if let Ok(channels) = s.get::<i32>("channels") {
+                    rows.push(("Channels", channels.to_string()));
+                }
+            }
+        }
+    }
+
     /// Lists available audio tracks in the current stream.
     pub fn audio_tracks(&self) -> Vec<MediaTrack> {
         let count = self.pipeline.property::<i32>("n-audio").max(0);

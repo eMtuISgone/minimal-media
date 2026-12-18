@@ -91,3 +91,14 @@ Bind the Back and Forward side buttons to previous and next media on press.
 Use window capture so the same actions work over images, playback and fullscreen
 content. Keep text focus, popover and media switch guards. Filter specifically
 for GDK buttons 8 and 9 on Linux to leave scrolling and dragging unchanged.
+
+## On-demand media information
+
+The header button and the I key (including Turkish dotted and dotless forms)
+toggle a selectable information panel. Escape dismisses the panel first.
+Only an open panel queries file size and content type through asynchronous
+GIO. Image dimensions come from the current viewer entry for the same path.
+SVG reports rasterized size. Playback uses the current session's duration,
+selected track tags and negotiated caps where available. No second decoder,
+media cache or persistent timer is needed. A bounded readiness check covers
+early opens. Closing the panel or switching files cancels pending work.

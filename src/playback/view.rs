@@ -366,6 +366,17 @@ impl PlayerView {
         self.inner.play_segment(start_ns, end_ns);
     }
 
+    pub(crate) fn stream_details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(ns) = self.duration_ns() {
+            rows.push(("Duration", format_seconds(ns / 1_000_000_000)));
+        }
+        if let Some(session) = self.inner.session.borrow().as_ref() {
+            session.append_stream_details(&mut rows);
+        }
+        rows
+    }
+
     pub fn duration_ns(&self) -> Option<u64> {
         self.inner
             .session

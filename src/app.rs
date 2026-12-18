@@ -1,5 +1,7 @@
 //! GTK application shell, active media state and image/player integration.
 
+mod info;
+
 use std::cell::{Cell, RefCell};
 #[cfg(any(feature = "trim", feature = "image-edit"))]
 use std::path::Path;
@@ -114,6 +116,8 @@ fn load_application_css() {
 struct AppController {
     window: ApplicationWindow,
     header_bar: HeaderBar,
+    overlay: gtk::Overlay,
+    info_panel: RefCell<Option<info::Panel>>,
     title_label: Label,
     content: gtk::Box,
     viewer: ImageViewer,
@@ -158,12 +162,16 @@ impl AppController {
         let rotate_button =
             toolbar_icon_button(HeaderIcon::RotateCw, "Rotate image clockwise");
         let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen");
+        let info_button = toolbar_button("İ", "Media information (I)");
+        info_button.add_css_class("info-button");
+        info_button.set_sensitive(false);
         let edit_button = toolbar_button("Edit", "Open a media file to edit");
         edit_button.set_sensitive(false);
 
         header_bar.pack_start(&open_button);
         header_bar.pack_start(&previous_button);
         header_bar.pack_start(&next_button);
+        header_bar.pack_start(&info_button);
 
         // `pack_end` arranges children right-to-left, so packing `zoom_in`
         // before `zoom_out` places `[ − ] [ + ] [ Fit ] [ Rotate ] [ Fullscreen ] [ Edit ]`.
@@ -213,12 +221,14 @@ impl AppController {
         #[cfg(all(not(feature = "playback"), not(feature = "image-edit")))]
         content.append(&viewer.widget());
 
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&content));
         let window = ApplicationWindow::builder()
             .application(application)
             .title(WINDOW_TITLE)
             .default_width(900)
             .default_height(600)
-            .child(&content)
+            .child(&overlay)
             .build();
         window.add_css_class("minimal-media");
         window.set_titlebar(Some(&header_bar));
@@ -226,6 +236,8 @@ impl AppController {
         let controller = Self {
             window,
             header_bar,
+            overlay,
+            info_panel: RefCell::new(None),
             title_label,
             content,
             viewer,
@@ -241,6 +253,7 @@ impl AppController {
             next_button,
             toolbar: ToolbarButtons {
                 open: open_button,
+                info: info_button,
                 fullscreen: fullscreen_button,
                 fit: fit_button,
                 zoom_out: zoom_out_button,
@@ -309,6 +322,7 @@ impl AppController {
                 if controller.image_editor.is_saving() {
                     return gtk::glib::Propagation::Stop;
                 }
+                controller.close_info();
                 controller.cancel_open();
             }
             gtk::glib::Propagation::Proceed
@@ -317,6 +331,13 @@ impl AppController {
         // GDK reports the Back/Forward side buttons as 8/9 on Linux.
         self.bind_navigation(&self.previous_button, 8, Self::navigate_previous);
         self.bind_navigation(&self.next_button, 9, Self::navigate_next);
+
+        let weak = Rc::downgrade(self);
+        self.toolbar.info.connect_clicked(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                controller.toggle_info();
+            }
+        });
 
         let weak = Rc::downgrade(self);
         self.toolbar.open.connect_clicked(move |_| {
@@ -494,6 +515,14 @@ impl AppController {
 
             if controller.shortcuts_blocked() {
                 return gtk::glib::Propagation::Proceed;
+            }
+
+            if key == gdk::Key::Escape && controller.close_info() {
+                return gtk::glib::Propagation::Stop;
+            }
+            if info::is_shortcut(key.to_unicode(), modifiers) {
+                controller.toggle_info();
+                return gtk::glib::Propagation::Stop;
             }
 
             let control_pressed = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
@@ -742,6 +771,7 @@ impl AppController {
     }
 
     fn update_window_title(&self) {
+        self.close_info();
         let library = self.library.borrow();
         let formatted = library.as_ref().and_then(|lib| {
             let item = lib.current()?;
@@ -774,6 +804,7 @@ impl AppController {
     /// the currently open media item (ImageEditor for images, TrimPanel for
     /// audio and video).
     fn toggle_contextual_edit(&self) {
+        self.close_info();
         if self.pending_playback.borrow().is_some() {
             return;
         }
@@ -1364,6 +1395,7 @@ impl AppController {
         let has_image = current_kind == Some(MediaKind::Image);
         let editing = self.is_image_editor_open();
 
+        self.toolbar.info.set_sensitive(current_kind.is_some());
         self.previous_button.set_sensitive(can_previous);
         self.next_button.set_sensitive(can_next);
         self.toolbar.fit.set_sensitive(has_image && !editing);
@@ -1452,6 +1484,7 @@ impl Drop for AppController {
 
 struct ToolbarButtons {
     open: Button,
+    info: Button,
     fullscreen: Button,
     fit: Button,
     zoom_out: Button,

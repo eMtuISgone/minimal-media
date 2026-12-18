@@ -227,6 +227,13 @@ impl ImageViewer {
         self.inner.overlay.clone()
     }
 
+    /// Original oriented dimensions, even when displaying a reduced preview.
+    pub(crate) fn dimensions(&self, path: &Path) -> Option<(i32, i32)> {
+        let current = self.inner.current_image.borrow();
+        let image = current.as_ref().filter(|image| image.path == path)?;
+        Some((image.original_width, image.original_height))
+    }
+
     /// Removes `path` from the preview cache so the next `load` decodes it
     /// fresh from disk (used when an edited image overwrites an existing file
     /// or when a file is moved to trash).

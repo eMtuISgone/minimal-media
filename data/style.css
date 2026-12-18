@@ -287,3 +287,30 @@ window.minimal-media entry.edit-color-hex-entry {
   font-family: monospace;
   font-size: 0.95em;
 }
+
+window.minimal-media .media-info {
+  background-color: #1e2129;
+  color: #e8eaf0;
+  padding: 12px 16px 16px;
+  border: 1px solid #404654;
+  border-radius: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+window.minimal-media .media-info .info-key {
+  color: #adb7c9;
+}
+
+window.minimal-media headerbar button.info-button label {
+  color: #e8eaf0;
+  font-size: 13px;
+  font-weight: 700;
+  min-width: 16px;
+  min-height: 16px;
+  border: 1px solid #b6bdcc;
+  border-radius: 50%;
+}
+
+window.minimal-media .media-info button {
+  color: #e8eaf0;
+}
