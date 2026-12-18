@@ -238,6 +238,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
   Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 2.5 s of
   pointer inactivity (disabled while `ImageEditor` is open).
+- Mouse Back/Forward (GDK buttons 8/9 on Linux) share the toolbar navigation actions.
 - Capture-phase shortcuts skip when `gtk::Text`, `Entry`, `TextView`,
   `SearchEntry`, or `SpinButton` has focus or when any popover is open.
   Unsaved image edits and active trim exports require confirmation before

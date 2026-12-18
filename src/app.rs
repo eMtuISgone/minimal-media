@@ -259,6 +259,48 @@ impl AppController {
         controller
     }
 
+    fn shortcuts_blocked(&self) -> bool {
+        // GTK entries delegate focus to an internal Text widget.
+        self.is_any_popover_open()
+            || gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|focus| {
+                focus.is::<gtk::Text>()
+                    || focus.is::<gtk::Entry>()
+                    || focus.is::<gtk::TextView>()
+                    || focus.is::<gtk::SearchEntry>()
+                    || focus.is::<gtk::SpinButton>()
+            })
+    }
+
+    fn bind_navigation(
+        self: &Rc<Self>,
+        button: &Button,
+        side_button: u32,
+        navigate: fn(&Rc<Self>),
+    ) {
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            if let Some(controller) = weak.upgrade() {
+                navigate(&controller);
+            }
+        });
+
+        let click = gtk::GestureClick::new();
+        click.set_button(side_button);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, _, _| {
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            if controller.shortcuts_blocked() {
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            navigate(&controller);
+        });
+        self.window.add_controller(click);
+    }
+
     fn install_actions(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
@@ -272,19 +314,9 @@ impl AppController {
             gtk::glib::Propagation::Proceed
         });
 
-        let weak = Rc::downgrade(self);
-        self.previous_button.connect_clicked(move |_| {
-            if let Some(controller) = weak.upgrade() {
-                controller.navigate_previous();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.next_button.connect_clicked(move |_| {
-            if let Some(controller) = weak.upgrade() {
-                controller.navigate_next();
-            }
-        });
+        // GDK reports the Back/Forward side buttons as 8/9 on Linux.
+        self.bind_navigation(&self.previous_button, 8, Self::navigate_previous);
+        self.bind_navigation(&self.next_button, 9, Self::navigate_next);
 
         let weak = Rc::downgrade(self);
         self.toolbar.open.connect_clicked(move |_| {
@@ -460,19 +492,7 @@ impl AppController {
                 return gtk::glib::Propagation::Proceed;
             };
 
-            // In GTK4, `gtk::Entry` delegates focus to its internal `gtk::Text`
-            // child, so check `gtk::Text` as well to avoid hijacking typing.
-            if gtk::prelude::GtkWindowExt::focus(&controller.window).is_some_and(|focus| {
-                focus.is::<gtk::Text>()
-                    || focus.is::<gtk::Entry>()
-                    || focus.is::<gtk::TextView>()
-                    || focus.is::<gtk::SearchEntry>()
-                    || focus.is::<gtk::SpinButton>()
-            }) {
-                return gtk::glib::Propagation::Proceed;
-            }
-
-            if controller.is_any_popover_open() {
+            if controller.shortcuts_blocked() {
                 return gtk::glib::Propagation::Proceed;
             }
 

@@ -84,3 +84,10 @@ until publication finishes. A GIO worker owns the buffer, encodes and commits
 the file. Only the captured revision becomes clean on success. Insert the
 saved path directly into the current sorted library to avoid a synchronous
 rescan. Unrelated external folder changes appear on the next scan.
+
+## Mouse side buttons
+
+Bind the Back and Forward side buttons to previous and next media on press.
+Use window capture so the same actions work over images, playback and fullscreen
+content. Keep text focus, popover and media switch guards. Filter specifically
+for GDK buttons 8 and 9 on Linux to leave scrolling and dragging unchanged.

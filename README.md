@@ -114,6 +114,7 @@ make install
 
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
+  - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
   - `Esc`: Exit fullscreen or close active editor
   - `Delete`: Move current file to Trash (guarded during active exports)
 - **Images:**
