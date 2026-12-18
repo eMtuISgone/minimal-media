@@ -125,3 +125,12 @@ at the original offsets so removed payloads and preview bytes are discarded.
 Stream the remaining file unchanged, including compressed image data and ICC
 profiles. Update the PNG EXIF checksum. Check the staged EXIF and source
 length and modification time before atomic publication without overwrite.
+
+## Drawing and text sizes
+
+Show one size control in the Draw sidebar for the selected tool. Freehand,
+rectangle, ellipse and arrow share a stroke width. Text retains its own font
+size. Each GTK adjustment feeds the toolbar display, slider, numeric input,
+presets and canvas. Create the corresponding popover on first use and reuse
+it. Size changes affect future operations without modifying edit history or
+allocating a new image surface. Scrolling on the canvas still zooms.

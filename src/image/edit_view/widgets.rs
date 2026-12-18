@@ -3,7 +3,7 @@
 
 use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::prelude::*;
-use gtk::{Button, DrawingArea, Label, Orientation, ToggleButton};
+use gtk::{Button, DrawingArea, ToggleButton};
 
 use super::DrawTool;
 
@@ -131,49 +131,6 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
             let _ = cr.fill();
         }
     }
-}
-
-pub(super) fn build_compact_stepper(
-    title: &str,
-    initial_value: &str,
-) -> (gtk::Box, Button, Label, Button) {
-    let container = gtk::Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .halign(gtk::Align::Center)
-        .build();
-
-    let title_label = Label::new(Some(title));
-    title_label.add_css_class("edit-rail-heading");
-    title_label.set_halign(gtk::Align::Center);
-
-    let row = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(2)
-        .halign(gtk::Align::Center)
-        .build();
-
-    let minus_btn = Button::with_label("−");
-    minus_btn.add_css_class("flat");
-    minus_btn.add_css_class("edit-step-btn");
-
-    let value_label = Label::new(Some(initial_value));
-    value_label.add_css_class("edit-step-value");
-    value_label.set_width_chars(3);
-    value_label.set_xalign(0.5);
-
-    let plus_btn = Button::with_label("+");
-    plus_btn.add_css_class("flat");
-    plus_btn.add_css_class("edit-step-btn");
-
-    row.append(&minus_btn);
-    row.append(&value_label);
-    row.append(&plus_btn);
-
-    container.append(&title_label);
-    container.append(&row);
-
-    (container, minus_btn, value_label, plus_btn)
 }
 
 pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {

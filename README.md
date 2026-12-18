@@ -26,6 +26,7 @@
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
   - Cropping, rotation, and redo reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
+  - In Draw, select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
   - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.

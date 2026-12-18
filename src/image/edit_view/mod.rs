@@ -6,7 +6,7 @@
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
 //!   `Eyedropper`), 2×3 quick color palette, 2D HSV custom color picker
-//!   popover, and compact Stroke & Font steppers. Starts with no draw tool
+//!   popover, and contextual stroke and text size controls. Starts with no draw tool
 //!   selected (canvas pans like `Pan` mode) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
 //! - Floating bottom overlays over the canvas for Crop confirmation, Text
@@ -15,6 +15,7 @@
 mod canvas;
 mod color_picker;
 mod save;
+mod size_control;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -31,15 +32,8 @@ use super::edit_render::{
     apply_next_operation, load_original_surface, preferred_fallback_extension, render_operations,
 };
 use color_picker::ColorPicker;
-use widgets::{
-    build_compact_stepper, flat_button, icon_tool_toggle, mode_toggle, top_bar_icon_button,
-    TopBarIcon,
-};
-
-const MIN_STROKE: i32 = 1;
-const MAX_STROKE: i32 = 48;
-const MIN_FONT_SIZE: i32 = 10;
-const MAX_FONT_SIZE: i32 = 160;
+use size_control::{SizeControl, SizeKind};
+use widgets::{flat_button, icon_tool_toggle, mode_toggle, top_bar_icon_button, TopBarIcon};
 
 type SavedCallback = Box<dyn Fn(&Path)>;
 type ClosedCallback = Box<dyn Fn()>;
@@ -122,8 +116,8 @@ pub(super) struct ImageEditorInner {
     fullscreen_button: Button,
     save_button: Button,
     saving: Cell<bool>,
-    stroke_value_label: Label,
-    font_value_label: Label,
+    stroke_width: SizeControl,
+    font_size: SizeControl,
     draw_tool_buttons: Vec<(ToggleButton, DrawTool)>,
     syncing_draw_tools: Cell<bool>,
     color_buttons: Vec<(Button, EditColor)>,
@@ -132,8 +126,6 @@ pub(super) struct ImageEditorInner {
     pub(super) draw_tool: Cell<Option<DrawTool>>,
     pub(super) previous_draw_tool: Cell<Option<DrawTool>>,
     pub(super) color: Cell<EditColor>,
-    pub(super) stroke_width: Cell<i32>,
-    pub(super) font_size: Cell<i32>,
     pub(super) source_path: RefCell<Option<PathBuf>>,
     original_surface: RefCell<Option<ImageSurface>>,
     pub(super) rendered_surface: RefCell<Option<ImageSurface>>,
@@ -346,18 +338,15 @@ impl ImageEditor {
 
         let color_picker = ColorPicker::new(EditColor::RED);
 
-        let (stroke_box, stroke_minus, stroke_value_label, stroke_plus) =
-            build_compact_stepper("Stroke", "4");
-        let (font_box, font_minus, font_value_label, font_plus) =
-            build_compact_stepper("Font", "28");
+        let stroke_width = SizeControl::new(SizeKind::Stroke);
+        let font_size = SizeControl::new(SizeKind::Font);
 
         draw_sidebar.append(&tools_grid);
         draw_sidebar.append(&Separator::new(Orientation::Horizontal));
         draw_sidebar.append(&color_grid);
         draw_sidebar.append(color_picker.widget());
-        draw_sidebar.append(&Separator::new(Orientation::Horizontal));
-        draw_sidebar.append(&stroke_box);
-        draw_sidebar.append(&font_box);
+        draw_sidebar.append(&stroke_width.button);
+        draw_sidebar.append(&font_size.button);
 
         workspace.append(&canvas_overlay);
         workspace.append(&draw_sidebar);
@@ -383,8 +372,8 @@ impl ImageEditor {
             fullscreen_button,
             save_button,
             saving: Cell::new(false),
-            stroke_value_label,
-            font_value_label,
+            stroke_width,
+            font_size,
             draw_tool_buttons,
             syncing_draw_tools: Cell::new(false),
             color_buttons,
@@ -393,8 +382,6 @@ impl ImageEditor {
             draw_tool: Cell::new(None),
             previous_draw_tool: Cell::new(None),
             color: Cell::new(EditColor::RED),
-            stroke_width: Cell::new(4),
-            font_size: Cell::new(28),
             source_path: RefCell::new(None),
             original_surface: RefCell::new(None),
             rendered_surface: RefCell::new(None),
@@ -415,10 +402,6 @@ impl ImageEditor {
             &rotate_btn,
             &apply_crop_btn,
             &cancel_crop_btn,
-            &stroke_minus,
-            &stroke_plus,
-            &font_minus,
-            &font_plus,
             &done_button,
         );
         Self { inner }
@@ -476,6 +459,8 @@ impl ImageEditor {
 
     pub fn is_popover_open(&self) -> bool {
         self.inner.color_picker.is_open()
+            || self.inner.stroke_width.is_open()
+            || self.inner.font_size.is_open()
     }
 
     pub fn undo(&self) {
@@ -515,10 +500,6 @@ impl ImageEditorInner {
         rotate_btn: &Button,
         apply_crop_btn: &Button,
         cancel_crop_btn: &Button,
-        stroke_minus: &Button,
-        stroke_plus: &Button,
-        font_minus: &Button,
-        font_plus: &Button,
         done_button: &Button,
     ) {
         for (btn, mode) in [
@@ -560,32 +541,6 @@ impl ImageEditorInner {
         self.color_picker.set_on_changed(move |color| {
             if let Some(inner) = weak.upgrade() {
                 inner.apply_color_from_picker(color);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        stroke_minus.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.adjust_stroke(-1);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        stroke_plus.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.adjust_stroke(1);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        font_minus.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.adjust_font_size(-4);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        font_plus.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.adjust_font_size(4);
             }
         });
 
@@ -672,6 +627,8 @@ impl ImageEditorInner {
 
     fn reset_top_mode_to_pan(&self) {
         self.color_picker.close();
+        self.stroke_width.show(false);
+        self.font_size.show(false);
         self.top_mode.set(TopMode::Pan);
         if !self.pan_button.is_active() {
             self.pan_button.set_active(true);
@@ -816,18 +773,6 @@ impl ImageEditorInner {
         }
     }
 
-    fn adjust_stroke(&self, delta: i32) {
-        let next = (self.stroke_width.get() + delta).clamp(MIN_STROKE, MAX_STROKE);
-        self.stroke_width.set(next);
-        self.stroke_value_label.set_text(&next.to_string());
-    }
-
-    fn adjust_font_size(&self, delta: i32) {
-        let next = (self.font_size.get() + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-        self.font_size.set(next);
-        self.font_value_label.set_text(&next.to_string());
-    }
-
     pub(super) fn push_op(&self, op: EditOp) {
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
@@ -970,6 +915,14 @@ impl ImageEditorInner {
         let show_text_pill =
             self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text);
         self.text_pill.set_visible(show_text_pill);
+        self.font_size.show(show_text_pill);
+        self.stroke_width.show(
+            self.top_mode.get() == TopMode::Draw
+                && matches!(
+                    self.draw_tool.get(),
+                    Some(DrawTool::Freehand | DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
+                ),
+        );
 
         if let Some((w, h)) = dims {
             self.dimensions_label.set_text(&format!("{w} × {h}"));

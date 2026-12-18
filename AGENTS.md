@@ -104,7 +104,8 @@ src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, un
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
-src/image/edit_view/widgets.rs        Compact steppers, toggle helpers, Cairo vector icons
+src/image/edit_view/size_control.rs   Contextual size popovers, slider, numeric input and presets
+src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
 src/playback/mod.rs                   playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
 src/playback/session.rs               PlaybackSession: playbin pipeline, flags, bus watch, seek/segment, audio & subtitle tracks
 src/playback/view.rs                  PlayerView: stack, video picture, audio card, scrub-pause seek bar, scroll/cubic volume (70% default), tracks popover
@@ -177,7 +178,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     Pan | Crop | Draw` on the right.
   - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
     `Ellipse`, `Arrow`, `Text`, `Eyedropper`), 2×3 quick palette, 2D HSV + HEX
-    `ColorPicker` popover, and `Stroke` / `Font` steppers. Tool toggles are
+    `ColorPicker` popover and one size control for the selected tool. Stroke
+    width and font size use separate adjustments. Build each popover on first
+    use. No size control while panning or sampling a color. Tool toggles are
     ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
     unselects it.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to

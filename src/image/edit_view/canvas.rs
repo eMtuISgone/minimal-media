@@ -127,7 +127,7 @@ impl ImageEditorInner {
         let Some(pos) = self.widget_to_canvas_point(vx, vy) else {
             return;
         };
-        let font_size = f64::from(self.font_size.get());
+        let font_size = self.font_size.value();
         self.push_op(EditOp::Text {
             position: pos,
             text,
@@ -266,7 +266,7 @@ impl ImageEditorInner {
         };
 
         let color = self.color.get();
-        let line_width = f64::from(self.stroke_width.get());
+        let line_width = self.stroke_width.value();
 
         match finished {
             LiveDraft::Crop { start, end } => {
@@ -437,7 +437,7 @@ impl ImageEditorInner {
 
         // Draw live annotation draft or pending crop overlay in canvas coordinates.
         let color = self.color.get();
-        let line_width = f64::from(self.stroke_width.get());
+        let line_width = self.stroke_width.value();
         if let Some(draft) = self.draft.borrow().as_ref() {
             match draft {
                 LiveDraft::Crop { start, end } => {

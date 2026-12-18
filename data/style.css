@@ -185,23 +185,66 @@ window.minimal-media button.edit-icon-tool:checked {
   border: 1px solid alpha(#52adf9, 0.65);
 }
 
-window.minimal-media label.edit-rail-heading {
-  color: #8f98aa;
-  font-size: 0.78em;
-  font-weight: 600;
-}
-
-window.minimal-media button.edit-step-btn {
-  min-width: 22px;
-  min-height: 22px;
-  padding: 0 4px;
-  border-radius: 4px;
-}
-
-window.minimal-media label.edit-step-value {
-  color: #e8eaf0;
-  font-size: 0.85em;
+window.minimal-media menubutton.edit-size > button {
+  min-height: 30px;
+  padding: 3px 5px;
+  color: #edf3fa;
+  background: #272e39;
+  border: 1px solid #404d60;
+  border-radius: 8px;
+  font-size: 0.9em;
   font-variant-numeric: tabular-nums;
+}
+
+window.minimal-media menubutton.edit-size > button:hover,
+window.minimal-media menubutton.edit-size > button:checked {
+  background: #303e52;
+  border-color: #69b8ff;
+}
+
+.edit-size .size-icon {
+  color: #7cc7ff;
+  font-weight: bold;
+}
+
+popover.edit-size-popup > contents,
+popover.edit-size-popup > arrow {
+  background-color: #202630;
+  color: #eef4fa;
+  border: 1px solid #40516a;
+}
+
+popover.edit-size-popup > contents {
+  padding: 14px;
+  border-radius: 12px;
+}
+
+popover.edit-size-popup entry,
+popover.edit-size-popup button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 2px 6px;
+  color: #edf3fa;
+  background: #303949;
+  border: 1px solid #43526a;
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+popover.edit-size-popup button.current,
+popover.edit-size-popup button:hover,
+popover.edit-size-popup entry:focus-within {
+  background: #334d68;
+  border-color: #69b8ff;
+}
+
+popover.edit-size-popup scale trough {
+  min-height: 5px;
+  background: #465268;
+}
+
+popover.edit-size-popup scale highlight {
+  background: #69b8ff;
 }
 
 window.minimal-media .edit-floating-pill {
