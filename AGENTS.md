@@ -89,7 +89,7 @@ src/atomic_output.rs                  shared temporary output, sync and no-overw
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController
-src/app/info.rs                       On-demand media information overlay and shortcut
+src/app/info.rs                       On-demand media information popover and shortcut
 src/library.rs                        MediaKind, MediaItem, MediaLibrary: scan, natural sort, looping navigation, removal
 src/image/mod.rs                      image module exports (`ImageViewer`, feature-gated editor modules)
 src/image/viewer.rs                   ImageViewer: coalescing decode worker, SVG scaling, cache, zoom/pan/rotate, clipboard copy
@@ -239,7 +239,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
   Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 2.5 s of
   pointer inactivity (disabled while `ImageEditor` is open).
-- `I` or the `İ` button toggles a temporary media information overlay. Reuse
+- `I` or the circled `i` button toggles a popover below the button. Reuse
   viewer dimensions and current playback streams. Never decode or start
   GStreamer just to show file information.
 - Mouse Back/Forward (GDK buttons 8/9 on Linux) share the toolbar navigation actions.

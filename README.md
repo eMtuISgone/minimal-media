@@ -115,7 +115,7 @@ make install
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
   - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
-  - `I` or the `İ` header button toggles media information. Press `Esc` to close it. The panel closes when you switch files.
+  - `I` or the small circled `i` in the header toggles a media information popover below the button. Press `Esc` to close it. The panel closes when you switch files.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.
   - `Esc`: Exit fullscreen or close active editor
   - `Delete`: Move current file to Trash (guarded during active exports)

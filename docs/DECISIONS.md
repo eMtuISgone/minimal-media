@@ -102,3 +102,10 @@ SVG reports rasterized size. Playback uses the current session's duration,
 selected track tags and negotiated caps where available. No second decoder,
 media cache or persistent timer is needed. A bounded readiness check covers
 early opens. Closing the panel or switching files cancels pending work.
+
+## Media information placement
+
+A compact Cairo information icon anchors a rounded GTK popover with an
+upward arrow. Keep the header visible while the popover is open in fullscreen.
+The editor hides the header, so keyboard requests there use the top of the
+editor. Closing cancels the query and detaches the popover from its parent.

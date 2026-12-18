@@ -116,7 +116,6 @@ fn load_application_css() {
 struct AppController {
     window: ApplicationWindow,
     header_bar: HeaderBar,
-    overlay: gtk::Overlay,
     info_panel: RefCell<Option<info::Panel>>,
     title_label: Label,
     content: gtk::Box,
@@ -162,8 +161,7 @@ impl AppController {
         let rotate_button =
             toolbar_icon_button(HeaderIcon::RotateCw, "Rotate image clockwise");
         let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen");
-        let info_button = toolbar_button("İ", "Media information (I)");
-        info_button.add_css_class("info-button");
+        let info_button = toolbar_icon_button(HeaderIcon::Info, "Media information (I)");
         info_button.set_sensitive(false);
         let edit_button = toolbar_button("Edit", "Open a media file to edit");
         edit_button.set_sensitive(false);
@@ -221,14 +219,12 @@ impl AppController {
         #[cfg(all(not(feature = "playback"), not(feature = "image-edit")))]
         content.append(&viewer.widget());
 
-        let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&content));
         let window = ApplicationWindow::builder()
             .application(application)
             .title(WINDOW_TITLE)
             .default_width(900)
             .default_height(600)
-            .child(&overlay)
+            .child(&content)
             .build();
         window.add_css_class("minimal-media");
         window.set_titlebar(Some(&header_bar));
@@ -236,7 +232,6 @@ impl AppController {
         let controller = Self {
             window,
             header_bar,
-            overlay,
             info_panel: RefCell::new(None),
             title_label,
             content,
@@ -1061,6 +1056,7 @@ impl AppController {
     }
 
     fn on_fullscreen_changed(self: &Rc<Self>) {
+        self.close_info();
         let fullscreen = self.is_fullscreen();
         self.set_editor_fullscreen_state(fullscreen);
         if fullscreen {
@@ -1117,7 +1113,7 @@ impl AppController {
                 *controller.fullscreen_hide_source.borrow_mut() = None;
                 return gtk::glib::ControlFlow::Break;
             }
-            if controller.is_any_popover_open() {
+            if controller.is_any_popover_open() || controller.info_panel.borrow().is_some() {
                 return gtk::glib::ControlFlow::Continue;
             }
             controller.set_fullscreen_chrome_visible(false);
@@ -1477,6 +1473,7 @@ impl AppController {
 
 impl Drop for AppController {
     fn drop(&mut self) {
+        self.close_info();
         self.cancel_open();
         self.cancel_fullscreen_hide_timer();
     }
@@ -1498,6 +1495,7 @@ enum HeaderIcon {
     Open,
     Previous,
     Next,
+    Info,
     ZoomOut,
     ZoomIn,
     Fit,
@@ -1547,6 +1545,17 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.line_to(w * 0.86, h * 0.78);
             cr.line_to(w * 0.14, h * 0.78);
             cr.close_path();
+            let _ = cr.stroke();
+        }
+        HeaderIcon::Info => {
+            cr.set_line_width(1.25);
+            cr.arc(w / 2.0, h / 2.0, 6.25, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.arc(w / 2.0, 5.0, 0.9, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_line_width(1.5);
+            cr.move_to(w / 2.0, 7.6);
+            cr.line_to(w / 2.0, 11.0);
             let _ = cr.stroke();
         }
         HeaderIcon::Previous => {

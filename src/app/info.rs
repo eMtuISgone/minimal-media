@@ -5,13 +5,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub(super) struct Panel {
-    widget: gtk::Box,
+    popup: gtk::Popover,
     task: glib::JoinHandle<()>,
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
         self.task.abort();
+        self.popup.popdown();
+        self.popup.unparent();
     }
 }
 
@@ -25,11 +27,7 @@ pub(super) fn is_shortcut(ch: Option<char>, modifiers: gdk::ModifierType) -> boo
 
 impl AppController {
     pub(super) fn close_info(&self) -> bool {
-        let Some(panel) = self.info_panel.take() else {
-            return false;
-        };
-        self.overlay.remove_overlay(&panel.widget);
-        true
+        self.info_panel.take().is_some()
     }
 
     pub(super) fn toggle_info(self: &Rc<Self>) {
@@ -46,13 +44,8 @@ impl AppController {
         };
         let widget = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Start)
-            .margin_top(12)
-            .margin_end(12)
-            .spacing(10)
+            .spacing(8)
             .build();
-        widget.add_css_class("media-info");
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let title = gtk::Label::new(Some("Media information"));
         title.set_hexpand(true);
@@ -71,14 +64,14 @@ impl AppController {
         header.append(&close);
         widget.append(&header);
         let grid = gtk::Grid::builder()
-            .column_spacing(16)
-            .row_spacing(9)
+            .column_spacing(12)
+            .row_spacing(7)
             .build();
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
             .max_content_height(350)
-            .width_request(294)
+            .width_request(242)
             .child(&grid)
             .build();
         widget.append(&scroller);
@@ -98,7 +91,33 @@ impl AppController {
             .to_string_lossy()
             .to_ascii_uppercase();
         row(&grid, 3, "Extension", &extension);
-        self.overlay.add_overlay(&widget);
+        // A separate popup surface keeps panel updates off the video canvas.
+        // Leave the window's navigation and I/Escape shortcuts active.
+        let popup = gtk::Popover::builder()
+            .has_arrow(true)
+            .position(gtk::PositionType::Bottom)
+            .autohide(false)
+            .child(&widget)
+            .build();
+        popup.add_css_class("media-info");
+        if self.is_image_editor_open() {
+            // The editor replaces the header, so anchor keyboard requests
+            // to the top of the editor instead.
+            popup.set_parent(&self.content);
+            popup.set_pointing_to(Some(&gdk::Rectangle::new(
+                self.content.width() / 2,
+                0,
+                1,
+                1,
+            )));
+        } else {
+            if self.is_fullscreen() {
+                self.set_fullscreen_chrome_visible(true);
+                self.schedule_fullscreen_hide();
+            }
+            popup.set_parent(&self.toolbar.info);
+        }
+        popup.popup();
         let weak = Rc::downgrade(self);
         let task = glib::MainContext::default().spawn_local(async move {
             let file = gio::File::for_path(&item.path);
@@ -140,7 +159,7 @@ impl AppController {
             }
             row(&grid, 5, "Details", "Unavailable");
         });
-        self.info_panel.replace(Some(Panel { widget, task }));
+        self.info_panel.replace(Some(Panel { popup, task }));
     }
 
     fn media_details(&self, item: &MediaItem) -> Vec<(&'static str, String)> {
