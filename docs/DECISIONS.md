@@ -155,3 +155,17 @@ object even when starting on a handle. Empty space still pans. Right-drag
 resizes directly from the nearest corner or arrow endpoint, keeping the
 opposite one fixed. Opening Draw preserves a Pan selection for recoloring.
 Wheel zoom and active drawing and crop gestures keep their existing behavior.
+
+## Canvas text editing
+
+Create the text popover and searchable list of Pango font families on first
+use and reuse them. The Text tool opens a draft where the user clicks or
+edits text at that point. An idle double-click also reopens existing text.
+Enter, Apply or clicking outside commits nonempty text. Shift+Enter inserts a
+line break. Esc, Cancel and empty drafts leave the document unchanged.
+
+Keep the typing preview readable at a fixed size. Store the font family,
+weight choice, italic flag and pixel size with the annotation. A replacement
+keeps its original baseline, color and operation order. Swap only the text
+operation on undo and redo. Share Pango layout settings with hit testing and
+rendering. Exported images remain flattened.

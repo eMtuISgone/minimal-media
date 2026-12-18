@@ -106,6 +106,7 @@ src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper 
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
 src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
+src/image/edit_view/text.rs           Lazy canvas text popover with font family, size, bold and italic
 src/image/edit_view/size_control.rs   Contextual size popovers, slider, numeric input and presets
 src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
 src/playback/mod.rs                   playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
@@ -174,7 +175,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line
-    support.
+    support. Use the same font settings in rendering and hit testing. Text
+    clicks and idle double-clicks reopen annotations. Reuse the text popup
+    and record one undo step per accepted change.
   - Compact single top bar (hides the main `HeaderBar` while editing):
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.

@@ -29,8 +29,8 @@ impl Bounds {
     }
 
     fn of(op: &EditOp, state: ObjectState, cr: &Context) -> Self {
-        if let EditOp::Text { text, .. } = op {
-            let layout = text_layout(cr, text, state.size);
+        if let EditOp::Text { text, style, .. } = op {
+            let layout = text_layout(cr, text, state.size, style);
             let (w, h) = layout.pixel_size();
             let top = state.a.y - f64::from(layout.baseline()) / f64::from(gtk::pango::SCALE);
             return Self {
@@ -206,6 +206,23 @@ impl ImageEditorInner {
             self.area.queue_draw();
         }
         had
+    }
+
+    pub(super) fn text_at(&self, point: Point) -> Option<(usize, EditOp)> {
+        let original = self.original_surface.borrow();
+        let original = original.as_ref()?;
+        let document = self.document.borrow();
+        let ops = document.as_ref()?.ops();
+        let cr = Context::new(original).ok()?;
+        let matrices = frames(original, ops);
+        ops.iter().enumerate().rev().find_map(|(i, op)| {
+            if !matches!(op, EditOp::Text { .. }) {
+                return None;
+            }
+            Bounds::of(op, op.state()?, &cr)
+                .contains(local(matrices[i], point), 0.)
+                .then(|| (i, op.clone()))
+        })
     }
 
     pub(super) fn begin_selection(&self, p: Point, zoom: f64, resize: bool) {

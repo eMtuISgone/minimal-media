@@ -255,6 +255,23 @@ impl CropRect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: "Sans".into(),
+            bold: true,
+            italic: false,
+        }
+    }
+}
+
 /// A single non-destructive editing operation applied to the current canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
@@ -290,6 +307,7 @@ pub enum EditOp {
     Text {
         position: CanvasPoint,
         text: String,
+        style: TextStyle,
         color: EditColor,
         font_size: f64,
     },
@@ -302,6 +320,7 @@ enum Action {
     Pop,
     Push(Box<EditOp>),
     Modify(usize, Box<ObjectState>),
+    ReplaceText(usize, Box<EditOp>),
 }
 
 /// Ordered list of editing operations with Undo/Redo/Reset and save-state tracking.
@@ -390,6 +409,18 @@ impl EditDocument {
         true
     }
 
+    pub(super) fn replace_text(&mut self, index: usize, next: EditOp) -> bool {
+        let Some(old @ EditOp::Text { .. }) = self.ops.get_mut(index) else {
+            return false;
+        };
+        if !matches!(next, EditOp::Text { .. }) || *old == next {
+            return false;
+        }
+        let previous = std::mem::replace(old, next);
+        self.record(Action::ReplaceText(index, Box::new(previous)));
+        true
+    }
+
     fn apply(&mut self, action: Action) -> Action {
         match action {
             Action::Pop => Action::Push(Box::new(
@@ -398,6 +429,10 @@ impl EditDocument {
             Action::Push(op) => {
                 self.ops.push(*op);
                 Action::Pop
+            }
+            Action::ReplaceText(index, mut text) => {
+                std::mem::swap(&mut self.ops[index], &mut text);
+                Action::ReplaceText(index, text)
             }
             Action::Modify(index, mut state) => {
                 let op = &mut self.ops[index];
@@ -411,7 +446,7 @@ impl EditDocument {
 
     pub(super) fn last_modified_object(&self) -> Option<usize> {
         match self.history.last() {
-            Some((Action::Modify(index, _), _)) => Some(*index),
+            Some((Action::Modify(index, _) | Action::ReplaceText(index, _), _)) => Some(*index),
             _ => None,
         }
     }
@@ -674,6 +709,48 @@ mod tests {
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn editing_text_and_style_is_one_reversible_revision() {
+        let mut doc = EditDocument::new(800, 600);
+        let original = EditOp::Text {
+            position: CanvasPoint::new(35., 80.),
+            color: EditColor::RED,
+            text: "Önce".into(),
+            style: Default::default(),
+            font_size: 24.,
+        };
+        doc.push(original.clone());
+        doc.push(EditOp::Rotate90Cw);
+        doc.mark_saved();
+        let mut edited = original.clone();
+        if let EditOp::Text {
+            text,
+            style,
+            font_size,
+            ..
+        } = &mut edited
+        {
+            *text = "İkinci\nsatır".into();
+            style.family = "Serif".into();
+            style.bold = false;
+            style.italic = true;
+            *font_size = 48.;
+        }
+        assert!(!doc.replace_text(0, original.clone()));
+        assert!(!doc.replace_text(1, edited.clone()));
+        assert!(!doc.replace_text(0, EditOp::Rotate90Cw));
+        assert!(!doc.is_dirty());
+        assert!(doc.replace_text(0, edited.clone()));
+        assert_eq!(doc.last_modified_object(), Some(0));
+        assert_eq!(doc.ops(), &[edited.clone(), EditOp::Rotate90Cw]);
+        assert!(doc.undo());
+        assert_eq!(doc.ops()[0], original);
+        assert!(!doc.is_dirty());
+        assert!(doc.redo());
+        assert_eq!(doc.ops()[0], edited);
+        assert!(doc.is_dirty());
     }
 
     #[test]

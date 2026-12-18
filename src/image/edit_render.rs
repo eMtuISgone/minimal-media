@@ -14,7 +14,7 @@ use gtk::cairo::{Context, Format, ImageSurface, LineCap, LineJoin};
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::pango::{self, FontDescription, Weight};
 
-use super::edit_model::{EditColor, EditOp, MIN_IMAGE_DIMENSION};
+use super::edit_model::{EditColor, EditOp, TextStyle, MIN_IMAGE_DIMENSION};
 use super::pixels::{pixbuf_to_cairo, unpremultiply_channel};
 pub use output::{
     preferred_fallback_extension, resolve_writable_format, save_surface_atomic,
@@ -128,10 +128,11 @@ pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String>
         EditOp::Text {
             position,
             text,
+            style,
             color,
             font_size,
         } => {
-            draw_text(cr, position.x, position.y, text, *color, *font_size)?;
+            draw_text(cr, position.x, position.y, text, *color, *font_size, style)?;
             Ok(true)
         }
     }
@@ -318,11 +319,16 @@ pub fn draw_freehand(
         .map_err(|error| format!("Could not draw freehand stroke: {error}"))
 }
 
-pub(super) fn text_layout(cr: &Context, text: &str, size: f64) -> pango::Layout {
+pub(super) fn text_layout(cr: &Context, text: &str, size: f64, style: &TextStyle) -> pango::Layout {
     let layout = pangocairo::functions::create_layout(cr);
     let mut font = FontDescription::new();
-    font.set_family("Sans");
-    font.set_weight(Weight::Bold);
+    font.set_family(&style.family);
+    if style.bold {
+        font.set_weight(Weight::Bold);
+    }
+    if style.italic {
+        font.set_style(pango::Style::Italic);
+    }
     font.set_absolute_size(size * f64::from(pango::SCALE));
     layout.set_font_description(Some(&font));
     layout.set_text(text);
@@ -342,12 +348,13 @@ pub fn draw_text(
     text: &str,
     color: EditColor,
     font_size: f64,
+    style: &TextStyle,
 ) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
     let size = font_size.clamp(8.0, 256.0);
-    let layout = text_layout(cr, text, size);
+    let layout = text_layout(cr, text, size, style);
     let baseline = f64::from(layout.baseline()) / f64::from(pango::SCALE);
     let top_y = y - baseline;
     let shadow_offset = (size * 0.06).clamp(1.0, 4.0);
@@ -421,6 +428,24 @@ mod tests {
     }
 
     #[test]
+    fn multiline_layout_uses_the_selected_font_and_style() {
+        let surface = ImageSurface::create(Format::ARgb32, 320, 200).expect("surface");
+        let cr = Context::new(&surface).expect("context");
+        let style = super::TextStyle {
+            family: "Serif".into(),
+            bold: false,
+            italic: true,
+        };
+        let layout = super::text_layout(&cr, "İstanbul\nBakı", 36., &style);
+        let font = layout.font_description().expect("font");
+        assert_eq!(font.family().as_deref(), Some("Serif"));
+        assert_eq!(font.style(), gtk::pango::Style::Italic);
+        assert_eq!(font.weight(), gtk::pango::Weight::Normal);
+        assert_eq!(font.size(), 36 * gtk::pango::SCALE);
+        assert_eq!(layout.line_count(), 2);
+    }
+
+    #[test]
     fn converts_cairo_argb32_to_rgba_and_rgb_safely() {
         // Premultiplied ARGB32 for R=200, G=100, B=50, A=128 -> A=128, R=100, G=50, B=25
         let pixel: u32 = (128 << 24) | (100 << 16) | (50 << 8) | 25;
@@ -481,8 +506,16 @@ mod tests {
         let mut surface = ImageSurface::create(Format::ARgb32, 240, 120).expect("create surface");
         {
             let cr = Context::new(&surface).expect("context");
-            draw_text(&cr, 12.0, 36.0, "Merhaba ğüşiöç\nSatır 2", EditColor::WHITE, 20.0)
-                .expect("draw pango text");
+            draw_text(
+                &cr,
+                12.0,
+                36.0,
+                "Merhaba ğüşiöç\nSatır 2",
+                EditColor::WHITE,
+                20.0,
+                &Default::default(),
+            )
+            .expect("draw pango text");
         }
         surface.flush();
         let data = surface.data().expect("surface data");
@@ -569,6 +602,7 @@ mod tests {
             EditOp::Text {
                 position: CanvasPoint::new(4.0, 35.0),
                 text: "Hello".to_string(),
+                style: Default::default(),
                 color: EditColor::WHITE,
                 font_size: 14.0,
             },

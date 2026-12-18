@@ -9,14 +9,15 @@
 //!   popover, and contextual stroke and text size controls. Starts with no draw tool
 //!   selected (objects and canvas are draggable) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
-//! - Floating bottom overlays over the canvas for Crop confirmation, Text
-//!   entry, and subtle dimensions/status feedback.
+//! - Floating bottom overlays over the canvas for Crop confirmation, dimensions and
+//!   status feedback. Text opens at the clicked canvas location.
 
 mod canvas;
 mod color_picker;
 mod save;
 mod selection;
 mod size_control;
+mod text;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -25,7 +26,7 @@ use std::rc::Rc;
 
 use gtk::cairo::ImageSurface;
 use gtk::prelude::*;
-use gtk::{Button, DrawingArea, Entry, Grid, Label, Orientation, Overlay, Separator, ToggleButton};
+use gtk::{Button, DrawingArea, Grid, Label, Orientation, Overlay, Separator, ToggleButton};
 use tracing::warn;
 
 use super::edit_model::{CanvasPoint, CropRect, EditColor, EditDocument, EditOp};
@@ -107,8 +108,8 @@ pub(super) struct ImageEditorInner {
     draw_sidebar: gtk::Box,
     selection: RefCell<Option<selection::Selection>>,
     crop_pill: gtk::Box,
-    text_pill: gtk::Box,
-    pub(super) text_entry: Entry,
+    text_editor: std::cell::OnceCell<text::TextEditor>,
+    text_style: RefCell<crate::image::edit_model::TextStyle>,
     info_pill: gtk::Box,
     dimensions_label: Label,
     pub(super) status_label: Label,
@@ -235,22 +236,6 @@ impl ImageEditor {
         crop_pill.append(&cancel_crop_btn);
         canvas_overlay.add_overlay(&crop_pill);
 
-        // Floating bottom-center pill for Text tool input.
-        let text_pill = gtk::Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::End)
-            .margin_bottom(14)
-            .build();
-        text_pill.add_css_class("edit-floating-pill");
-        text_pill.set_visible(false);
-        let text_entry = Entry::new();
-        text_entry.set_placeholder_text(Some("Type text, then click image to place…"));
-        text_entry.set_width_chars(28);
-        text_pill.append(&text_entry);
-        canvas_overlay.add_overlay(&text_pill);
-
         // Subtle bottom-left floating badge for dimensions & status messages.
         let info_pill = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
@@ -292,7 +277,10 @@ impl ImageEditor {
         let ellipse_btn =
             icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
         let arrow_btn = icon_tool_toggle(DrawTool::Arrow, "Arrow (click again to unselect)");
-        let text_btn = icon_tool_toggle(DrawTool::Text, "Text (click again to unselect)");
+        let text_btn = icon_tool_toggle(
+            DrawTool::Text,
+            "Click to add or edit text. Double-click text in Pan to edit.",
+        );
         let eyedropper_btn = icon_tool_toggle(
             DrawTool::Eyedropper,
             "Eyedropper: click canvas to sample color",
@@ -368,8 +356,8 @@ impl ImageEditor {
             draw_sidebar,
             selection: RefCell::new(None),
             crop_pill,
-            text_pill,
-            text_entry,
+            text_editor: std::cell::OnceCell::new(),
+            text_style: RefCell::default(),
             info_pill,
             dimensions_label,
             status_label,
@@ -465,7 +453,8 @@ impl ImageEditor {
     }
 
     pub fn is_popover_open(&self) -> bool {
-        self.inner.color_picker.is_open()
+        self.inner.text_open()
+            || self.inner.color_picker.is_open()
             || self.inner.stroke_width.is_open()
             || self.inner.font_size.is_open()
     }
@@ -697,7 +686,7 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
-        self.text_entry.set_text("");
+        self.dismiss_text();
         *self.view.borrow_mut() = ViewTransform::default();
 
         if let Some(fallback) = preferred_fallback_extension(&path) {
@@ -727,11 +716,10 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
-        self.text_entry.set_text("");
+        self.dismiss_text();
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
         self.crop_pill.set_visible(false);
-        self.text_pill.set_visible(false);
     }
 
     fn select_top_mode(&self, mode: TopMode) {
@@ -753,9 +741,6 @@ impl ImageEditorInner {
         }
         self.draw_sidebar.set_visible(mode == TopMode::Draw);
         self.refresh_controls();
-        if mode == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
-            self.text_entry.grab_focus();
-        }
         self.area.queue_draw();
     }
 
@@ -777,9 +762,6 @@ impl ImageEditorInner {
         }
         *self.draft.borrow_mut() = None;
         self.refresh_controls();
-        if self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text) {
-            self.text_entry.grab_focus();
-        }
         self.area.queue_draw();
     }
 
@@ -960,10 +942,9 @@ impl ImageEditorInner {
         let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
         self.crop_pill.set_visible(has_crop);
 
-        let show_text_pill =
+        let show_font_size =
             self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text);
-        self.text_pill.set_visible(show_text_pill);
-        self.font_size.show(show_text_pill);
+        self.font_size.show(show_font_size);
         self.stroke_width.show(
             self.top_mode.get() == TopMode::Draw
                 && matches!(

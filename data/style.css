@@ -208,6 +208,8 @@ window.minimal-media menubutton.edit-size > button:checked {
   font-weight: bold;
 }
 
+popover.edit-text-popup > contents,
+popover.edit-text-popup > arrow,
 popover.edit-size-popup > contents,
 popover.edit-size-popup > arrow {
   background-color: #202630;
@@ -215,11 +217,21 @@ popover.edit-size-popup > arrow {
   border: 1px solid #40516a;
 }
 
+popover.edit-text-popup > contents,
 popover.edit-size-popup > contents {
   padding: 14px;
   border-radius: 12px;
 }
 
+popover.edit-text-popup textview,
+popover.edit-text-popup textview text {
+  background: #141921;
+  color: #edf3fa;
+  caret-color: #7cc7ff;
+}
+
+popover.edit-text-popup spinbutton,
+popover.edit-text-popup button,
 popover.edit-size-popup entry,
 popover.edit-size-popup button {
   min-width: 26px;
@@ -232,6 +244,9 @@ popover.edit-size-popup button {
   font-variant-numeric: tabular-nums;
 }
 
+popover.edit-text-popup button:checked,
+popover.edit-text-popup button.suggested-action,
+popover.edit-text-popup button:hover,
 popover.edit-size-popup button.current,
 popover.edit-size-popup button:hover,
 popover.edit-size-popup entry:focus-within {

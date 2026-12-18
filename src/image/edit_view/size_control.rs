@@ -89,6 +89,10 @@ impl SizeControl {
         self.adjustment.value()
     }
 
+    pub fn set_value(&self, value: f64) {
+        self.adjustment.set_value(value);
+    }
+
     pub fn is_open(&self) -> bool {
         self.button.popover().is_some_and(|p| p.is_visible())
     }

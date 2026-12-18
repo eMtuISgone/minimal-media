@@ -59,11 +59,13 @@ impl ImageEditorInner {
         let click = GestureClick::new();
         click.set_button(gtk::gdk::BUTTON_PRIMARY);
         let weak = Rc::downgrade(self);
-        click.connect_released(move |_gesture, _n_press, x, y| {
+        click.connect_released(move |_gesture, n_press, x, y| {
             if let Some(inner) = weak.upgrade() {
-                if inner.top_mode.get() == TopMode::Draw {
+                if n_press == 2 && inner.is_idle() {
+                    inner.open_text(x, y, false);
+                } else if inner.top_mode.get() == TopMode::Draw {
                     match inner.draw_tool.get() {
-                        Some(DrawTool::Text) => inner.place_text_at_widget(x, y),
+                        Some(DrawTool::Text) => inner.open_text(x, y, true),
                         Some(DrawTool::Eyedropper) => inner.pick_color_at_widget(x, y),
                         _ => {}
                     }
@@ -127,26 +129,6 @@ impl ImageEditorInner {
             self.set_draw_tool_selection(restore_tool);
             self.refresh_controls();
         }
-    }
-
-    fn place_text_at_widget(&self, vx: f64, vy: f64) {
-        let text = self.text_entry.text().trim().to_string();
-        if text.is_empty() {
-            self.status_label.set_text("Type text first, then click");
-            self.text_entry.grab_focus();
-            return;
-        }
-        let Some(pos) = self.widget_to_canvas_point(vx, vy) else {
-            return;
-        };
-        let font_size = self.font_size.value();
-        self.push_op(EditOp::Text {
-            position: pos,
-            text,
-            color: self.color.get(),
-            font_size,
-        });
-        self.status_label.set_text("Text placed");
     }
 
     fn is_click_only_draw_tool(&self) -> bool {
@@ -407,7 +389,7 @@ impl ImageEditorInner {
         self.area.queue_draw();
     }
 
-    fn widget_to_canvas_point(&self, vx: f64, vy: f64) -> Option<CanvasPoint> {
+    pub(super) fn widget_to_canvas_point(&self, vx: f64, vy: f64) -> Option<CanvasPoint> {
         self.canvas_position(vx, vy).map(|(point, _)| point)
     }
 
