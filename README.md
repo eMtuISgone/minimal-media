@@ -27,7 +27,7 @@
   - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
   - In Draw, select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
-  - In **Draw → Select**, click a drawing or text to select it. Drag to move, drag a corner to resize or move either endpoint of an arrow. Choose a swatch or close the custom picker to recolor. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
+  - In **Pan** or **Draw** with no tool active, left-click a drawing or text to select it. Left-drag to move it or drag empty space to pan. Right-drag an object to resize it from the nearest corner or arrow endpoint. Open Draw and choose a swatch or close the custom picker to recolor. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
   - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.

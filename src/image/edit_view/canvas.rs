@@ -72,36 +72,39 @@ impl ImageEditorInner {
         });
         self.area.add_controller(click);
 
-        let drag = GestureDrag::new();
-        drag.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let weak_begin = Rc::downgrade(self);
-        drag.connect_drag_begin(move |_gesture, start_x, start_y| {
-            if let Some(inner) = weak_begin.upgrade() {
-                inner.begin_drag(start_x, start_y);
-            }
-        });
-        let weak_update = Rc::downgrade(self);
-        drag.connect_drag_update(move |_gesture, offset_x, offset_y| {
-            if let Some(inner) = weak_update.upgrade() {
-                inner.update_drag(offset_x, offset_y);
-            }
-        });
-        let weak_end = Rc::downgrade(self);
-        drag.connect_drag_end(move |_gesture, offset_x, offset_y| {
-            if let Some(inner) = weak_end.upgrade() {
-                inner.end_drag(offset_x, offset_y);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        drag.connect_cancel(move |_, _| {
-            if let Some(inner) = weak.upgrade() {
-                if inner.selecting() {
-                    inner.drag_origin_widget.set(None);
-                    inner.clear_selection();
+        for button in [gtk::gdk::BUTTON_PRIMARY, gtk::gdk::BUTTON_SECONDARY] {
+            let drag = GestureDrag::new();
+            drag.set_button(button);
+            let weak_begin = Rc::downgrade(self);
+            drag.connect_drag_begin(move |_gesture, start_x, start_y| {
+                if let Some(inner) = weak_begin.upgrade() {
+                    inner.begin_drag(start_x, start_y, button == gtk::gdk::BUTTON_SECONDARY);
                 }
-            }
-        });
-        self.area.add_controller(drag);
+            });
+            let weak_update = Rc::downgrade(self);
+            drag.connect_drag_update(move |_gesture, offset_x, offset_y| {
+                if let Some(inner) = weak_update.upgrade() {
+                    inner.update_drag(offset_x, offset_y);
+                }
+            });
+            let weak_end = Rc::downgrade(self);
+            drag.connect_drag_end(move |_gesture, offset_x, offset_y| {
+                if let Some(inner) = weak_end.upgrade() {
+                    inner.end_drag(offset_x, offset_y);
+                }
+            });
+            let weak = Rc::downgrade(self);
+            drag.connect_cancel(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    if inner.is_idle() {
+                        inner.view.borrow_mut().drag_start_pan = None;
+                        inner.drag_origin_widget.set(None);
+                        inner.clear_selection();
+                    }
+                }
+            });
+            self.area.add_controller(drag);
+        }
     }
 
     fn pick_color_at_widget(&self, vx: f64, vy: f64) {
@@ -154,11 +157,19 @@ impl ImageEditorInner {
             )
     }
 
-    fn begin_drag(&self, start_x: f64, start_y: f64) {
+    fn begin_drag(&self, start_x: f64, start_y: f64, resize: bool) {
+        if resize && !self.is_idle() {
+            return;
+        }
         self.drag_origin_widget.set(Some((start_x, start_y)));
-        if self.is_panning_mode() {
-            let mut view = self.view.borrow_mut();
-            view.drag_start_pan = Some((view.pan_x, view.pan_y));
+        if self.is_idle() {
+            if let Some((pt, zoom)) = self.canvas_position(start_x, start_y) {
+                self.begin_selection(pt, zoom, resize);
+            }
+            if !resize && self.selection.borrow().is_none() {
+                let mut view = self.view.borrow_mut();
+                view.drag_start_pan = Some((view.pan_x, view.pan_y));
+            }
             return;
         }
 
@@ -174,19 +185,6 @@ impl ImageEditorInner {
             }
             TopMode::Draw => match self.draw_tool.get() {
                 None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
-                Some(DrawTool::Select) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        let zoom = self.view.borrow().zoom;
-                        let zoom = if zoom > 0.0 {
-                            zoom
-                        } else {
-                            let surface = self.rendered_surface.borrow();
-                            let Some(s) = surface.as_ref() else { return };
-                            fit_zoom(s.width(), s.height(), self.area.width(), self.area.height())
-                        };
-                        self.begin_selection(pt, zoom);
-                    }
-                }
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
@@ -222,14 +220,12 @@ impl ImageEditorInner {
         let cur_x = sx + offset_x;
         let cur_y = sy + offset_y;
 
-        if self.is_panning_mode() {
+        let pan = self.view.borrow().drag_start_pan;
+        if let Some((px, py)) = pan {
             let mut view = self.view.borrow_mut();
-            if let Some((px, py)) = view.drag_start_pan {
-                view.pan_x = px + offset_x;
-                view.pan_y = py + offset_y;
-                drop(view);
-                self.area.queue_draw();
-            }
+            view.pan_x = px + offset_x;
+            view.pan_y = py + offset_y;
+            self.area.queue_draw();
             return;
         }
         if self.is_click_only_draw_tool() {
@@ -239,7 +235,7 @@ impl ImageEditorInner {
         let Some(pt) = self.widget_to_canvas_point(cur_x, cur_y) else {
             return;
         };
-        if self.selecting() {
+        if self.is_idle() {
             self.drag_selection(pt, false);
             return;
         }
@@ -264,8 +260,10 @@ impl ImageEditorInner {
 
     fn end_drag(&self, offset_x: f64, offset_y: f64) {
         let origin = self.drag_origin_widget.take();
-        if self.is_panning_mode() {
-            self.view.borrow_mut().drag_start_pan = None;
+        if origin.is_none() {
+            return;
+        }
+        if self.view.borrow_mut().drag_start_pan.take().is_some() {
             self.area.queue_draw();
             return;
         }
@@ -273,7 +271,7 @@ impl ImageEditorInner {
             return;
         }
 
-        if self.selecting() {
+        if self.is_idle() {
             if let Some((x, y)) = origin {
                 if let Some(pt) = self.widget_to_canvas_point(x + offset_x, y + offset_y) {
                     self.drag_selection(pt, true);
@@ -410,6 +408,10 @@ impl ImageEditorInner {
     }
 
     fn widget_to_canvas_point(&self, vx: f64, vy: f64) -> Option<CanvasPoint> {
+        self.canvas_position(vx, vy).map(|(point, _)| point)
+    }
+
+    fn canvas_position(&self, vx: f64, vy: f64) -> Option<(CanvasPoint, f64)> {
         let (sw, sh) = self
             .rendered_surface
             .borrow()
@@ -423,16 +425,19 @@ impl ImageEditorInner {
         } else {
             fit_zoom(sw, sh, vw, vh)
         };
-        Some(widget_to_canvas(
-            vx,
-            vy,
-            f64::from(vw),
-            f64::from(vh),
-            f64::from(sw),
-            f64::from(sh),
+        Some((
+            widget_to_canvas(
+                vx,
+                vy,
+                f64::from(vw),
+                f64::from(vh),
+                f64::from(sw),
+                f64::from(sh),
+                zoom,
+                view.pan_x,
+                view.pan_y,
+            ),
             zoom,
-            view.pan_x,
-            view.pan_y,
         ))
     }
 

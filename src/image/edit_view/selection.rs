@@ -1,5 +1,5 @@
 //! Hit testing and gesture state in each annotation's original coordinates.
-use super::{DrawTool, ImageEditorInner, TopMode};
+use super::ImageEditorInner;
 use crate::image::edit_model::{CanvasPoint as Point, EditOp, ObjectState};
 use crate::image::edit_render::{draw_annotation, text_layout};
 use gtk::cairo::{Context, ImageSurface, Matrix};
@@ -136,6 +136,14 @@ fn handles(op: &EditOp, bounds: Bounds) -> Vec<Point> {
     }
 }
 
+fn nearest_handle(op: &EditOp, bounds: Bounds, pos: Point) -> Option<(usize, f64)> {
+    handles(op, bounds)
+        .iter()
+        .enumerate()
+        .map(|(i, pt)| (i, (pt.x - pos.x).hypot(pt.y - pos.y)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 impl Drag {
     fn update(&mut self, p: Point) {
         let (dx, dy) = (p.x - self.origin.x, p.y - self.origin.y);
@@ -192,10 +200,6 @@ impl Drag {
 }
 
 impl ImageEditorInner {
-    pub(super) fn selecting(&self) -> bool {
-        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Select)
-    }
-
     pub(super) fn clear_selection(&self) -> bool {
         let had = self.selection.take().is_some();
         if had {
@@ -204,7 +208,7 @@ impl ImageEditorInner {
         had
     }
 
-    pub(super) fn begin_selection(&self, p: Point, zoom: f64) {
+    pub(super) fn begin_selection(&self, p: Point, zoom: f64, resize: bool) {
         let orig = self.original_surface.borrow();
         let doc = self.document.borrow();
         let (Some(original), Some(doc)) = (orig.as_ref(), doc.as_ref()) else {
@@ -214,6 +218,9 @@ impl ImageEditorInner {
             return;
         };
         let ops = doc.ops();
+        if ops.is_empty() {
+            return;
+        }
         let matrices = frames(original, ops);
         let tolerance = 7. / zoom;
         let selected = self.selection.take();
@@ -221,13 +228,9 @@ impl ImageEditorInner {
             let op = ops.get(sel.index)?;
             let bounds = Bounds::of(op, op.state()?, &cr);
             let pos = local(sel.frame, p);
-            handles(op, bounds)
-                .iter()
-                .enumerate()
-                .map(|(i, pt)| (i, (pt.x - pos.x).hypot(pt.y - pos.y)))
+            nearest_handle(op, bounds, pos)
                 .filter(|(_, d)| *d <= tolerance)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| (sel.index, Some(i)))
+                .map(|_| sel.index)
         });
         let target = handle.or_else(|| {
             let (w, h) = doc.current_dimensions();
@@ -251,21 +254,32 @@ impl ImageEditorInner {
                 if matches!(op, EditOp::Rect { .. } | EditOp::Ellipse { .. })
                     && hit(op, bounds, pos, -pad)
                 {
-                    interior.get_or_insert((i, None));
+                    interior.get_or_insert(i);
                 } else {
-                    return Some((i, None));
+                    return Some(i);
                 }
             }
             interior
         });
-        if let Some((index, handle)) = target {
+        if let Some(index) = target {
             let op = &ops[index];
             let Some(base) = op.state() else { return };
             let frame = matrices[index];
+            let origin = local(frame, p);
+            let bounds = Bounds::of(op, base, &cr);
+            let handle = if resize {
+                let Some((i, _)) = nearest_handle(op, bounds, origin) else {
+                    self.area.queue_draw();
+                    return;
+                };
+                Some(i)
+            } else {
+                None
+            };
             let drag = Drag {
-                origin: local(frame, p),
+                origin,
                 base,
-                bounds: Bounds::of(op, base, &cr),
+                bounds,
                 handle,
                 preview: op.clone(),
             };
@@ -475,6 +489,36 @@ mod tests {
         );
         assert_eq!(matrices[2].transform_point(20., 10.), (16., 5.));
         assert_eq!(matrices[4].transform_point(20., 10.), (20., 10.));
+    }
+
+    #[test]
+    fn right_drag_uses_the_nearest_corner_or_arrow_endpoint() {
+        let bounds = Bounds {
+            a: Point::new(20., 10.),
+            b: Point::new(40., 30.),
+        };
+        let rect = EditOp::Rect {
+            x: 20.,
+            y: 10.,
+            width: 20.,
+            height: 20.,
+            color: EditColor::RED,
+            line_width: 2.,
+        };
+        let pos = Point::new(33., 14.);
+        assert_eq!(nearest_handle(&rect, bounds, pos).unwrap().0, 1);
+        assert_eq!(nearest_handle(&arrow(), bounds, pos).unwrap().0, 0);
+        let mut drag = Drag {
+            origin: pos,
+            handle: Some(1),
+            base: rect.state().unwrap(),
+            bounds,
+            preview: rect,
+        };
+        drag.update(Point::new(43., 9.));
+        let state = drag.preview.state().unwrap();
+        assert_eq!(state.a, Point::new(20., 5.));
+        assert_eq!(state.b, Point::new(50., 30.));
     }
 
     #[test]

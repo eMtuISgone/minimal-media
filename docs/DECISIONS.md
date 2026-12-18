@@ -147,3 +147,11 @@ On release, repaint the existing output surface from the original. Rerasterizing
 a rotated vector can produce slightly different antialiasing at its edges.
 Store an inverse geometry and style record per edit. Freehand edits reuse the
 point buffer. Keep handles on the canvas and flatten saved and copied images.
+
+## Idle canvas gestures
+
+Pan and Draw with no active tool share object selection. Left-drag moves an
+object even when starting on a handle. Empty space still pans. Right-drag
+resizes directly from the nearest corner or arrow endpoint, keeping the
+opposite one fixed. Opening Draw preserves a Pan selection for recoloring.
+Wheel zoom and active drawing and crop gestures keep their existing behavior.

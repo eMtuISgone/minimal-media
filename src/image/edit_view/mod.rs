@@ -5,9 +5,9 @@
 //!   `Rotate` + `Pan / Crop / Draw` on the right.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
-//!   `Eyedropper`, `Select`), 2×3 quick color palette, 2D HSV custom color picker
+//!   `Eyedropper`), 2×3 quick color palette, 2D HSV custom color picker
 //!   popover, and contextual stroke and text size controls. Starts with no draw tool
-//!   selected (canvas pans like `Pan` mode) and clicking an active tool returns
+//!   selected (objects and canvas are draggable) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
 //! - Floating bottom overlays over the canvas for Crop confirmation, Text
 //!   entry, and subtle dimensions/status feedback.
@@ -49,7 +49,6 @@ pub(super) enum TopMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrawTool {
-    Select,
     Freehand,
     Rect,
     Ellipse,
@@ -165,7 +164,11 @@ impl ImageEditor {
             .build();
         top_bar.add_css_class("edit-toolbar");
 
-        let pan_btn = mode_toggle("Pan", "Pan & zoom canvas", None);
+        let pan_btn = mode_toggle(
+            "Pan",
+            "Drag objects to move, right-drag to resize, drag empty space to pan",
+            None,
+        );
         pan_btn.set_active(true);
         let crop_btn = mode_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
         let draw_btn = mode_toggle("Draw", "Toggle drawing & annotation sidebar", Some(&pan_btn));
@@ -283,10 +286,6 @@ impl ImageEditor {
             .halign(gtk::Align::Center)
             .build();
 
-        let select_btn = icon_tool_toggle(
-            DrawTool::Select,
-            "Select an object, drag to move, or drag a handle to resize",
-        );
         let freehand_btn =
             icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
@@ -306,10 +305,7 @@ impl ImageEditor {
         tools_grid.attach(&text_btn, 0, 2, 1, 1);
         tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
-        tools_grid.attach(&select_btn, 0, 3, 2, 1);
-
         let draw_tool_buttons = vec![
-            (select_btn, DrawTool::Select),
             (freehand_btn, DrawTool::Freehand),
             (rect_btn, DrawTool::Rect),
             (ellipse_btn, DrawTool::Ellipse),
@@ -643,7 +639,7 @@ impl ImageEditorInner {
         self.install_canvas_controllers();
     }
 
-    pub(super) fn is_panning_mode(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         self.top_mode.get() == TopMode::Pan
             || (self.top_mode.get() == TopMode::Draw && self.draw_tool.get().is_none())
     }
@@ -669,6 +665,10 @@ impl ImageEditorInner {
 
     pub(super) fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
         self.clear_selection();
+        self.sync_draw_tool(selected);
+    }
+
+    fn sync_draw_tool(&self, selected: Option<DrawTool>) {
         self.syncing_draw_tools.set(true);
         for (btn, tool) in &self.draw_tool_buttons {
             let should_be_active = selected == Some(*tool);
@@ -735,8 +735,15 @@ impl ImageEditorInner {
     }
 
     fn select_top_mode(&self, mode: TopMode) {
-        self.clear_selection();
         self.top_mode.set(mode);
+        // Keep a Pan selection available to the palette, even if Draw
+        // previously had an active tool.
+        if mode == TopMode::Draw && self.selection.borrow().is_some() {
+            self.sync_draw_tool(None);
+        }
+        if !self.is_idle() {
+            self.clear_selection();
+        }
         *self.draft.borrow_mut() = None;
         if mode != TopMode::Crop {
             self.pending_crop.set(None);

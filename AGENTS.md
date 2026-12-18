@@ -179,13 +179,15 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
   - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Select`), 2×3 quick palette, 2D HSV + HEX
+    `Ellipse`, `Arrow`, `Text`, `Eyedropper`), 2×3 quick palette, 2D HSV + HEX
     `ColorPicker` popover and one size control for the selected tool. Stroke
     width and font size use separate adjustments. Build each popover on first
     use. No size control while panning or sampling a color. Tool toggles are
     ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
     unselects it.
-  - Select moves, resizes and recolors session annotations. Keep selection
+  - In Pan and idle Draw, left-drag moves a session annotation or pans on
+    empty space. Right-drag resizes from the nearest corner or arrow endpoint.
+    Opening Draw preserves the selection for recoloring. Keep selection
     handles out of exported pixels. Store one inverse per drag and reuse the
     rendered surface for object changes. Esc clears selection first.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
