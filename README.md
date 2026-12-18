@@ -20,6 +20,7 @@
 
 - **Unified Media Library:** Opens single files, directories, or drag-and-drop media in one naturally sorted, looping folder collection. Opening a file scans its folder in the background.
 - **Fast Image Viewer & Annotator (`image-edit`):**
+  - The shield in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
   - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
   - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still load the full image.
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
@@ -109,6 +110,19 @@ make install
   ```
 
 ---
+
+### Private EXIF cleanup
+
+The shield lists the categories found before writing a copy. These may include GPS,
+timestamps, author and copyright text, device identifiers, comments, software
+history, maker notes and embedded previews. Camera and lens models, orientation,
+color profiles and exposure settings are preserved when stored separately from
+the removed fields. Existing files are never replaced. A numeric suffix avoids
+name conflicts.
+
+This is a targeted EXIF tool. Other metadata such as standalone XMP, IPTC,
+PNG text, custom fields, the filename and visible image content can still
+identify people or places. Review these separately before sharing.
 
 ## 3. Controls & Shortcuts
 

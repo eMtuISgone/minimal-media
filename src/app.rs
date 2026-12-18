@@ -1,6 +1,8 @@
 //! GTK application shell, active media state and image/player integration.
 
 mod info;
+#[cfg(feature = "image-edit")]
+mod privacy;
 
 use std::cell::{Cell, RefCell};
 #[cfg(any(feature = "trim", feature = "image-edit"))]
@@ -116,6 +118,8 @@ fn load_application_css() {
 struct AppController {
     window: ApplicationWindow,
     header_bar: HeaderBar,
+    #[cfg(feature = "image-edit")]
+    cleaning: Cell<bool>,
     info_panel: RefCell<Option<info::Panel>>,
     title_label: Label,
     content: gtk::Box,
@@ -172,9 +176,16 @@ impl AppController {
         header_bar.pack_start(&info_button);
 
         // `pack_end` arranges children right-to-left, so packing `zoom_in`
-        // before `zoom_out` places `[ − ] [ + ] [ Fit ] [ Rotate ] [ Fullscreen ] [ Edit ]`.
+        // before `zoom_out` places the zoom buttons together on the left.
         header_bar.pack_end(&edit_button);
         header_bar.pack_end(&fullscreen_button);
+        #[cfg(feature = "image-edit")]
+        let privacy_button = toolbar_icon_button(
+            HeaderIcon::Privacy,
+            "Review private EXIF data and save a cleaned copy (JPEG, PNG, WebP)",
+        );
+        #[cfg(feature = "image-edit")]
+        header_bar.pack_end(&privacy_button);
         header_bar.pack_end(&rotate_button);
         header_bar.pack_end(&fit_button);
         header_bar.pack_end(&zoom_in_button);
@@ -232,6 +243,8 @@ impl AppController {
         let controller = Self {
             window,
             header_bar,
+            #[cfg(feature = "image-edit")]
+            cleaning: Cell::new(false),
             info_panel: RefCell::new(None),
             title_label,
             content,
@@ -249,6 +262,8 @@ impl AppController {
             toolbar: ToolbarButtons {
                 open: open_button,
                 info: info_button,
+                #[cfg(feature = "image-edit")]
+                privacy: privacy_button,
                 fullscreen: fullscreen_button,
                 fit: fit_button,
                 zoom_out: zoom_out_button,
@@ -314,7 +329,7 @@ impl AppController {
         self.window.connect_close_request(move |_| {
             if let Some(controller) = weak.upgrade() {
                 #[cfg(feature = "image-edit")]
-                if controller.image_editor.is_saving() {
+                if controller.image_editor.is_saving() || controller.cleaning.get() {
                     return gtk::glib::Propagation::Stop;
                 }
                 controller.close_info();
@@ -322,6 +337,16 @@ impl AppController {
             }
             gtk::glib::Propagation::Proceed
         });
+
+        #[cfg(feature = "image-edit")]
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.privacy.connect_clicked(move |_| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.review_privacy();
+                }
+            });
+        }
 
         // GDK reports the Back/Forward side buttons as 8/9 on Linux.
         self.bind_navigation(&self.previous_button, 8, Self::navigate_previous);
@@ -1391,6 +1416,18 @@ impl AppController {
         let has_image = current_kind == Some(MediaKind::Image);
         let editing = self.is_image_editor_open();
 
+        #[cfg(feature = "image-edit")]
+        {
+            self.toolbar.privacy.set_visible(has_image);
+            self.toolbar.privacy.set_sensitive(
+                !editing
+                    && !self.cleaning.get()
+                    && library
+                        .as_ref()
+                        .and_then(MediaLibrary::current)
+                        .is_some_and(|item| crate::image::privacy::supported(&item.path)),
+            );
+        }
         self.toolbar.info.set_sensitive(current_kind.is_some());
         self.previous_button.set_sensitive(can_previous);
         self.next_button.set_sensitive(can_next);
@@ -1482,6 +1519,8 @@ impl Drop for AppController {
 struct ToolbarButtons {
     open: Button,
     info: Button,
+    #[cfg(feature = "image-edit")]
+    privacy: Button,
     fullscreen: Button,
     fit: Button,
     zoom_out: Button,
@@ -1496,6 +1535,8 @@ enum HeaderIcon {
     Previous,
     Next,
     Info,
+    #[cfg(feature = "image-edit")]
+    Privacy,
     ZoomOut,
     ZoomIn,
     Fit,
@@ -1545,6 +1586,20 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.line_to(w * 0.86, h * 0.78);
             cr.line_to(w * 0.14, h * 0.78);
             cr.close_path();
+            let _ = cr.stroke();
+        }
+        #[cfg(feature = "image-edit")]
+        HeaderIcon::Privacy => {
+            cr.set_line_width(1.35);
+            cr.move_to(8.0, 1.25);
+            cr.line_to(14.0, 3.5);
+            cr.curve_to(14.0, 9.0, 13.0, 12.0, 8.0, 14.75);
+            cr.curve_to(3.0, 12.0, 2.0, 9.0, 2.0, 3.5);
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.move_to(5.5, 7.5);
+            cr.line_to(7.25, 9.25);
+            cr.line_to(10.75, 5.75);
             let _ = cr.stroke();
         }
         HeaderIcon::Info => {

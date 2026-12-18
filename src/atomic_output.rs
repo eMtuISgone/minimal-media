@@ -24,9 +24,13 @@ pub(crate) struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
     pub(crate) fn reserve(path: &Path) -> Result<Self, String> {
-        fs::File::create_new(path)
+        Self::reserve_open(path).map(|(guard, _)| guard)
+    }
+
+    pub(crate) fn reserve_open(path: &Path) -> Result<(Self, fs::File), String> {
+        let file = fs::File::create_new(path)
             .map_err(|error| format!("Could not reserve temporary output: {error}"))?;
-        Ok(Self(Some(path.to_owned())))
+        Ok((Self(Some(path.to_owned())), file))
     }
 
     pub(crate) fn disarm(&mut self) {

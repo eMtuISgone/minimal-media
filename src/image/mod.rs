@@ -7,6 +7,8 @@ pub mod edit_render;
 #[cfg(feature = "image-edit")]
 pub mod edit_view;
 mod pixels;
+#[cfg(feature = "image-edit")]
+pub(crate) mod privacy;
 mod viewer;
 
 #[cfg(feature = "image-edit")]

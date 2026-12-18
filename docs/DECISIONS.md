@@ -109,3 +109,19 @@ A compact Cairo information icon anchors a rounded GTK popover with an
 upward arrow. Keep the header visible while the popover is open in fullscreen.
 The editor hides the header, so keyboard requests there use the top of the
 editor. Closing cancels the query and detaches the popover from its parent.
+
+## Selective EXIF cleanup
+
+The image-edit shield reviews EXIF categories before the user confirms a new
+sibling copy. Cancel is the default. Keep ordinary technical data including
+orientation, exposure and camera/lens models. Remove location, identity,
+timestamps, free text, manufacturer notes, associated preview directories
+and embedded editing records that could reveal personal details. Standalone
+XMP, IPTC and other metadata remain outside this operation.
+
+Scan JPEG markers, PNG chunks or WebP chunks on a GIO worker. Reject multiple
+EXIF blocks and blocks over 2 MiB. Rebuild TIFF directories in zeroed storage
+at the original offsets so removed payloads and preview bytes are discarded.
+Stream the remaining file unchanged, including compressed image data and ICC
+profiles. Update the PNG EXIF checksum. Check the staged EXIF and source
+length and modification time before atomic publication without overwrite.
