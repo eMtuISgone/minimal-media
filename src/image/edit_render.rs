@@ -78,6 +78,12 @@ pub fn sample_surface_color(surface: &mut ImageSurface, x: i32, y: i32) -> Optio
 /// the operation changes canvas geometry (`Rotate90Cw`, `Crop`) and requires a
 /// full surface rebuild.
 pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<bool, String> {
+    let cr = Context::new(surface)
+        .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+    draw_annotation(&cr, op)
+}
+
+pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String> {
     match op {
         EditOp::Rotate90Cw | EditOp::Crop(_) => Ok(false),
         EditOp::Rect {
@@ -88,9 +94,7 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
             color,
             line_width,
         } => {
-            let cr = Context::new(surface)
-                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-            draw_rect(&cr, *x, *y, *width, *height, *color, *line_width)?;
+            draw_rect(cr, *x, *y, *width, *height, *color, *line_width)?;
             Ok(true)
         }
         EditOp::Ellipse {
@@ -101,9 +105,7 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
             color,
             line_width,
         } => {
-            let cr = Context::new(surface)
-                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-            draw_ellipse(&cr, *x, *y, *width, *height, *color, *line_width)?;
+            draw_ellipse(cr, *x, *y, *width, *height, *color, *line_width)?;
             Ok(true)
         }
         EditOp::Arrow {
@@ -112,9 +114,7 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
             color,
             line_width,
         } => {
-            let cr = Context::new(surface)
-                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-            draw_arrow(&cr, start.x, start.y, end.x, end.y, *color, *line_width)?;
+            draw_arrow(cr, start.x, start.y, end.x, end.y, *color, *line_width)?;
             Ok(true)
         }
         EditOp::Freehand {
@@ -122,9 +122,7 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
             color,
             line_width,
         } => {
-            let cr = Context::new(surface)
-                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-            draw_freehand(&cr, points, *color, *line_width)?;
+            draw_freehand(cr, points, *color, *line_width)?;
             Ok(true)
         }
         EditOp::Text {
@@ -133,9 +131,7 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
             color,
             font_size,
         } => {
-            let cr = Context::new(surface)
-                .map_err(|error| format!("Could not create Cairo context: {error}"))?;
-            draw_text(&cr, position.x, position.y, text, *color, *font_size)?;
+            draw_text(cr, position.x, position.y, text, *color, *font_size)?;
             Ok(true)
         }
     }
@@ -322,6 +318,18 @@ pub fn draw_freehand(
         .map_err(|error| format!("Could not draw freehand stroke: {error}"))
 }
 
+pub(super) fn text_layout(cr: &Context, text: &str, size: f64) -> pango::Layout {
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut font = FontDescription::new();
+    font.set_family("Sans");
+    font.set_weight(Weight::Bold);
+    font.set_absolute_size(size * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&font));
+    layout.set_text(text);
+
+    layout
+}
+
 /// Draws text via PangoCairo with full Unicode/font fallback and multi-line
 /// support, plus a subtle dark drop shadow for readability over bright images.
 ///
@@ -339,14 +347,7 @@ pub fn draw_text(
         return Ok(());
     }
     let size = font_size.clamp(8.0, 256.0);
-    let layout = pangocairo::functions::create_layout(cr);
-    let mut font = FontDescription::new();
-    font.set_family("Sans");
-    font.set_weight(Weight::Bold);
-    font.set_absolute_size(size * f64::from(pango::SCALE));
-    layout.set_font_description(Some(&font));
-    layout.set_text(text);
-
+    let layout = text_layout(cr, text, size);
     let baseline = f64::from(layout.baseline()) / f64::from(pango::SCALE);
     let top_y = y - baseline;
     let shadow_offset = (size * 0.06).clamp(1.0, 4.0);

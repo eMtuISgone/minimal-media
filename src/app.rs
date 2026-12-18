@@ -578,6 +578,9 @@ impl AppController {
                     }
                 }
                 if key == gdk::Key::Escape {
+                    if controller.image_editor.clear_selection() {
+                        return gtk::glib::Propagation::Stop;
+                    }
                     if controller.is_fullscreen() {
                         controller.exit_fullscreen();
                     } else {

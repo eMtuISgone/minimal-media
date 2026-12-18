@@ -134,3 +134,16 @@ size. Each GTK adjustment feeds the toolbar display, slider, numeric input,
 presets and canvas. Create the corresponding popover on first use and reuse
 it. Size changes affect future operations without modifying edit history or
 allocating a new image surface. Scrolling on the canvas still zooms.
+
+## Editing annotations in the current session
+
+Keep the operation order and store annotations in the coordinates in which
+they were created. Compose subsequent crop and rotation transforms for hit
+testing and drawing. Prefer visible strokes over hollow interiors. Use corners
+for resizing, endpoints for arrows and proportional font sizing for text.
+
+During a drag, preview only the selected object's changes on the GTK canvas.
+On release, repaint the existing output surface from the original. Rerasterizing
+a rotated vector can produce slightly different antialiasing at its edges.
+Store an inverse geometry and style record per edit. Freehand edits reuse the
+point buffer. Keep handles on the canvas and flatten saved and copied images.

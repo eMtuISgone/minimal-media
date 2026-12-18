@@ -98,11 +98,13 @@ src/image/viewer.rs                   ImageViewer: coalescing decode worker, SVG
 src/image/viewer/decode.rs            Preview and full-resolution decoding, EXIF orientation
 src/image/pixels.rs                   Shared Cairo, clipboard and encoder pixel conversions
 src/image/edit_model.rs               EditOp, EditDocument (revision-tracked Undo/Redo/Reset/Save), CropRect, EditColor (RGB/HSL/HSV/HEX)
+src/image/edit_model/object.rs        Compact annotation geometry and style for object history
 src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler
 src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
 src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
+src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
 src/image/edit_view/size_control.rs   Contextual size popovers, slider, numeric input and presets
 src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
@@ -177,12 +179,15 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
   - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`), 2×3 quick palette, 2D HSV + HEX
+    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Select`), 2×3 quick palette, 2D HSV + HEX
     `ColorPicker` popover and one size control for the selected tool. Stroke
     width and font size use separate adjustments. Build each popover on first
     use. No size control while panning or sampling a color. Tool toggles are
     ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
     unselects it.
+  - Select moves, resizes and recolors session annotations. Keep selection
+    handles out of exported pixels. Store one inverse per drag and reuse the
+    rendered surface for object changes. Esc clears selection first.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
     `original_edited.ext` (`.png` fallback for read-only formats like WebP),
     `fsync`s a sibling temp file, and atomically renames after overwrite

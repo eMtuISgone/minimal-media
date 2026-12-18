@@ -5,7 +5,7 @@
 //!   `Rotate` + `Pan / Crop / Draw` on the right.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
-//!   `Eyedropper`), 2×3 quick color palette, 2D HSV custom color picker
+//!   `Eyedropper`, `Select`), 2×3 quick color palette, 2D HSV custom color picker
 //!   popover, and contextual stroke and text size controls. Starts with no draw tool
 //!   selected (canvas pans like `Pan` mode) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
@@ -15,6 +15,7 @@
 mod canvas;
 mod color_picker;
 mod save;
+mod selection;
 mod size_control;
 mod widgets;
 
@@ -48,6 +49,7 @@ pub(super) enum TopMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrawTool {
+    Select,
     Freehand,
     Rect,
     Ellipse,
@@ -104,6 +106,7 @@ pub(super) struct ImageEditorInner {
     pub(super) area: DrawingArea,
     pan_button: ToggleButton,
     draw_sidebar: gtk::Box,
+    selection: RefCell<Option<selection::Selection>>,
     crop_pill: gtk::Box,
     text_pill: gtk::Box,
     pub(super) text_entry: Entry,
@@ -280,6 +283,10 @@ impl ImageEditor {
             .halign(gtk::Align::Center)
             .build();
 
+        let select_btn = icon_tool_toggle(
+            DrawTool::Select,
+            "Select an object, drag to move, or drag a handle to resize",
+        );
         let freehand_btn =
             icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
@@ -299,7 +306,10 @@ impl ImageEditor {
         tools_grid.attach(&text_btn, 0, 2, 1, 1);
         tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
+        tools_grid.attach(&select_btn, 0, 3, 2, 1);
+
         let draw_tool_buttons = vec![
+            (select_btn, DrawTool::Select),
             (freehand_btn, DrawTool::Freehand),
             (rect_btn, DrawTool::Rect),
             (ellipse_btn, DrawTool::Ellipse),
@@ -360,6 +370,7 @@ impl ImageEditor {
             area,
             pan_button,
             draw_sidebar,
+            selection: RefCell::new(None),
             crop_pill,
             text_pill,
             text_entry,
@@ -463,6 +474,10 @@ impl ImageEditor {
             || self.inner.font_size.is_open()
     }
 
+    pub fn clear_selection(&self) -> bool {
+        self.inner.clear_selection()
+    }
+
     pub fn undo(&self) {
         self.inner.undo();
     }
@@ -533,6 +548,7 @@ impl ImageEditorInner {
             btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     inner.set_active_color(chosen_color);
+                    inner.recolor_selected();
                 }
             });
         }
@@ -541,6 +557,13 @@ impl ImageEditorInner {
         self.color_picker.set_on_changed(move |color| {
             if let Some(inner) = weak.upgrade() {
                 inner.apply_color_from_picker(color);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.color_picker.on_closed(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.recolor_selected();
             }
         });
 
@@ -645,6 +668,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
+        self.clear_selection();
         self.syncing_draw_tools.set(true);
         for (btn, tool) in &self.draw_tool_buttons {
             let should_be_active = selected == Some(*tool);
@@ -711,6 +735,7 @@ impl ImageEditorInner {
     }
 
     fn select_top_mode(&self, mode: TopMode) {
+        self.clear_selection();
         self.top_mode.set(mode);
         *self.draft.borrow_mut() = None;
         if mode != TopMode::Crop {
@@ -774,6 +799,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn push_op(&self, op: EditOp) {
+        self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
         if let Some(doc) = self.document.borrow_mut().as_mut() {
@@ -816,28 +842,33 @@ impl ImageEditorInner {
     }
 
     fn undo(&self) {
+        self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
-        let (changed, reset_view) = match self.document.borrow_mut().as_mut() {
+        let (changed, reset_view, modified) = match self.document.borrow_mut().as_mut() {
             Some(doc) => {
                 let geometry_op = doc
                     .ops()
                     .last()
                     .is_some_and(|op| matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_)));
+                let modified = doc.last_modified_object().is_some();
                 let undone = doc.undo();
-                (undone, undone && geometry_op)
+                (undone, undone && geometry_op && !modified, modified)
             }
-            None => (false, false),
+            None => (false, false, false),
         };
         if reset_view {
             self.reset_view_preserving_pointer();
         }
-        if changed {
+        if modified {
+            self.repaint_objects();
+        } else if changed {
             self.rebuild_rendered_surface();
         }
     }
 
     fn redo(&self) {
+        self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
         let changed = self
@@ -845,12 +876,22 @@ impl ImageEditorInner {
             .borrow_mut()
             .as_mut()
             .is_some_and(EditDocument::redo);
-        if changed {
+        if changed
+            && self
+                .document
+                .borrow()
+                .as_ref()
+                .and_then(EditDocument::last_modified_object)
+                .is_some()
+        {
+            self.repaint_objects();
+        } else if changed {
             self.render_last_op();
         }
     }
 
     fn reset(&self) {
+        self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
         if let Some(doc) = self.document.borrow_mut().as_mut() {

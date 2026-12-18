@@ -24,9 +24,10 @@
   - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
   - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still load the full image.
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
-  - Cropping, rotation, and redo reuse the current rendering to avoid replaying previous edits.
+  - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
   - In Draw, select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
+  - In **Draw → Select**, click a drawing or text to select it. Drag to move, drag a corner to resize or move either endpoint of an arrow. Choose a swatch or close the custom picker to recolor. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
   - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.

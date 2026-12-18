@@ -3,8 +3,10 @@
 //!
 //! All edits are stored as an ordered list of [`EditOp`] values layered over
 //! the untouched original image surface. Each operation acts on the canvas
-//! produced by the preceding operations, keeping Undo/Redo/Reset trivial and
-//! exact.
+//! produced by the preceding operations. History stores inverse actions.
+
+mod object;
+pub(super) use object::ObjectState;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -293,14 +295,23 @@ pub enum EditOp {
     },
 }
 
+// Indices remain stable because annotations are updated in place and only
+// the last operation can be popped. A new branch clears the redo stack.
+#[derive(Debug, Clone)]
+enum Action {
+    Pop,
+    Push(Box<EditOp>),
+    Modify(usize, Box<ObjectState>),
+}
+
 /// Ordered list of editing operations with Undo/Redo/Reset and save-state tracking.
 #[derive(Debug, Clone)]
 pub struct EditDocument {
     original_width: i32,
     original_height: i32,
     ops: Vec<EditOp>,
-    op_revisions: Vec<u64>,
-    redo_stack: Vec<(EditOp, u64)>,
+    history: Vec<(Action, u64)>,
+    redo_stack: Vec<(Action, u64)>,
     saved_revision: u64,
     next_revision: u64,
 }
@@ -311,7 +322,7 @@ impl EditDocument {
             original_width: original_width.max(MIN_IMAGE_DIMENSION),
             original_height: original_height.max(MIN_IMAGE_DIMENSION),
             ops: Vec::new(),
-            op_revisions: Vec::new(),
+            history: Vec::new(),
             redo_stack: Vec::new(),
             saved_revision: 0,
             next_revision: 1,
@@ -323,7 +334,7 @@ impl EditDocument {
     }
 
     pub(super) fn current_revision(&self) -> u64 {
-        self.op_revisions.last().copied().unwrap_or(0)
+        self.history.last().map_or(0, |(_, rev)| *rev)
     }
 
     /// Returns `true` when the current edit state differs from the last saved
@@ -355,36 +366,77 @@ impl EditDocument {
         !self.redo_stack.is_empty()
     }
 
-    pub fn push(&mut self, op: EditOp) {
+    fn record(&mut self, inverse: Action) {
         let rev = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
-        self.ops.push(op);
-        self.op_revisions.push(rev);
+        self.history.push((inverse, rev));
         self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self) -> bool {
-        if let (Some(op), Some(rev)) = (self.ops.pop(), self.op_revisions.pop()) {
-            self.redo_stack.push((op, rev));
-            true
-        } else {
-            false
+    pub fn push(&mut self, op: EditOp) {
+        self.ops.push(op);
+        self.record(Action::Pop);
+    }
+
+    pub(super) fn modify(&mut self, index: usize, next: ObjectState) -> bool {
+        let Some(old) = self.ops.get(index).and_then(EditOp::state) else {
+            return false;
+        };
+        if old == next {
+            return false;
+        }
+        self.ops[index].set_state(old, next);
+        self.record(Action::Modify(index, Box::new(old)));
+        true
+    }
+
+    fn apply(&mut self, action: Action) -> Action {
+        match action {
+            Action::Pop => Action::Push(Box::new(
+                self.ops.pop().expect("history references an operation"),
+            )),
+            Action::Push(op) => {
+                self.ops.push(*op);
+                Action::Pop
+            }
+            Action::Modify(index, mut state) => {
+                let op = &mut self.ops[index];
+                let current = op.state().expect("history references a drawing");
+                op.set_state(current, *state);
+                *state = current;
+                Action::Modify(index, state)
+            }
         }
     }
 
-    pub fn redo(&mut self) -> bool {
-        if let Some((op, rev)) = self.redo_stack.pop() {
-            self.ops.push(op);
-            self.op_revisions.push(rev);
-            true
-        } else {
-            false
+    pub(super) fn last_modified_object(&self) -> Option<usize> {
+        match self.history.last() {
+            Some((Action::Modify(index, _), _)) => Some(*index),
+            _ => None,
         }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((action, rev)) = self.history.pop() else {
+            return false;
+        };
+        let inverse = self.apply(action);
+        self.redo_stack.push((inverse, rev));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((action, rev)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let inverse = self.apply(action);
+        self.history.push((inverse, rev));
+        true
     }
 
     pub fn reset(&mut self) {
         self.ops.clear();
-        self.op_revisions.clear();
+        self.history.clear();
         self.redo_stack.clear();
     }
 

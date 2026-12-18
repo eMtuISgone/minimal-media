@@ -121,6 +121,10 @@ impl ColorPicker {
         self.inner.popover.popdown();
     }
 
+    pub(super) fn on_closed(&self, callback: impl Fn() + 'static) {
+        self.inner.popover.connect_closed(move |_| callback());
+    }
+
     pub(super) fn set_on_changed(&self, callback: impl Fn(EditColor) + 'static) {
         *self.inner.on_changed.borrow_mut() = Some(Box::new(callback));
     }

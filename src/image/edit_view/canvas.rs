@@ -92,6 +92,15 @@ impl ImageEditorInner {
                 inner.end_drag(offset_x, offset_y);
             }
         });
+        let weak = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                if inner.selecting() {
+                    inner.drag_origin_widget.set(None);
+                    inner.clear_selection();
+                }
+            }
+        });
         self.area.add_controller(drag);
     }
 
@@ -165,6 +174,19 @@ impl ImageEditorInner {
             }
             TopMode::Draw => match self.draw_tool.get() {
                 None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
+                Some(DrawTool::Select) => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        let zoom = self.view.borrow().zoom;
+                        let zoom = if zoom > 0.0 {
+                            zoom
+                        } else {
+                            let surface = self.rendered_surface.borrow();
+                            let Some(s) = surface.as_ref() else { return };
+                            fit_zoom(s.width(), s.height(), self.area.width(), self.area.height())
+                        };
+                        self.begin_selection(pt, zoom);
+                    }
+                }
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
@@ -217,6 +239,10 @@ impl ImageEditorInner {
         let Some(pt) = self.widget_to_canvas_point(cur_x, cur_y) else {
             return;
         };
+        if self.selecting() {
+            self.drag_selection(pt, false);
+            return;
+        }
         if let Some(draft) = self.draft.borrow_mut().as_mut() {
             match draft {
                 LiveDraft::Crop { end, .. }
@@ -247,6 +273,14 @@ impl ImageEditorInner {
             return;
         }
 
+        if self.selecting() {
+            if let Some((x, y)) = origin {
+                if let Some(pt) = self.widget_to_canvas_point(x + offset_x, y + offset_y) {
+                    self.drag_selection(pt, true);
+                }
+            }
+            return;
+        }
         if let Some((sx, sy)) = origin {
             if let Some(pt) = self.widget_to_canvas_point(sx + offset_x, sy + offset_y) {
                 if let Some(draft) = self.draft.borrow_mut().as_mut() {
@@ -425,7 +459,7 @@ impl ImageEditorInner {
         cr.scale(zoom, zoom);
         cr.translate(-f64::from(sw) / 2.0, -f64::from(sh) / 2.0);
 
-        if cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
+        if !self.paint_preview(cr, sw, sh) && cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
             let filter = if view.drag_start_pan.is_some() {
                 Filter::Bilinear
             } else {
@@ -482,6 +516,7 @@ impl ImageEditorInner {
             draw_crop_overlay(cr, rect, f64::from(sw), f64::from(sh), zoom);
         }
 
+        self.draw_selection(cr, zoom);
         cr.restore().ok();
     }
 }

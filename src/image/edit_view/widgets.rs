@@ -148,7 +148,15 @@ pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     icon.set_draw_func(move |_area, cr, width, height| {
         draw_tool_icon(cr, tool, f64::from(width), f64::from(height));
     });
-    button.set_child(Some(&icon));
+    if tool == DrawTool::Select {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        row.set_halign(gtk::Align::Center);
+        row.append(&icon);
+        row.append(&gtk::Label::new(Some("Select")));
+        button.set_child(Some(&row));
+    } else {
+        button.set_child(Some(&icon));
+    }
     button
 }
 
@@ -159,6 +167,17 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     cr.set_line_join(LineJoin::Round);
 
     match tool {
+        DrawTool::Select => {
+            cr.move_to(3.0, 1.5);
+            cr.line_to(15.0, 10.0);
+            cr.line_to(10.0, 10.5);
+            cr.line_to(13.0, 15.0);
+            cr.line_to(10.5, 16.5);
+            cr.line_to(7.5, 12.0);
+            cr.line_to(4.0, 15.5);
+            cr.close_path();
+            let _ = cr.stroke();
+        }
         DrawTool::Freehand => {
             // Smooth S-curve pen stroke
             cr.move_to(w * 0.16, h * 0.74);

@@ -1,0 +1,502 @@
+//! Hit testing and gesture state in each annotation's original coordinates.
+use super::{DrawTool, ImageEditorInner, TopMode};
+use crate::image::edit_model::{CanvasPoint as Point, EditOp, ObjectState};
+use crate::image::edit_render::{draw_annotation, text_layout};
+use gtk::cairo::{Context, ImageSurface, Matrix};
+use gtk::prelude::*;
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    a: Point,
+    b: Point,
+}
+
+impl Bounds {
+    fn corners(self) -> [Point; 4] {
+        [
+            self.a,
+            Point::new(self.b.x, self.a.y),
+            self.b,
+            Point::new(self.a.x, self.b.y),
+        ]
+    }
+
+    fn contains(self, p: Point, pad: f64) -> bool {
+        p.x >= self.a.x - pad
+            && p.x <= self.b.x + pad
+            && p.y >= self.a.y - pad
+            && p.y <= self.b.y + pad
+    }
+
+    fn of(op: &EditOp, state: ObjectState, cr: &Context) -> Self {
+        if let EditOp::Text { text, .. } = op {
+            let layout = text_layout(cr, text, state.size);
+            let (w, h) = layout.pixel_size();
+            let top = state.a.y - f64::from(layout.baseline()) / f64::from(gtk::pango::SCALE);
+            return Self {
+                a: Point::new(state.a.x, top),
+                b: Point::new(state.a.x + f64::from(w), top + f64::from(h)),
+            };
+        }
+        Self {
+            a: Point::new(state.a.x.min(state.b.x), state.a.y.min(state.b.y)),
+            b: Point::new(state.a.x.max(state.b.x), state.a.y.max(state.b.y)),
+        }
+    }
+}
+
+fn distance(p: Point, a: Point, b: Point) -> f64 {
+    let (x, y) = (b.x - a.x, b.y - a.y);
+    let len = x * x + y * y;
+    let t = if len == 0. {
+        0.
+    } else {
+        (((p.x - a.x) * x + (p.y - a.y) * y) / len).clamp(0., 1.)
+    };
+    (p.x - a.x - x * t).hypot(p.y - a.y - y * t)
+}
+
+fn hit(op: &EditOp, bounds: Bounds, p: Point, pad: f64) -> bool {
+    if !bounds.contains(p, pad) {
+        return false;
+    }
+    match op {
+        EditOp::Arrow { start, end, .. } => distance(p, *start, *end) <= pad,
+        EditOp::Freehand { points, .. } => {
+            points
+                .windows(2)
+                .any(|pair| distance(p, pair[0], pair[1]) <= pad)
+                || points.len() == 1
+        }
+        EditOp::Ellipse { .. } => {
+            let rx = (bounds.b.x - bounds.a.x) / 2.;
+            let ry = (bounds.b.y - bounds.a.y) / 2.;
+            ((p.x - bounds.a.x - rx) / (rx + pad)).hypot((p.y - bounds.a.y - ry) / (ry + pad)) <= 1.
+        }
+        _ => true,
+    }
+}
+
+// For each operation record only the transforms that happened AFTER it.
+fn frames(original: &ImageSurface, ops: &[EditOp]) -> Vec<Matrix> {
+    let (mut w, mut h) = (original.width(), original.height());
+    let mut frames = Vec::with_capacity(ops.len() + 1);
+    for op in ops {
+        let m = match op {
+            EditOp::Rotate90Cw => {
+                let m = Matrix::new(0., 1., -1., 0., f64::from(h), 0.);
+                std::mem::swap(&mut w, &mut h);
+                m
+            }
+            EditOp::Crop(r) => {
+                w = r.width;
+                h = r.height;
+                Matrix::new(1., 0., 0., 1., -f64::from(r.x), -f64::from(r.y))
+            }
+            _ => Matrix::identity(),
+        };
+        frames.push(m);
+    }
+    let mut current = Matrix::identity();
+    for frame in frames.iter_mut().rev() {
+        current = Matrix::multiply(frame, &current);
+        *frame = current;
+    }
+    frames.push(Matrix::identity());
+    frames
+}
+
+struct Drag {
+    origin: Point,
+    handle: Option<usize>,
+    base: ObjectState,
+    bounds: Bounds,
+    preview: EditOp,
+}
+
+pub(super) struct Selection {
+    index: usize,
+    frame: Matrix,
+    drag: Option<Drag>,
+}
+
+fn local(frame: Matrix, p: Point) -> Point {
+    let (x, y) = frame
+        .try_invert()
+        .unwrap_or_default()
+        .transform_point(p.x, p.y);
+    Point::new(x, y)
+}
+
+fn handles(op: &EditOp, bounds: Bounds) -> Vec<Point> {
+    match op {
+        EditOp::Arrow { start, end, .. } => vec![*start, *end],
+        EditOp::Freehand { .. } if bounds.a == bounds.b => Vec::new(),
+        _ => bounds.corners().to_vec(),
+    }
+}
+
+impl Drag {
+    fn update(&mut self, p: Point) {
+        let (dx, dy) = (p.x - self.origin.x, p.y - self.origin.y);
+        let mut next = self.base;
+        if dx == 0. && dy == 0. {
+            if let Some(old) = self.preview.state() {
+                self.preview.set_state(old, next);
+            }
+            return;
+        }
+        match self.handle {
+            None => next.translate(dx, dy),
+            Some(i) if matches!(self.preview, EditOp::Arrow { .. }) => {
+                let end = if i == 0 { &mut next.a } else { &mut next.b };
+                end.x += dx;
+                end.y += dy;
+                if (next.a.x - next.b.x).hypot(next.a.y - next.b.y) < 2. {
+                    return;
+                }
+            }
+            Some(i) => {
+                let corners = self.bounds.corners();
+                let fixed = corners[(i + 2) % 4];
+                let corner = corners[i];
+                let (x, y) = (corner.x - fixed.x, corner.y - fixed.y);
+                if matches!(self.preview, EditOp::Text { .. }) {
+                    let factor = 1. + (x * dx + y * dy) / (x * x + y * y).max(1.);
+                    next.size = (self.base.size * factor).clamp(10., 160.);
+                    let ratio = next.size / self.base.size;
+                    next.translate(
+                        (self.base.a.x - fixed.x) * (ratio - 1.),
+                        (self.base.a.y - fixed.y) * (ratio - 1.),
+                    );
+                } else {
+                    if x < 0. {
+                        next.a.x = (corner.x + dx).min(fixed.x - 1.);
+                    }
+                    if x > 0. {
+                        next.b.x = (corner.x + dx).max(fixed.x + 1.);
+                    }
+                    if y < 0. {
+                        next.a.y = (corner.y + dy).min(fixed.y - 1.);
+                    }
+                    if y > 0. {
+                        next.b.y = (corner.y + dy).max(fixed.y + 1.);
+                    }
+                }
+            }
+        }
+        if let Some(old) = self.preview.state() {
+            self.preview.set_state(old, next);
+        }
+    }
+}
+
+impl ImageEditorInner {
+    pub(super) fn selecting(&self) -> bool {
+        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Select)
+    }
+
+    pub(super) fn clear_selection(&self) -> bool {
+        let had = self.selection.take().is_some();
+        if had {
+            self.area.queue_draw();
+        }
+        had
+    }
+
+    pub(super) fn begin_selection(&self, p: Point, zoom: f64) {
+        let orig = self.original_surface.borrow();
+        let doc = self.document.borrow();
+        let (Some(original), Some(doc)) = (orig.as_ref(), doc.as_ref()) else {
+            return;
+        };
+        let Ok(cr) = Context::new(original) else {
+            return;
+        };
+        let ops = doc.ops();
+        let matrices = frames(original, ops);
+        let tolerance = 7. / zoom;
+        let selected = self.selection.take();
+        let handle = selected.and_then(|sel| {
+            let op = ops.get(sel.index)?;
+            let bounds = Bounds::of(op, op.state()?, &cr);
+            let pos = local(sel.frame, p);
+            handles(op, bounds)
+                .iter()
+                .enumerate()
+                .map(|(i, pt)| (i, (pt.x - pos.x).hypot(pt.y - pos.y)))
+                .filter(|(_, d)| *d <= tolerance)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| (sel.index, Some(i)))
+        });
+        let target = handle.or_else(|| {
+            let (w, h) = doc.current_dimensions();
+            if p.x < 0. || p.y < 0. || p.x >= f64::from(w) || p.y >= f64::from(h) {
+                return None;
+            }
+            // A hollow shape should not hide another object's visible stroke.
+            let mut interior = None;
+            for (i, op) in ops.iter().enumerate().rev() {
+                let Some(state) = op.state() else { continue };
+                let bounds = Bounds::of(op, state, &cr);
+                let pad = if matches!(op, EditOp::Text { .. }) {
+                    tolerance
+                } else {
+                    tolerance + state.size / 2.
+                };
+                let pos = local(matrices[i], p);
+                if !hit(op, bounds, pos, pad) {
+                    continue;
+                }
+                if matches!(op, EditOp::Rect { .. } | EditOp::Ellipse { .. })
+                    && hit(op, bounds, pos, -pad)
+                {
+                    interior.get_or_insert((i, None));
+                } else {
+                    return Some((i, None));
+                }
+            }
+            interior
+        });
+        if let Some((index, handle)) = target {
+            let op = &ops[index];
+            let Some(base) = op.state() else { return };
+            let frame = matrices[index];
+            let drag = Drag {
+                origin: local(frame, p),
+                base,
+                bounds: Bounds::of(op, base, &cr),
+                handle,
+                preview: op.clone(),
+            };
+            self.set_active_color(base.color);
+            self.selection.replace(Some(Selection {
+                index,
+                frame,
+                drag: Some(drag),
+            }));
+        }
+        self.area.queue_draw();
+    }
+
+    pub(super) fn drag_selection(&self, p: Point, finish: bool) {
+        let mut selection = self.selection.borrow_mut();
+        let Some(sel) = selection.as_mut() else {
+            return;
+        };
+        let Some(drag) = sel.drag.as_mut() else {
+            return;
+        };
+        drag.update(local(sel.frame, p));
+        if finish {
+            let state = drag.preview.state();
+            sel.drag = None;
+            let index = sel.index;
+            drop(selection);
+            if let Some(next) = state {
+                self.commit_object(index, next);
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    pub(super) fn recolor_selected(&self) {
+        let Some(index) = self.selection.borrow().as_ref().map(|s| s.index) else {
+            return;
+        };
+        let state = self
+            .document
+            .borrow()
+            .as_ref()
+            .and_then(|d| d.ops().get(index)?.state());
+        if let Some(mut state) = state {
+            state.color = self.color.get();
+            self.commit_object(index, state);
+        }
+    }
+
+    fn commit_object(&self, index: usize, state: ObjectState) {
+        let changed = self
+            .document
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|doc| doc.modify(index, state));
+        if changed {
+            self.repaint_objects();
+        }
+    }
+
+    pub(super) fn repaint_objects(&self) {
+        let success = {
+            let rendered = self.rendered_surface.borrow();
+            rendered
+                .as_ref()
+                .and_then(|s| Context::new(s).ok())
+                .is_some_and(|cr| {
+                    cr.set_operator(gtk::cairo::Operator::Source);
+                    self.paint_scene(&cr, None).is_ok()
+                })
+        };
+        if success {
+            self.refresh_controls();
+            self.area.queue_draw();
+        } else {
+            self.rebuild_rendered_surface();
+        }
+    }
+
+    fn paint_scene(&self, cr: &Context, preview: Option<(usize, &EditOp)>) -> Result<(), String> {
+        let original = self.original_surface.borrow();
+        let original = original.as_ref().ok_or("No original")?;
+        let doc = self.document.borrow();
+        let ops = doc.as_ref().ok_or("No document")?.ops();
+        let matrices = frames(original, ops);
+        let view = cr.matrix();
+        cr.transform(matrices[0]);
+        cr.set_source_surface(original, 0., 0.)
+            .map_err(|e| e.to_string())?;
+        cr.paint().map_err(|e| e.to_string())?;
+        cr.set_operator(gtk::cairo::Operator::Over);
+        for (i, op) in ops.iter().enumerate() {
+            cr.set_matrix(view);
+            cr.transform(matrices[i]);
+            let op = preview
+                .filter(|(index, _)| *index == i)
+                .map_or(op, |(_, op)| op);
+            cr.save().map_err(|e| e.to_string())?;
+            let result = draw_annotation(cr, op);
+            cr.restore().map_err(|e| e.to_string())?;
+            result?;
+        }
+        cr.set_matrix(view);
+        Ok(())
+    }
+
+    pub(super) fn paint_preview(&self, cr: &Context, w: i32, h: i32) -> bool {
+        let selected = self.selection.borrow();
+        let Some(sel) = selected.as_ref() else {
+            return false;
+        };
+        let Some(drag) = sel.drag.as_ref() else {
+            return false;
+        };
+        cr.save().ok();
+        cr.rectangle(0., 0., w.into(), h.into());
+        cr.clip();
+        let ok = self
+            .paint_scene(cr, Some((sel.index, &drag.preview)))
+            .is_ok();
+        cr.restore().ok();
+        ok
+    }
+
+    pub(super) fn draw_selection(&self, cr: &Context, zoom: f64) {
+        let selection = self.selection.borrow();
+        let Some(sel) = selection.as_ref() else {
+            return;
+        };
+        let doc = self.document.borrow();
+        let Some(op) = sel
+            .drag
+            .as_ref()
+            .map(|d| &d.preview)
+            .or_else(|| doc.as_ref()?.ops().get(sel.index))
+        else {
+            return;
+        };
+        let Some(state) = op.state() else { return };
+        cr.save().ok();
+        cr.transform(sel.frame);
+        let bounds = Bounds::of(op, state, cr);
+        if bounds.a == bounds.b {
+            cr.arc(
+                bounds.a.x,
+                bounds.a.y,
+                state.size / 2. + 4. / zoom,
+                0.,
+                std::f64::consts::TAU,
+            );
+        }
+        let (a, b) = (bounds.a, bounds.b);
+        cr.rectangle(a.x, a.y, b.x - a.x, b.y - a.y);
+        cr.set_source_rgba(0., 0., 0., 0.7);
+        cr.set_line_width(2.5 / zoom);
+        let _ = cr.stroke_preserve();
+        cr.set_source_rgb(0.4, 0.8, 1.);
+        cr.set_line_width(1.4 / zoom);
+        let _ = cr.stroke();
+        for pt in handles(op, bounds) {
+            cr.arc(pt.x, pt.y, 4.5 / zoom, 0., std::f64::consts::TAU);
+            cr.set_source_rgb(1., 1., 1.);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgb(0.1, 0.4, 0.8);
+            let _ = cr.stroke();
+        }
+        cr.restore().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::edit_model::{CropRect, EditColor};
+
+    fn arrow() -> EditOp {
+        EditOp::Arrow {
+            start: Point::new(20., 10.),
+            end: Point::new(40., 30.),
+            color: EditColor::RED,
+            line_width: 2.,
+        }
+    }
+
+    #[test]
+    fn frames_only_include_subsequent_geometry() {
+        let original = ImageSurface::create(gtk::cairo::Format::ARgb32, 100, 60).unwrap();
+        let matrices = frames(
+            &original,
+            &[
+                arrow(),
+                EditOp::Rotate90Cw,
+                arrow(),
+                EditOp::Crop(CropRect {
+                    x: 4,
+                    y: 5,
+                    width: 50,
+                    height: 80,
+                }),
+                arrow(),
+            ],
+        );
+        assert_eq!(matrices[0].transform_point(20., 10.), (46., 15.));
+        assert_eq!(
+            local(matrices[0], Point::new(46., 15.)),
+            Point::new(20., 10.)
+        );
+        assert_eq!(matrices[2].transform_point(20., 10.), (16., 5.));
+        assert_eq!(matrices[4].transform_point(20., 10.), (20., 10.));
+    }
+
+    #[test]
+    fn arrow_selection_follows_stroke_and_resize_keeps_tail_fixed() {
+        let base = arrow().state().unwrap();
+        let bounds = Bounds {
+            a: base.a,
+            b: base.b,
+        };
+        assert!(hit(&arrow(), bounds, Point::new(30., 20.), 2.));
+        assert!(!hit(&arrow(), bounds, Point::new(20., 30.), 2.));
+        let mut drag = Drag {
+            base,
+            bounds,
+            origin: base.b,
+            handle: Some(1),
+            preview: arrow(),
+        };
+        drag.update(Point::new(50., 40.));
+        drag.update(Point::new(60., 5.));
+        let result = drag.preview.state().unwrap();
+        assert_eq!(result.a, base.a);
+        assert_eq!(result.b, Point::new(60., 5.));
+    }
+}
