@@ -11,9 +11,9 @@ use gtk::{
 };
 
 use super::{DrawTool, ImageEditorInner, LiveDraft, TopMode};
-use crate::image::edit_model::{CanvasPoint, CropRect, EditOp};
+use crate::image::edit_model::{CanvasPoint, CropRect, EditOp, EraseStroke, InsertedImage};
 use crate::image::edit_render::{
-    draw_arrow, draw_ellipse, draw_freehand, draw_rect, sample_surface_color,
+    draw_arrow, draw_ellipse, draw_freehand, draw_rect, erase, sample_surface_color,
 };
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
@@ -26,12 +26,18 @@ impl ImageEditorInner {
         motion.connect_motion(move |_ctrl, x, y| {
             if let Some(inner) = weak.upgrade() {
                 inner.view.borrow_mut().pointer_pos = Some((x, y));
+                if inner.is_erasing() {
+                    inner.area.queue_draw();
+                }
             }
         });
         let weak_leave = Rc::downgrade(self);
         motion.connect_leave(move |_ctrl| {
             if let Some(inner) = weak_leave.upgrade() {
                 inner.view.borrow_mut().pointer_pos = None;
+                if inner.is_erasing() {
+                    inner.area.queue_draw();
+                }
             }
         });
         self.area.add_controller(motion);
@@ -98,6 +104,11 @@ impl ImageEditorInner {
             let weak = Rc::downgrade(self);
             drag.connect_cancel(move |_, _| {
                 if let Some(inner) = weak.upgrade() {
+                    if inner.is_erasing() {
+                        inner.draft.take();
+                        inner.drag_origin_widget.set(None);
+                        inner.area.queue_draw();
+                    }
                     if inner.is_idle() {
                         inner.view.borrow_mut().drag_start_pan = None;
                         inner.drag_origin_widget.set(None);
@@ -129,6 +140,39 @@ impl ImageEditorInner {
             self.set_draw_tool_selection(restore_tool);
             self.refresh_controls();
         }
+    }
+
+    pub(super) fn is_erasing(&self) -> bool {
+        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Eraser)
+    }
+
+    fn start_eraser(&self, x: f64, y: f64) {
+        let Some(pt) = self.widget_to_canvas_point(x, y) else {
+            return;
+        };
+        let original = self.original_surface.borrow();
+        let document = self.document.borrow();
+        let (Some(original), Some(doc)) = (original.as_ref(), document.as_ref()) else {
+            return;
+        };
+        if !doc
+            .ops()
+            .iter()
+            .any(|op| !matches!(op, EditOp::Rotate90Cw | EditOp::Crop(_) | EditOp::Erase(_)))
+        {
+            self.status_label.set_text("No annotations to erase");
+            return;
+        }
+        let stroke = EraseStroke {
+            original: InsertedImage(original.clone()),
+            frame: super::selection::frames(original, doc.ops())[0],
+            points: vec![pt],
+            width: self.eraser_width.value(),
+            opacity: self.eraser_opacity.value() / 100.,
+            square: self.square_tip.is_active(),
+        };
+        self.draft.replace(Some(LiveDraft::Erase(Box::new(stroke))));
+        self.area.queue_draw();
     }
 
     fn is_click_only_draw_tool(&self) -> bool {
@@ -167,6 +211,7 @@ impl ImageEditorInner {
             }
             TopMode::Draw => match self.draw_tool.get() {
                 None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
+                Some(DrawTool::Eraser) => self.start_eraser(start_x, start_y),
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
@@ -227,6 +272,15 @@ impl ImageEditorInner {
                 | LiveDraft::Rect { end, .. }
                 | LiveDraft::Ellipse { end, .. }
                 | LiveDraft::Arrow { end, .. } => *end = pt,
+                LiveDraft::Erase(stroke) => {
+                    if stroke
+                        .points
+                        .last()
+                        .is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 1.)
+                    {
+                        stroke.points.push(pt);
+                    }
+                }
                 LiveDraft::Freehand { points } => {
                     let far_enough = points
                         .last()
@@ -269,6 +323,11 @@ impl ImageEditorInner {
                         | LiveDraft::Rect { end, .. }
                         | LiveDraft::Ellipse { end, .. }
                         | LiveDraft::Arrow { end, .. } => *end = pt,
+                        LiveDraft::Erase(stroke) => {
+                            if stroke.points.last() != Some(&pt) {
+                                stroke.points.push(pt);
+                            }
+                        }
                         LiveDraft::Freehand { points } => points.push(pt),
                     }
                 }
@@ -283,6 +342,7 @@ impl ImageEditorInner {
         let line_width = self.stroke_width.value();
 
         match finished {
+            LiveDraft::Erase(stroke) => self.push_op(EditOp::Erase(stroke)),
             LiveDraft::Crop { start, end } => {
                 let dims = self
                     .rendered_surface
@@ -338,12 +398,16 @@ impl ImageEditorInner {
             }
             LiveDraft::Arrow { start, end } => {
                 if (end.x - start.x).hypot(end.y - start.y) >= 3.0 {
+                    self.set_draw_tool_selection(None);
                     self.push_op(EditOp::Arrow {
                         start,
                         end,
                         color,
                         line_width,
                     });
+                    if let Some(doc) = self.document.borrow().as_ref() {
+                        self.select_new_object(doc.ops().len() - 1);
+                    }
                 } else {
                     self.area.queue_draw();
                 }
@@ -495,6 +559,13 @@ impl ImageEditorInner {
                 LiveDraft::Arrow { start, end } => {
                     let _ = draw_arrow(cr, start.x, start.y, end.x, end.y, color, line_width);
                 }
+                LiveDraft::Erase(stroke) => {
+                    cr.save().ok();
+                    cr.rectangle(0., 0., sw.into(), sh.into());
+                    cr.clip();
+                    let _ = erase(cr, stroke);
+                    cr.restore().ok();
+                }
                 LiveDraft::Freehand { points } => {
                     let _ = draw_freehand(cr, points, color, line_width);
                 }
@@ -503,6 +574,24 @@ impl ImageEditorInner {
             draw_crop_overlay(cr, rect, f64::from(sw), f64::from(sh), zoom);
         }
 
+        if self.is_erasing() {
+            if let Some((x, y)) = view.pointer_pos {
+                let x = (x - cx) / zoom + f64::from(sw) / 2.;
+                let y = (y - cy) / zoom + f64::from(sh) / 2.;
+                let r = self.eraser_width.value() / 2.;
+                if self.square_tip.is_active() {
+                    cr.rectangle(x - r, y - r, 2. * r, 2. * r);
+                } else {
+                    cr.arc(x, y, r, 0., std::f64::consts::TAU);
+                }
+                cr.set_line_width(3. / zoom);
+                cr.set_source_rgba(0., 0., 0., 0.7);
+                let _ = cr.stroke_preserve();
+                cr.set_line_width(1. / zoom);
+                cr.set_source_rgb(1., 1., 1.);
+                let _ = cr.stroke();
+            }
+        }
         self.draw_selection(cr, zoom);
         cr.restore().ok();
     }

@@ -194,3 +194,16 @@ Keep one fixed-width, ellipsized label inside the font button. Update that
 label in place so long names cannot expand the text popover during selection.
 Clicking a result and pressing Enter in search both return to the same draft
 and focus its text view.
+
+## Erasing edits and selecting arrows
+
+Erase reveals the underlying original, including transparency, over all
+preceding edits. Later edits draw over it. Keep the stroke fixed on the
+canvas and record its points, brush settings, shared original surface handle
+and original-to-canvas transform. Clip to the union of swept round or square
+tips and apply opacity once per stroke. Avoid retaining pixel masks or image
+snapshots for undo. Fully erased areas block hits on earlier objects.
+
+Return to idle with the arrow selected after drawing it. Both wings use the
+same geometry for rendering and hit testing. The insert button uses a plain
+Cairo landscape icon alongside the eraser.

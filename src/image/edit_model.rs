@@ -282,11 +282,24 @@ impl PartialEq for InsertedImage {
     }
 }
 
+/// The original is a shared Cairo reference. The frame maps it to the
+/// canvas at the time of the stroke, including prior crops and rotations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EraseStroke {
+    pub original: InsertedImage,
+    pub frame: gtk::cairo::Matrix,
+    pub points: Vec<CanvasPoint>,
+    pub width: f64,
+    pub opacity: f64,
+    pub square: bool,
+}
+
 /// A single non-destructive editing operation applied to the current canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Rotate90Cw,
     Crop(CropRect),
+    Erase(Box<EraseStroke>),
     Image {
         image: InsertedImage,
         start: CanvasPoint,
@@ -515,6 +528,7 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
             | EditOp::Ellipse { .. }
             | EditOp::Arrow { .. }
             | EditOp::Freehand { .. }
+            | EditOp::Erase(_)
             | EditOp::Image { .. }
             | EditOp::Text { .. } => {}
         }

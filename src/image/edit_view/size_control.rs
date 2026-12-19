@@ -6,12 +6,16 @@ use gtk::{Adjustment, Button, Entry, Label, MenuButton, Orientation, Popover, Sc
 pub(super) enum SizeKind {
     Stroke,
     Font,
+    Eraser,
+    Opacity,
 }
 
 impl SizeKind {
     fn settings(self) -> (&'static str, i32, i32, i32, [i32; 5]) {
         match self {
             Self::Stroke => ("Stroke width", 1, 48, 4, [1, 4, 8, 16, 32]),
+            Self::Eraser => ("Eraser width", 1, 512, 48, [8, 24, 48, 96, 256]),
+            Self::Opacity => ("Eraser opacity", 1, 100, 100, [10, 25, 50, 75, 100]),
             Self::Font => ("Font size", 10, 160, 28, [12, 20, 28, 48, 96]),
         }
     }
@@ -25,11 +29,16 @@ pub(super) struct SizeControl {
 impl SizeControl {
     pub fn new(kind: SizeKind) -> Self {
         let (title, min, max, initial, presets) = kind.settings();
+        let unit = if matches!(kind, SizeKind::Opacity) {
+            "%"
+        } else {
+            "px"
+        };
         let adjustment = Adjustment::new(initial.into(), min.into(), max.into(), 1.0, 5.0, 0.0);
         let button = MenuButton::builder()
             .direction(gtk::ArrowType::Left)
             .tooltip_text(format!(
-                "{title} · Click to adjust or scroll for 1 px steps"
+                "{title} · Click to adjust or scroll for 1 {unit} steps"
             ))
             .visible(false)
             .build();
@@ -37,7 +46,8 @@ impl SizeControl {
         let face = gtk::Box::new(Orientation::Horizontal, 6);
         face.set_halign(gtk::Align::Center);
         match kind {
-            SizeKind::Stroke => {
+            SizeKind::Opacity => {}
+            SizeKind::Stroke | SizeKind::Eraser => {
                 let icon = gtk::DrawingArea::builder()
                     .content_width(18)
                     .content_height(18)
@@ -48,7 +58,7 @@ impl SizeControl {
                     cr.arc(
                         w as f64 / 2.0,
                         h as f64 / 2.0,
-                        size.value().sqrt() + 1.0,
+                        (size.value().sqrt() + 1.0).min(8.),
                         0.0,
                         std::f64::consts::TAU,
                     );
@@ -69,16 +79,16 @@ impl SizeControl {
             }
         }
         // Build the visible label separately from the popup's editable value.
-        let display = Label::new(Some(&format!("{initial} px")));
+        let display = Label::new(Some(&format!("{initial} {unit}")));
         face.append(&display);
         adjustment
-            .connect_value_changed(move |adj| display.set_text(&format!("{} px", adj.value())));
+            .connect_value_changed(move |adj| display.set_text(&format!("{} {unit}", adj.value())));
         button.set_child(Some(&face));
 
         let size = adjustment.clone();
         button.set_create_popup_func(move |trigger| {
             if trigger.popover().is_none() {
-                trigger.set_popover(Some(&build_popup(title, &size, presets)));
+                trigger.set_popover(Some(&build_popup(title, &size, presets, unit)));
             }
         });
         install_scroll(&button, &adjustment);
@@ -127,7 +137,7 @@ fn commit(entry: &Entry, size: &Adjustment) {
     entry.set_text(&size.value().to_string());
 }
 
-fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5]) -> Popover {
+fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) -> Popover {
     let body = gtk::Box::new(Orientation::Vertical, 10);
     let top = gtk::Box::new(Orientation::Horizontal, 6);
     let heading = Label::new(Some(title));
@@ -142,9 +152,13 @@ fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5]) -> Popover {
         .input_purpose(gtk::InputPurpose::Digits)
         .text(size.value().to_string())
         .build();
-    entry.set_tooltip_text(Some(&format!("Enter {}–{} px", size.lower(), size.upper())));
+    entry.set_tooltip_text(Some(&format!(
+        "Enter {}–{} {unit}",
+        size.lower(),
+        size.upper()
+    )));
     top.append(&entry);
-    top.append(&Label::new(Some("px")));
+    top.append(&Label::new(Some(unit)));
     body.append(&top);
     let slider = Scale::new(Orientation::Horizontal, Some(size));
     slider.set_draw_value(false);

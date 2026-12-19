@@ -133,6 +133,32 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
     }
 }
 
+pub(super) fn insert_button() -> Button {
+    let button = Button::new();
+    let icon = DrawingArea::builder()
+        .content_width(18)
+        .content_height(18)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(|_, cr, _, _| {
+        cr.set_source_rgb(0.91, 0.92, 0.95);
+        cr.set_line_width(1.5);
+        cr.set_line_join(LineJoin::Round);
+        cr.rectangle(1.5, 2.5, 15., 13.);
+        cr.move_to(1.5, 13.);
+        cr.line_to(6., 8.);
+        cr.line_to(10., 12.);
+        cr.line_to(13., 9.);
+        cr.line_to(16.5, 13.);
+        let _ = cr.stroke();
+        cr.arc(12., 6., 1.45, 0., std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+    button.set_child(Some(&icon));
+    button
+}
+
 pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     let button = ToggleButton::new();
     button.set_tooltip_text(Some(tooltip));
@@ -159,6 +185,19 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     cr.set_line_join(LineJoin::Round);
 
     match tool {
+        DrawTool::Eraser => {
+            cr.move_to(2., 11.);
+            cr.line_to(11., 2.);
+            cr.line_to(16., 7.);
+            cr.line_to(8., 15.);
+            cr.line_to(6., 15.);
+            cr.close_path();
+            cr.move_to(6., 7.);
+            cr.line_to(11., 12.);
+            cr.move_to(8., 15.);
+            cr.line_to(16., 15.);
+            let _ = cr.stroke();
+        }
         DrawTool::Freehand => {
             // Smooth S-curve pen stroke
             cr.move_to(w * 0.16, h * 0.74);

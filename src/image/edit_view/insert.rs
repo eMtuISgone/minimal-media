@@ -103,7 +103,7 @@ impl ImageEditorInner {
             start,
             end,
         });
-        self.select_inserted_image(index);
+        self.select_new_object(index);
         self.status_label
             .set_text("Drag to move · Drag corners or right-drag to resize");
     }

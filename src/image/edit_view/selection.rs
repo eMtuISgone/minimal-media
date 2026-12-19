@@ -1,7 +1,7 @@
 //! Hit testing and gesture state in each annotation's original coordinates.
 use super::ImageEditorInner;
 use crate::image::edit_model::{CanvasPoint as Point, EditOp, ObjectState};
-use crate::image::edit_render::{draw_annotation, text_layout};
+use crate::image::edit_render::{arrow_head, draw_annotation, erased_at, text_layout};
 use gtk::cairo::{Context, ImageSurface, Matrix};
 use gtk::prelude::*;
 
@@ -57,11 +57,24 @@ fn distance(p: Point, a: Point, b: Point) -> f64 {
 }
 
 fn hit(op: &EditOp, bounds: Bounds, p: Point, pad: f64) -> bool {
+    // The wings extend beyond the start/end bounding box.
+    if let EditOp::Arrow {
+        start,
+        end,
+        line_width,
+        ..
+    } = op
+    {
+        return distance(p, *start, *end) <= pad
+            || arrow_head(start.x, start.y, end.x, end.y, *line_width).is_some_and(|tips| {
+                tips.into_iter()
+                    .any(|(x, y)| distance(p, *end, Point::new(x, y)) <= pad)
+            });
+    }
     if !bounds.contains(p, pad) {
         return false;
     }
     match op {
-        EditOp::Arrow { start, end, .. } => distance(p, *start, *end) <= pad,
         EditOp::Freehand { points, .. } => {
             points
                 .windows(2)
@@ -78,7 +91,7 @@ fn hit(op: &EditOp, bounds: Bounds, p: Point, pad: f64) -> bool {
 }
 
 // For each operation record only the transforms that happened AFTER it.
-fn frames(original: &ImageSurface, ops: &[EditOp]) -> Vec<Matrix> {
+pub(super) fn frames(original: &ImageSurface, ops: &[EditOp]) -> Vec<Matrix> {
     let (mut w, mut h) = (original.width(), original.height());
     let mut frames = Vec::with_capacity(ops.len() + 1);
     for op in ops {
@@ -207,7 +220,7 @@ impl Drag {
 }
 
 impl ImageEditorInner {
-    pub(super) fn select_inserted_image(&self, index: usize) {
+    pub(super) fn select_new_object(&self, index: usize) {
         self.selection.replace(Some(Selection {
             index,
             frame: Matrix::identity(),
@@ -231,14 +244,19 @@ impl ImageEditorInner {
         let ops = document.as_ref()?.ops();
         let cr = Context::new(original).ok()?;
         let matrices = frames(original, ops);
-        ops.iter().enumerate().rev().find_map(|(i, op)| {
-            if !matches!(op, EditOp::Text { .. }) {
-                return None;
+        for (i, op) in ops.iter().enumerate().rev() {
+            if let EditOp::Erase(stroke) = op {
+                if erased_at(&cr, stroke, local(matrices[i], point)) {
+                    break;
+                }
             }
-            Bounds::of(op, op.state()?, &cr)
-                .contains(local(matrices[i], point), 0.)
-                .then(|| (i, op.clone()))
-        })
+            if matches!(op, EditOp::Text { .. })
+                && Bounds::of(op, op.state()?, &cr).contains(local(matrices[i], point), 0.)
+            {
+                return Some((i, op.clone()));
+            }
+        }
+        None
     }
 
     pub(super) fn begin_selection(&self, p: Point, zoom: f64, resize: bool) {
@@ -273,6 +291,11 @@ impl ImageEditorInner {
             // A hollow shape should not hide another object's visible stroke.
             let mut interior = None;
             for (i, op) in ops.iter().enumerate().rev() {
+                if let EditOp::Erase(stroke) = op {
+                    if erased_at(&cr, stroke, local(matrices[i], p)) {
+                        break;
+                    }
+                }
                 let Some(state) = op.state() else { continue };
                 let bounds = Bounds::of(op, state, &cr);
                 let pad = if matches!(op, EditOp::Text { .. }) {
@@ -601,6 +624,23 @@ mod tests {
         let state = drag.preview.state().unwrap();
         assert_eq!(state.a, Point::new(20., 5.));
         assert_eq!(state.b, Point::new(50., 30.));
+    }
+
+    #[test]
+    fn arrow_wings_are_selectable_outside_the_shaft_bounds() {
+        let a = Point::new(10., 50.);
+        let b = Point::new(150., 50.);
+        let op = EditOp::Arrow {
+            start: a,
+            end: b,
+            color: EditColor::RED,
+            line_width: 10.,
+        };
+        let bounds = Bounds { a, b };
+        for y in [31., 69.] {
+            assert!(hit(&op, bounds, Point::new(114., y), 6.));
+        }
+        assert!(!hit(&op, bounds, Point::new(50., 69.), 6.));
     }
 
     #[test]

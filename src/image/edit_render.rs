@@ -6,6 +6,8 @@
 //! the in-canvas eyedropper, and saves via GdkPixbuf using only formats that
 //! the system's installed GdkPixbuf loaders report as writable.
 
+mod eraser;
+pub(super) use eraser::{erase, erased_at};
 pub(super) mod output;
 
 use std::path::Path;
@@ -90,6 +92,10 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
 pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String> {
     match op {
         EditOp::Rotate90Cw | EditOp::Crop(_) => Ok(false),
+        EditOp::Erase(stroke) => {
+            erase(cr, stroke)?;
+            Ok(true)
+        }
         EditOp::Image { image, start, end } => {
             let surface = &image.0;
             cr.save().map_err(|e| e.to_string())?;
@@ -278,6 +284,22 @@ pub fn draw_ellipse(
         .map_err(|error| format!("Could not draw ellipse: {error}"))
 }
 
+pub(super) fn arrow_head(x1: f64, y1: f64, x2: f64, y2: f64, lw: f64) -> Option<[(f64, f64); 2]> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let length = dx.hypot(dy);
+    if length <= 1. {
+        return None;
+    }
+    let angle = dy.atan2(dx);
+    let head_len = (lw * 4.2).clamp(12., 42.).min(length * 0.45);
+    let spread = 28_f64.to_radians();
+    Some(
+        [angle - spread, angle + spread]
+            .map(|a| (x2 - head_len * a.cos(), y2 - head_len * a.sin())),
+    )
+}
+
 /// Draws a line with an arrowhead at `(x2, y2)` onto `cr`.
 pub fn draw_arrow(
     cr: &Context,
@@ -297,21 +319,10 @@ pub fn draw_arrow(
     cr.move_to(x1, y1);
     cr.line_to(x2, y2);
 
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let length = dx.hypot(dy);
-    if length > 1.0 {
-        let angle = dy.atan2(dx);
-        let head_len = (lw * 4.2).clamp(12.0, 42.0).min(length * 0.45);
-        let spread = 28.0_f64.to_radians();
-        let left_x = x2 - head_len * (angle - spread).cos();
-        let left_y = y2 - head_len * (angle - spread).sin();
-        let right_x = x2 - head_len * (angle + spread).cos();
-        let right_y = y2 - head_len * (angle + spread).sin();
-
-        cr.move_to(left_x, left_y);
+    if let Some([(lx, ly), (rx, ry)]) = arrow_head(x1, y1, x2, y2, lw) {
+        cr.move_to(lx, ly);
         cr.line_to(x2, y2);
-        cr.line_to(right_x, right_y);
+        cr.line_to(rx, ry);
     }
 
     cr.stroke()

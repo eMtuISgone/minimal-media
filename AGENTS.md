@@ -100,6 +100,7 @@ src/image/pixels.rs                   Shared Cairo, clipboard and encoder pixel 
 src/image/edit_model.rs               EditOp, EditDocument (revision-tracked Undo/Redo/Reset/Save), CropRect, EditColor (RGB/HSL/HSV/HEX)
 src/image/edit_model/object.rs        Compact annotation geometry and style for object history
 src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler
+src/image/edit_render/eraser.rs        Restore original pixels through round or square strokes
 src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
 src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
@@ -171,7 +172,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   viewer rotation) to an un-premultiplied `gdk::MemoryTexture`.
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):
   - Revision-tracked non-destructive `EditDocument` (`Rotate90Cw`, `Crop`,
-    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`, `Image`) over the untouched original
+    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`, `Image`, `Erase`) over the untouched original
     `ImageSurface`. Push and redo apply one operation to the rendered surface.
     Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
@@ -187,7 +188,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
   - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`), 2×3 quick palette, 2D HSV + HEX
+    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Eraser`), 2×3 quick palette, 2D HSV + HEX
     `ColorPicker` popover and one size control for the selected tool. Stroke
     width and font size use separate adjustments. Build each popover on first
     use. No size control while panning or sampling a color. Tool toggles are
@@ -199,6 +200,11 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     Opening Draw preserves the selection for recoloring. Keep selection
     handles out of exported pixels. Store one inverse per drag and reuse the
     rendered surface for object changes. Esc clears selection first.
+  - Arrow returns to idle with the new arrow selected. Use the same arrowhead
+    geometry for painting and hit testing. The insert icon has no dropdown.
+  - Eraser replaces the palette with shape, width and opacity controls. Share
+    original pixels across strokes. Restore them once per stroke in the
+    coordinate system in which the user erased, including after crops.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
     `original_edited.ext` (`.png` fallback for read-only formats like WebP),
     `fsync`s a sibling temp file, and atomically renames after overwrite
