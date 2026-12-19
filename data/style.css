@@ -364,24 +364,21 @@ window.minimal-media entry.edit-color-hex-entry {
   font-size: 0.95em;
 }
 
-popover.media-info > contents,
-popover.media-info > arrow {
+.media-info {
   background-color: #1b303a;
   color: #edf3f7;
   border: 1px solid #418592;
-}
-
-popover.media-info > contents {
   padding: 10px 14px 14px;
   border-radius: 14px;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22);
 }
 
-popover.media-info .info-key {
-  color: #a3c5cf;
+.media-info label selection {
+  background-color: #2364b2;
+  color: white;
 }
 
-popover.media-info button {
+.media-info button {
   color: #edf3f7;
   padding: 0;
 }

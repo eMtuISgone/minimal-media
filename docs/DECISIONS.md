@@ -240,3 +240,12 @@ This trades decode time for bounded memory and one encoder/muxer lifetime.
 Map each decoded PTS through its GStreamer segment before cutting, so
 container offsets do not drop reordered video frames. Both tracks use the
 same cumulative kept duration. Preserve single-range export behavior.
+
+## Media information selection and screenshots
+
+Keep the arrow and header anchor on a non-modal in-window GTK overlay
+so a compositor focus change cannot dismiss the panel. In-app outside
+clicks, the close button, I, Escape and changing files still dismiss it.
+Render keys and values in one selectable label. Escape markup and use
+plain text for both partial selections and the copy-all button. Handle
+Ctrl+A and Ctrl+C before image shortcuts while the panel is visible.

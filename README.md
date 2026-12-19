@@ -140,7 +140,8 @@ identify people or places. Review these separately before sharing.
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
   - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
-  - `I` or the small circled `i` in the header toggles a media information popover below the button. Click outside the popover or press `Esc` to close it. The panel closes when you switch files.
+  - `I` or the small circled `i` in the header toggles a media information panel below the button. It stays open when another app or a screenshot tool takes focus. Click elsewhere in the window, press `Esc` or switch files to close it.
+  - Drag across rows to select labels and values together. With the panel open, `Ctrl+A` selects all details and `Ctrl+C` copies the selection, or all details if nothing is selected. The copy icon always copies all details as plain text.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.
   - `Esc`: Exit fullscreen or close active editor
   - `Delete`: Move current file to Trash (guarded during active exports)

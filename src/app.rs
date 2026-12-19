@@ -122,7 +122,7 @@ struct AppController {
     cleaning: Cell<bool>,
     info_panel: RefCell<Option<info::Panel>>,
     title_label: Label,
-    content: gtk::Box,
+    content: gtk::Overlay,
     viewer: ImageViewer,
     #[cfg(feature = "image-edit")]
     image_stack: gtk::Stack,
@@ -230,6 +230,7 @@ impl AppController {
         #[cfg(all(not(feature = "playback"), not(feature = "image-edit")))]
         content.append(&viewer.widget());
 
+        let content = gtk::Overlay::builder().child(&content).build();
         let window = ApplicationWindow::builder()
             .application(application)
             .title(WINDOW_TITLE)
@@ -538,6 +539,14 @@ impl AppController {
                 return gtk::glib::Propagation::Proceed;
             }
 
+            if controller
+                .info_panel
+                .borrow()
+                .as_ref()
+                .is_some_and(|panel| panel.handle_shortcut(key, modifiers))
+            {
+                return gtk::glib::Propagation::Stop;
+            }
             if key == gdk::Key::Escape && controller.close_info() {
                 return gtk::glib::Propagation::Stop;
             }
@@ -1085,7 +1094,6 @@ impl AppController {
     }
 
     fn on_fullscreen_changed(self: &Rc<Self>) {
-        self.close_info();
         let fullscreen = self.is_fullscreen();
         self.set_editor_fullscreen_state(fullscreen);
         if fullscreen {
@@ -1093,7 +1101,11 @@ impl AppController {
             self.toolbar
                 .fullscreen
                 .set_tooltip_text(Some("Exit fullscreen (Esc)"));
-            self.set_fullscreen_chrome_visible(false);
+            let showing_info = self.info_panel.borrow().is_some();
+            self.set_fullscreen_chrome_visible(showing_info);
+            if showing_info {
+                self.schedule_fullscreen_hide();
+            }
         } else {
             self.cancel_fullscreen_hide_timer();
             self.toolbar.fullscreen.set_label("Fullscreen");
