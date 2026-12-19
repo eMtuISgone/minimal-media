@@ -430,6 +430,15 @@ impl ImageEditorInner {
         let original = original.as_ref().ok_or("No original")?;
         let doc = self.document.borrow();
         let ops = doc.as_ref().ok_or("No document")?.ops();
+        // A crop can remove pixels needed by an earlier filter at the
+        // new edge. Replay in document order in that case.
+        if preview.is_none() {
+            if let Some(crop) = ops.iter().rposition(|op| matches!(op, EditOp::Crop(_))) {
+                if ops[..crop].iter().any(|op| matches!(op, EditOp::Effect(_))) {
+                    return Err("Effect needs pre-crop pixels".into());
+                }
+            }
+        }
         let matrices = frames(original, ops);
         let view = cr.matrix();
         cr.transform(matrices[0]);
@@ -444,7 +453,14 @@ impl ImageEditorInner {
                 .filter(|(index, _)| *index == i)
                 .map_or(op, |(_, op)| op);
             cr.save().map_err(|e| e.to_string())?;
-            let result = draw_annotation(cr, op);
+            let result = match op {
+                EditOp::Effect(stroke) if preview.is_some() => {
+                    let rendered = self.rendered_surface.borrow();
+                    let rendered = rendered.as_ref().ok_or("No rendered image")?;
+                    crate::image::edit_render::effects::preview(cr, rendered, matrices[i], stroke)
+                }
+                _ => draw_annotation(cr, op),
+            };
             cr.restore().map_err(|e| e.to_string())?;
             result?;
         }

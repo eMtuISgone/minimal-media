@@ -207,3 +207,17 @@ snapshots for undo. Fully erased areas block hits on earlier objects.
 Return to idle with the arrow selected after drawing it. Both wings use the
 same geometry for rendering and hit testing. The insert button uses a plain
 Cairo landscape icon alongside the eraser.
+
+## Pen styles and local image effects
+
+Freehand objects retain a pen style. The highlighter uses a single stroke at
+40% opacity. Dash length scales with stroke width.
+
+Blur and pixelation share a round brush and have independent strengths.
+Sample the composited image inside the stroke bounds with a small margin.
+Align the sampling grid to the canvas so blocks stay put as a stroke grows.
+Pixelation uses nearest-neighbor enlargement. Blur smooths the reduced
+sample in place before bilinear enlargement. Store the path and settings
+for undo. While dragging earlier objects, preview filtered regions from
+the committed rendering and recompute on release. A later crop can remove
+samples near its edges, so replay those edits in their original order.

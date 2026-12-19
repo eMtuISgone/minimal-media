@@ -11,9 +11,11 @@ use gtk::{
 };
 
 use super::{DrawTool, ImageEditorInner, LiveDraft, TopMode};
-use crate::image::edit_model::{CanvasPoint, CropRect, EditOp, EraseStroke, InsertedImage};
+use crate::image::edit_model::{
+    CanvasPoint, CropRect, EditOp, EffectStroke, EraseStroke, InsertedImage,
+};
 use crate::image::edit_render::{
-    draw_arrow, draw_ellipse, draw_freehand, draw_rect, erase, sample_surface_color,
+    draw_arrow, draw_ellipse, draw_freehand, draw_rect, effects, erase, sample_surface_color,
 };
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
@@ -26,7 +28,7 @@ impl ImageEditorInner {
         motion.connect_motion(move |_ctrl, x, y| {
             if let Some(inner) = weak.upgrade() {
                 inner.view.borrow_mut().pointer_pos = Some((x, y));
-                if inner.is_erasing() {
+                if inner.is_erasing() || inner.is_effecting() {
                     inner.area.queue_draw();
                 }
             }
@@ -35,7 +37,7 @@ impl ImageEditorInner {
         motion.connect_leave(move |_ctrl| {
             if let Some(inner) = weak_leave.upgrade() {
                 inner.view.borrow_mut().pointer_pos = None;
-                if inner.is_erasing() {
+                if inner.is_erasing() || inner.is_effecting() {
                     inner.area.queue_draw();
                 }
             }
@@ -104,7 +106,7 @@ impl ImageEditorInner {
             let weak = Rc::downgrade(self);
             drag.connect_cancel(move |_, _| {
                 if let Some(inner) = weak.upgrade() {
-                    if inner.is_erasing() {
+                    if inner.is_erasing() || inner.is_effecting() {
                         inner.draft.take();
                         inner.drag_origin_widget.set(None);
                         inner.area.queue_draw();
@@ -144,6 +146,10 @@ impl ImageEditorInner {
 
     pub(super) fn is_erasing(&self) -> bool {
         self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Eraser)
+    }
+
+    pub(super) fn is_effecting(&self) -> bool {
+        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Effects)
     }
 
     fn start_eraser(&self, x: f64, y: f64) {
@@ -212,6 +218,13 @@ impl ImageEditorInner {
             TopMode::Draw => match self.draw_tool.get() {
                 None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
                 Some(DrawTool::Eraser) => self.start_eraser(start_x, start_y),
+                Some(DrawTool::Effects) => {
+                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                        self.draft
+                            .replace(Some(LiveDraft::Effect(self.brushes.start_effect(pt))));
+                        self.area.queue_draw();
+                    }
+                }
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                         *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
@@ -281,7 +294,7 @@ impl ImageEditorInner {
                         stroke.points.push(pt);
                     }
                 }
-                LiveDraft::Freehand { points } => {
+                LiveDraft::Freehand { points } | LiveDraft::Effect(EffectStroke { points, .. }) => {
                     let far_enough = points
                         .last()
                         .is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 1.5);
@@ -328,7 +341,8 @@ impl ImageEditorInner {
                                 stroke.points.push(pt);
                             }
                         }
-                        LiveDraft::Freehand { points } => points.push(pt),
+                        LiveDraft::Freehand { points }
+                        | LiveDraft::Effect(EffectStroke { points, .. }) => points.push(pt),
                     }
                 }
             }
@@ -342,6 +356,7 @@ impl ImageEditorInner {
         let line_width = self.stroke_width.value();
 
         match finished {
+            LiveDraft::Effect(stroke) => self.push_op(EditOp::Effect(stroke)),
             LiveDraft::Erase(stroke) => self.push_op(EditOp::Erase(stroke)),
             LiveDraft::Crop { start, end } => {
                 let dims = self
@@ -415,6 +430,7 @@ impl ImageEditorInner {
             LiveDraft::Freehand { points } => {
                 if !points.is_empty() {
                     self.push_op(EditOp::Freehand {
+                        pen: self.brushes.pen(),
                         points,
                         color,
                         line_width,
@@ -566,20 +582,31 @@ impl ImageEditorInner {
                     let _ = erase(cr, stroke);
                     cr.restore().ok();
                 }
+                LiveDraft::Effect(stroke) => {
+                    cr.save().ok();
+                    cr.rectangle(0., 0., sw.into(), sh.into());
+                    cr.clip();
+                    let _ = effects::apply(cr, surface, gtk::cairo::Matrix::identity(), stroke);
+                    cr.restore().ok();
+                }
                 LiveDraft::Freehand { points } => {
-                    let _ = draw_freehand(cr, points, color, line_width);
+                    let _ = draw_freehand(cr, points, color, line_width, self.brushes.pen());
                 }
             }
         } else if let Some(rect) = self.pending_crop.get() {
             draw_crop_overlay(cr, rect, f64::from(sw), f64::from(sh), zoom);
         }
 
-        if self.is_erasing() {
+        if self.is_erasing() || self.is_effecting() {
             if let Some((x, y)) = view.pointer_pos {
                 let x = (x - cx) / zoom + f64::from(sw) / 2.;
                 let y = (y - cy) / zoom + f64::from(sh) / 2.;
-                let r = self.eraser_width.value() / 2.;
-                if self.square_tip.is_active() {
+                let r = if self.is_effecting() {
+                    self.brushes.width.value()
+                } else {
+                    self.eraser_width.value()
+                } / 2.;
+                if self.is_erasing() && self.square_tip.is_active() {
                     cr.rectangle(x - r, y - r, 2. * r, 2. * r);
                 } else {
                     cr.arc(x, y, r, 0., std::f64::consts::TAU);

@@ -21,7 +21,7 @@ impl ObjectState {
 impl EditOp {
     pub(in crate::image) fn state(&self) -> Option<ObjectState> {
         let (a, b, color, size) = match self {
-            Self::Rotate90Cw | Self::Crop(_) | Self::Erase(_) => return None,
+            Self::Rotate90Cw | Self::Crop(_) | Self::Erase(_) | Self::Effect(_) => return None,
             Self::Image { start, end, .. } => (*start, *end, EditColor::WHITE, 0.),
             Self::Rect {
                 x,
@@ -54,6 +54,7 @@ impl EditOp {
                 points,
                 color,
                 line_width,
+                ..
             } => {
                 let mut a = *points.first()?;
                 let mut b = a;
@@ -77,7 +78,7 @@ impl EditOp {
 
     pub(in crate::image) fn set_state(&mut self, old: ObjectState, new: ObjectState) {
         let (ink, size) = match self {
-            Self::Rotate90Cw | Self::Crop(_) | Self::Erase(_) => return,
+            Self::Rotate90Cw | Self::Crop(_) | Self::Erase(_) | Self::Effect(_) => return,
             Self::Image { start, end, .. } => {
                 *start = new.a;
                 *end = new.b;
@@ -119,6 +120,7 @@ impl EditOp {
                 points,
                 color,
                 line_width,
+                ..
             } => {
                 if old.a != new.a || old.b != new.b {
                     for p in points {
@@ -199,6 +201,7 @@ mod tests {
         let points = vec![Point::new(1., 3.), Point::new(3., 5.), Point::new(5., 7.)];
         let ptr = points.as_ptr();
         doc.push(EditOp::Freehand {
+            pen: crate::image::edit_model::Pen::Round,
             points,
             color: EditColor::RED,
             line_width: 1.,

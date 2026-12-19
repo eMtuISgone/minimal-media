@@ -174,7 +174,15 @@ pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     icon.set_draw_func(move |_area, cr, width, height| {
         draw_tool_icon(cr, tool, f64::from(width), f64::from(height));
     });
-    button.set_child(Some(&icon));
+    if tool == DrawTool::Effects {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        row.set_halign(gtk::Align::Center);
+        row.append(&icon);
+        row.append(&gtk::Label::new(Some("Effects")));
+        button.set_child(Some(&row));
+    } else {
+        button.set_child(Some(&icon));
+    }
     button
 }
 
@@ -185,6 +193,16 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     cr.set_line_join(LineJoin::Round);
 
     match tool {
+        DrawTool::Effects => {
+            for y in 0..3 {
+                for x in 0..3 {
+                    let alpha = [0.35, 0.65, 1.0][(x + 2 * y) % 3];
+                    cr.set_source_rgba(0.91, 0.92, 0.95, alpha);
+                    cr.rectangle(1. + x as f64 * 5.5, 1. + y as f64 * 5.5, 4., 4.);
+                    let _ = cr.fill();
+                }
+            }
+        }
         DrawTool::Eraser => {
             cr.move_to(2., 11.);
             cr.line_to(11., 2.);

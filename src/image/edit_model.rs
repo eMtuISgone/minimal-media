@@ -294,12 +294,34 @@ pub struct EraseStroke {
     pub square: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pen {
+    Round,
+    Highlighter,
+    Dashed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Blur,
+    Pixelate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectStroke {
+    pub points: Vec<CanvasPoint>,
+    pub width: f64,
+    pub effect: Effect,
+    pub strength: u8,
+}
+
 /// A single non-destructive editing operation applied to the current canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Rotate90Cw,
     Crop(CropRect),
     Erase(Box<EraseStroke>),
+    Effect(EffectStroke),
     Image {
         image: InsertedImage,
         start: CanvasPoint,
@@ -328,6 +350,7 @@ pub enum EditOp {
         line_width: f64,
     },
     Freehand {
+        pen: Pen,
         points: Vec<CanvasPoint>,
         color: EditColor,
         line_width: f64,
@@ -528,6 +551,7 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
             | EditOp::Ellipse { .. }
             | EditOp::Arrow { .. }
             | EditOp::Freehand { .. }
+            | EditOp::Effect(_)
             | EditOp::Erase(_)
             | EditOp::Image { .. }
             | EditOp::Text { .. } => {}

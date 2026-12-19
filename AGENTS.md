@@ -188,8 +188,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
   - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Eraser`), 2×3 quick palette, 2D HSV + HEX
-    `ColorPicker` popover and one size control for the selected tool. Stroke
+    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Eraser`, `Effects`), 2×3 quick palette, 2D HSV + HEX
+    `ColorPicker` popover and contextual size controls. Stroke
     width and font size use separate adjustments. Build each popover on first
     use. No size control while panning or sampling a color. Tool toggles are
     ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
@@ -202,6 +202,10 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     rendered surface for object changes. Esc clears selection first.
   - Arrow returns to idle with the new arrow selected. Use the same arrowhead
     geometry for painting and hit testing. The insert icon has no dropdown.
+  - Preserve round, highlighter and dashed pen styles during object edits.
+    Effects share a width and keep separate strengths for blur and pixelation.
+    Sample earlier edits on a canvas-aligned grid. Keep only the path and
+    settings in history. Replay filters before subsequent crops.
   - Eraser replaces the palette with shape, width and opacity controls. Share
     original pixels across strokes. Restore them once per stroke in the
     coordinate system in which the user erased, including after crops.

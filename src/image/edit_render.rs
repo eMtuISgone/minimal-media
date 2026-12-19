@@ -6,6 +6,7 @@
 //! the in-canvas eyedropper, and saves via GdkPixbuf using only formats that
 //! the system's installed GdkPixbuf loaders report as writable.
 
+pub(super) mod effects;
 mod eraser;
 pub(super) use eraser::{erase, erased_at};
 pub(super) mod output;
@@ -16,7 +17,7 @@ use gtk::cairo::{Context, Format, ImageSurface, LineCap, LineJoin};
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::pango::{self, FontDescription, Weight};
 
-use super::edit_model::{EditColor, EditOp, TextStyle, MIN_IMAGE_DIMENSION};
+use super::edit_model::{EditColor, EditOp, Pen, TextStyle, MIN_IMAGE_DIMENSION};
 use super::pixels::{pixbuf_to_cairo, unpremultiply_channel};
 pub use output::{
     preferred_fallback_extension, resolve_writable_format, save_surface_atomic,
@@ -92,6 +93,10 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
 pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String> {
     match op {
         EditOp::Rotate90Cw | EditOp::Crop(_) => Ok(false),
+        EditOp::Effect(stroke) => {
+            effects::apply(cr, &cr.target(), cr.matrix(), stroke)?;
+            Ok(true)
+        }
         EditOp::Erase(stroke) => {
             erase(cr, stroke)?;
             Ok(true)
@@ -152,11 +157,12 @@ pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String>
             Ok(true)
         }
         EditOp::Freehand {
+            pen,
             points,
             color,
             line_width,
         } => {
-            draw_freehand(cr, points, *color, *line_width)?;
+            draw_freehand(cr, points, *color, *line_width, *pen)?;
             Ok(true)
         }
         EditOp::Text {
@@ -329,32 +335,46 @@ pub fn draw_arrow(
         .map_err(|error| format!("Could not draw arrow: {error}"))
 }
 
-/// Draws a rounded freehand stroke onto `cr`.
+pub(super) fn stroke_path(cr: &Context, points: &[super::edit_model::CanvasPoint], width: f64) {
+    cr.new_path();
+    let Some(first) = points.first() else { return };
+    cr.set_line_width(width.max(1.));
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    cr.move_to(first.x, first.y);
+    for point in &points[1..] {
+        cr.line_to(point.x, point.y);
+    }
+    if points.iter().all(|p| p == first) {
+        cr.line_to(first.x + 0.01, first.y);
+    }
+}
+
 pub fn draw_freehand(
     cr: &Context,
     points: &[super::edit_model::CanvasPoint],
     color: EditColor,
     line_width: f64,
+    pen: Pen,
 ) -> Result<(), String> {
-    let Some(first) = points.first() else {
-        return Ok(());
-    };
-    let lw = line_width.max(1.0);
-    cr.set_source_rgba(color.r, color.g, color.b, color.a);
-    cr.set_line_width(lw);
-    cr.set_line_cap(LineCap::Round);
-    cr.set_line_join(LineJoin::Round);
-
-    cr.move_to(first.x, first.y);
-    if points.len() == 1 {
-        cr.line_to(first.x + 0.1, first.y + 0.1);
-    } else {
-        for point in &points[1..] {
-            cr.line_to(point.x, point.y);
+    cr.save().map_err(|e| e.to_string())?;
+    stroke_path(cr, points, line_width);
+    let mut alpha = color.a;
+    match pen {
+        Pen::Round => {}
+        Pen::Highlighter => {
+            cr.set_line_cap(LineCap::Square);
+            alpha *= 0.4;
+        }
+        Pen::Dashed => {
+            let unit = line_width.max(2.);
+            cr.set_dash(&[3. * unit, 2. * unit], 0.);
         }
     }
-
-    cr.stroke()
+    cr.set_source_rgba(color.r, color.g, color.b, alpha);
+    let result = cr.stroke();
+    cr.restore()
+        .and(result)
         .map_err(|error| format!("Could not draw freehand stroke: {error}"))
 }
 
@@ -656,6 +676,7 @@ mod tests {
                 line_width: 3.0,
             },
             EditOp::Freehand {
+                pen: super::Pen::Round,
                 points: vec![CanvasPoint::new(5.0, 5.0), CanvasPoint::new(15.0, 25.0)],
                 color: EditColor::GREEN,
                 line_width: 2.0,

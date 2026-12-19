@@ -8,6 +8,8 @@ pub(super) enum SizeKind {
     Font,
     Eraser,
     Opacity,
+    BrushWidth,
+    Strength,
 }
 
 impl SizeKind {
@@ -15,6 +17,8 @@ impl SizeKind {
         match self {
             Self::Stroke => ("Stroke width", 1, 48, 4, [1, 4, 8, 16, 32]),
             Self::Eraser => ("Eraser width", 1, 512, 48, [8, 24, 48, 96, 256]),
+            Self::BrushWidth => ("Brush width", 1, 512, 96, [16, 48, 96, 192, 384]),
+            Self::Strength => ("Effect strength", 1, 100, 50, [10, 25, 50, 75, 100]),
             Self::Opacity => ("Eraser opacity", 1, 100, 100, [10, 25, 50, 75, 100]),
             Self::Font => ("Font size", 10, 160, 28, [12, 20, 28, 48, 96]),
         }
@@ -29,7 +33,7 @@ pub(super) struct SizeControl {
 impl SizeControl {
     pub fn new(kind: SizeKind) -> Self {
         let (title, min, max, initial, presets) = kind.settings();
-        let unit = if matches!(kind, SizeKind::Opacity) {
+        let unit = if matches!(kind, SizeKind::Opacity | SizeKind::Strength) {
             "%"
         } else {
             "px"
@@ -46,8 +50,8 @@ impl SizeControl {
         let face = gtk::Box::new(Orientation::Horizontal, 6);
         face.set_halign(gtk::Align::Center);
         match kind {
-            SizeKind::Opacity => {}
-            SizeKind::Stroke | SizeKind::Eraser => {
+            SizeKind::Opacity | SizeKind::Strength => {}
+            SizeKind::Stroke | SizeKind::Eraser | SizeKind::BrushWidth => {
                 let icon = gtk::DrawingArea::builder()
                     .content_width(18)
                     .content_height(18)
