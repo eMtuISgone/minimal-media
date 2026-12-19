@@ -28,7 +28,7 @@ impl ImageEditorInner {
         motion.connect_motion(move |_ctrl, x, y| {
             if let Some(inner) = weak.upgrade() {
                 inner.view.borrow_mut().pointer_pos = Some((x, y));
-                if inner.is_erasing() || inner.is_effecting() {
+                if inner.is_erasing() || inner.is_freehand() {
                     inner.area.queue_draw();
                 }
             }
@@ -37,7 +37,7 @@ impl ImageEditorInner {
         motion.connect_leave(move |_ctrl| {
             if let Some(inner) = weak_leave.upgrade() {
                 inner.view.borrow_mut().pointer_pos = None;
-                if inner.is_erasing() || inner.is_effecting() {
+                if inner.is_erasing() || inner.is_freehand() {
                     inner.area.queue_draw();
                 }
             }
@@ -106,7 +106,7 @@ impl ImageEditorInner {
             let weak = Rc::downgrade(self);
             drag.connect_cancel(move |_, _| {
                 if let Some(inner) = weak.upgrade() {
-                    if inner.is_erasing() || inner.is_effecting() {
+                    if inner.is_erasing() || inner.is_freehand() {
                         inner.draft.take();
                         inner.drag_origin_widget.set(None);
                         inner.area.queue_draw();
@@ -148,8 +148,8 @@ impl ImageEditorInner {
         self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Eraser)
     }
 
-    pub(super) fn is_effecting(&self) -> bool {
-        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Effects)
+    pub(super) fn is_freehand(&self) -> bool {
+        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Freehand)
     }
 
     fn start_eraser(&self, x: f64, y: f64) {
@@ -218,16 +218,14 @@ impl ImageEditorInner {
             TopMode::Draw => match self.draw_tool.get() {
                 None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
                 Some(DrawTool::Eraser) => self.start_eraser(start_x, start_y),
-                Some(DrawTool::Effects) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        self.draft
-                            .replace(Some(LiveDraft::Effect(self.brushes.start_effect(pt))));
-                        self.area.queue_draw();
-                    }
-                }
                 Some(DrawTool::Freehand) => {
                     if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        *self.draft.borrow_mut() = Some(LiveDraft::Freehand { points: vec![pt] });
+                        let draft = if self.brushes.uses_effect() {
+                            LiveDraft::Effect(self.brushes.start_effect(pt))
+                        } else {
+                            LiveDraft::Freehand { points: vec![pt] }
+                        };
+                        self.draft.replace(Some(draft));
                         self.area.queue_draw();
                     }
                 }
@@ -433,7 +431,7 @@ impl ImageEditorInner {
                         pen: self.brushes.pen(),
                         points,
                         color,
-                        line_width,
+                        line_width: self.brushes.pen_width.value(),
                     });
                 }
             }
@@ -590,19 +588,25 @@ impl ImageEditorInner {
                     cr.restore().ok();
                 }
                 LiveDraft::Freehand { points } => {
-                    let _ = draw_freehand(cr, points, color, line_width, self.brushes.pen());
+                    let _ = draw_freehand(
+                        cr,
+                        points,
+                        color,
+                        self.brushes.pen_width.value(),
+                        self.brushes.pen(),
+                    );
                 }
             }
         } else if let Some(rect) = self.pending_crop.get() {
             draw_crop_overlay(cr, rect, f64::from(sw), f64::from(sh), zoom);
         }
 
-        if self.is_erasing() || self.is_effecting() {
+        if self.is_erasing() || self.is_freehand() {
             if let Some((x, y)) = view.pointer_pos {
                 let x = (x - cx) / zoom + f64::from(sw) / 2.;
                 let y = (y - cy) / zoom + f64::from(sh) / 2.;
-                let r = if self.is_effecting() {
-                    self.brushes.width.value()
+                let r = if self.is_freehand() {
+                    self.brushes.diameter()
                 } else {
                     self.eraser_width.value()
                 } / 2.;

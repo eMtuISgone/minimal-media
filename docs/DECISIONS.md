@@ -221,3 +221,9 @@ sample in place before bilinear enlargement. Store the path and settings
 for undo. While dragging earlier objects, preview filtered regions from
 the committed rendering and recompute on release. A later crop can remove
 samples near its edges, so replay those edits in their original order.
+
+## Freehand tool grouping
+
+Group the three pens, Blur and Pixelate as mutually exclusive Freehand modes.
+Show a circular brush outline in canvas coordinates. Start pens at 10 px,
+preserve the 4 px shape default and keep the shared 96 px effect default.

@@ -5,6 +5,7 @@ use gtk::{Adjustment, Button, Entry, Label, MenuButton, Orientation, Popover, Sc
 #[derive(Clone, Copy)]
 pub(super) enum SizeKind {
     Stroke,
+    Pen,
     Font,
     Eraser,
     Opacity,
@@ -15,6 +16,7 @@ pub(super) enum SizeKind {
 impl SizeKind {
     fn settings(self) -> (&'static str, i32, i32, i32, [i32; 5]) {
         match self {
+            Self::Pen => ("Pen width", 1, 48, 10, [1, 4, 10, 16, 32]),
             Self::Stroke => ("Stroke width", 1, 48, 4, [1, 4, 8, 16, 32]),
             Self::Eraser => ("Eraser width", 1, 512, 48, [8, 24, 48, 96, 256]),
             Self::BrushWidth => ("Brush width", 1, 512, 96, [16, 48, 96, 192, 384]),
@@ -51,7 +53,7 @@ impl SizeControl {
         face.set_halign(gtk::Align::Center);
         match kind {
             SizeKind::Opacity | SizeKind::Strength => {}
-            SizeKind::Stroke | SizeKind::Eraser | SizeKind::BrushWidth => {
+            SizeKind::Pen | SizeKind::Stroke | SizeKind::Eraser | SizeKind::BrushWidth => {
                 let icon = gtk::DrawingArea::builder()
                     .content_width(18)
                     .content_height(18)

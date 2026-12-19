@@ -5,7 +5,7 @@
 //!   `Rotate` + `Pan / Crop / Draw` on the right.
 //! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
 //!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
-//!   `Eyedropper`, `Eraser`, `Effects`), 2×3 quick color palette, 2D HSV custom color picker
+//!   `Eyedropper`, `Eraser`), 2×3 quick color palette, 2D HSV custom color picker
 //!   popover, and contextual stroke and text size controls. Starts with no draw tool
 //!   selected (objects and canvas are draggable) and clicking an active tool returns
 //!   to that unfocused state without closing the Draw rail.
@@ -53,7 +53,6 @@ pub(super) enum TopMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrawTool {
     Freehand,
-    Effects,
     Eraser,
     Rect,
     Ellipse,
@@ -284,8 +283,7 @@ impl ImageEditor {
             .halign(gtk::Align::Center)
             .build();
 
-        let freehand_btn =
-            icon_tool_toggle(DrawTool::Freehand, "Freehand draw (click again to unselect)");
+        let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw, blur or pixelate");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
         let ellipse_btn =
             icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
@@ -309,8 +307,6 @@ impl ImageEditor {
         tools_grid.attach(&text_btn, 0, 2, 1, 1);
         tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
-        let effects_btn = icon_tool_toggle(DrawTool::Effects, "Brush on blur or pixelation");
-        tools_grid.attach(&effects_btn, 0, 4, 2, 1);
         let eraser_btn =
             icon_tool_toggle(DrawTool::Eraser, "Erase edits to reveal the original image");
         tools_grid.attach(&eraser_btn, 0, 3, 1, 1);
@@ -322,7 +318,6 @@ impl ImageEditor {
 
         let draw_tool_buttons = vec![
             (freehand_btn, DrawTool::Freehand),
-            (effects_btn, DrawTool::Effects),
             (eraser_btn, DrawTool::Eraser),
             (rect_btn, DrawTool::Rect),
             (ellipse_btn, DrawTool::Ellipse),
@@ -392,6 +387,7 @@ impl ImageEditor {
         draw_sidebar.append(&eraser_opacity.button);
         draw_sidebar.append(&color_grid);
         draw_sidebar.append(color_picker.widget());
+        draw_sidebar.append(&brushes.pen_width.button);
         draw_sidebar.append(&stroke_width.button);
         draw_sidebar.append(&font_size.button);
 
@@ -521,6 +517,7 @@ impl ImageEditor {
     pub fn is_popover_open(&self) -> bool {
         self.inner.text_open()
             || self.inner.color_picker.is_open()
+            || self.inner.brushes.pen_width.is_open()
             || self.inner.brushes.width.is_open()
             || self.inner.brushes.blur_strength.is_open()
             || self.inner.brushes.pixel_strength.is_open()
@@ -573,12 +570,15 @@ impl ImageEditorInner {
         cancel_crop_btn: &Button,
         done_button: &Button,
     ) {
-        let weak = Rc::downgrade(self);
-        self.brushes.pixel.connect_toggled(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.refresh_controls();
-            }
-        });
+        for mode in [&self.brushes.blur, &self.brushes.pixel] {
+            let weak = Rc::downgrade(self);
+            mode.connect_toggled(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.refresh_controls();
+                    inner.area.queue_draw();
+                }
+            });
+        }
         for (btn, mode) in [
             (pan_btn, TopMode::Pan),
             (crop_btn, TopMode::Crop),
@@ -712,6 +712,7 @@ impl ImageEditorInner {
 
     fn reset_top_mode_to_pan(&self) {
         self.color_picker.close();
+        self.brushes.show(false);
         self.stroke_width.show(false);
         self.font_size.show(false);
         self.top_mode.set(TopMode::Pan);
@@ -1027,11 +1028,9 @@ impl ImageEditorInner {
         self.crop_pill.set_visible(has_crop);
 
         let erasing = self.is_erasing();
-        let effects = self.is_effecting();
-        self.brushes.show_effects(effects);
-        self.brushes
-            .pens
-            .set_visible(self.draw_tool.get() == Some(DrawTool::Freehand));
+        let freehand = self.is_freehand();
+        let effects = freehand && self.brushes.uses_effect();
+        self.brushes.show(freehand);
         self.eraser_shapes.set_visible(erasing);
         self.eraser_width.show(erasing);
         self.eraser_opacity.show(erasing);
@@ -1044,7 +1043,7 @@ impl ImageEditorInner {
             self.top_mode.get() == TopMode::Draw
                 && matches!(
                     self.draw_tool.get(),
-                    Some(DrawTool::Freehand | DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
+                    Some(DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
                 ),
         );
 

@@ -8,6 +8,8 @@ pub(super) struct Brushes {
     marker: ToggleButton,
     dashed: ToggleButton,
     pub modes: gtk::Box,
+    pub pen_width: SizeControl,
+    pub blur: ToggleButton,
     pub pixel: ToggleButton,
     pub width: SizeControl,
     pub blur_strength: SizeControl,
@@ -39,14 +41,22 @@ impl Brushes {
         let marker = choice(&pens, "▰", "Highlighter (40% opacity)", Some(&round));
         let dashed = choice(&pens, "┄", "Dashed pen", Some(&round));
         let modes = gtk::Box::new(Orientation::Vertical, 2);
-        let blur = choice(&modes, "Blur", "Soften details under the brush", None);
-        let pixel = choice(&modes, "Pixelate", "Group pixels into blocks", Some(&blur));
+        modes.add_css_class("edit-pens");
+        let blur = choice(
+            &modes,
+            "Blur",
+            "Soften details under the brush",
+            Some(&round),
+        );
+        let pixel = choice(&modes, "Pixelate", "Group pixels into blocks", Some(&round));
         Self {
             pens,
             marker,
             dashed,
             modes,
+            blur,
             pixel,
+            pen_width: SizeControl::new(SizeKind::Pen),
             width: SizeControl::new(SizeKind::BrushWidth),
             blur_strength: SizeControl::new(SizeKind::Strength),
             pixel_strength: SizeControl::new(SizeKind::Strength),
@@ -63,10 +73,24 @@ impl Brushes {
         }
     }
 
-    pub fn show_effects(&self, active: bool) {
+    pub fn uses_effect(&self) -> bool {
+        self.blur.is_active() || self.pixel.is_active()
+    }
+
+    pub fn diameter(&self) -> f64 {
+        if self.uses_effect() {
+            self.width.value()
+        } else {
+            self.pen_width.value()
+        }
+    }
+
+    pub fn show(&self, active: bool) {
+        self.pens.set_visible(active);
         self.modes.set_visible(active);
-        self.width.show(active);
-        self.blur_strength.show(active && !self.pixel.is_active());
+        self.pen_width.show(active && !self.uses_effect());
+        self.width.show(active && self.uses_effect());
+        self.blur_strength.show(active && self.blur.is_active());
         self.pixel_strength.show(active && self.pixel.is_active());
     }
 
