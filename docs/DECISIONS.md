@@ -183,3 +183,14 @@ edge and 2048 pixels, with no upscaling at import. This bounds retained ARGB
 pixels to 16 MiB per insertion. Decoder scratch buffers are additional.
 Share the surface during drags and store geometry changes in undo history.
 Right-drag keeps the opposite corner fixed and preserves aspect ratio.
+
+## Visible handles and continued typing
+
+A visible handle now takes priority over moving an object on left-drag.
+Left-drag on the body still moves it and right-drag still resizes from the
+nearest corner or arrow endpoint. This applies to every selectable object.
+
+Keep one fixed-width, ellipsized label inside the font button. Update that
+label in place so long names cannot expand the text popover during selection.
+Clicking a result and pressing Enter in search both return to the same draft
+and focus its text view.

@@ -105,6 +105,6 @@ impl ImageEditorInner {
         });
         self.select_inserted_image(index);
         self.status_label
-            .set_text("Drag to move · Right-drag to resize");
+            .set_text("Drag to move · Drag corners or right-drag to resize");
     }
 }

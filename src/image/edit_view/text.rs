@@ -5,13 +5,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, pango, Button, Orientation, Popover, TextView, ToggleButton};
 use std::{cell::Cell, rc::Rc};
 
-fn family_name(fonts: &ToggleButton) -> String {
-    fonts
-        .label()
-        .map_or_else(|| "Sans".into(), |name| name.to_string())
-}
-
-fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Box) {
+fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Label, gtk::Box) {
     let mut names: Vec<_> = view
         .pango_context()
         .list_families()
@@ -22,14 +16,17 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Box
     names.sort_unstable();
     names.dedup();
     let labels: Vec<_> = names.iter().map(String::as_str).collect();
-    let fonts = ToggleButton::builder().label("Sans").build();
+    // Keep the popover geometry stable when a long family name is selected.
+    // Replacing the button child loses the width constraint on the old label.
+    let family = gtk::Label::builder()
+        .label("Sans")
+        .ellipsize(pango::EllipsizeMode::End)
+        .width_chars(10)
+        .max_width_chars(10)
+        .build();
+    let fonts = ToggleButton::builder().child(&family).build();
     let field = view.downgrade();
     let column = gtk::Box::new(Orientation::Vertical, 5);
-    if let Some(label) = fonts.child().and_downcast::<gtk::Label>() {
-        label.set_ellipsize(pango::EllipsizeMode::End);
-        label.set_width_chars(10);
-        label.set_max_width_chars(13);
-    }
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search fonts")
         .build();
@@ -82,12 +79,13 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Box
         }
     });
     let weak = fonts.downgrade();
+    let selected = family.clone();
     let choose = Rc::new(move |i| {
         if let (Some(button), Some(name)) = (
             weak.upgrade(),
             results.item(i).and_downcast::<gtk::StringObject>(),
         ) {
-            button.set_label(&name.string());
+            selected.set_label(&name.string());
             button.set_active(false);
         }
     });
@@ -110,7 +108,7 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Box
     });
     fonts.set_tooltip_text(Some("Font family"));
     fonts.set_hexpand(true);
-    (fonts, column)
+    (fonts, family, column)
 }
 
 struct Target {
@@ -123,6 +121,7 @@ pub(super) struct TextEditor {
     pub(super) popup: Popover,
     input: TextView,
     fonts: ToggleButton,
+    family: gtk::Label,
     px: gtk::SpinButton,
     bold: ToggleButton,
     italic: ToggleButton,
@@ -192,7 +191,7 @@ impl ImageEditorInner {
             .popup
             .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         editor.fonts.set_active(false);
-        editor.fonts.set_label(&style.family);
+        editor.family.set_label(&style.family);
         editor.px.set_value(size);
         editor.bold.set_active(style.bold);
         editor.italic.set_active(style.italic);
@@ -221,7 +220,7 @@ impl TextEditor {
         let buffer = input.buffer();
         let pages = gtk::Stack::new();
         let write = gtk::Box::new(Orientation::Vertical, 8);
-        let (fonts, results) = family_picker(&input, &pages);
+        let (fonts, family, results) = family_picker(&input, &pages);
         let px = gtk::SpinButton::with_range(10., 160., 1.);
         px.set_tooltip_text(Some("Font size in pixels"));
         px.set_digits(1);
@@ -245,10 +244,10 @@ impl TextEditor {
         // Keep the typing preview readable independently of image zoom.
         let tag = gtk::TextTag::new(None);
         tag.set_size_points(14.);
-        tag.set_family(Some(&family_name(&fonts)));
+        tag.set_family(Some(&family.label()));
         buffer.tag_table().add(&tag);
         let preview = tag.clone();
-        fonts.connect_label_notify(move |f| preview.set_family(Some(&family_name(f))));
+        family.connect_label_notify(move |label| preview.set_family(Some(&label.label())));
         let preview = tag.clone();
         bold.connect_toggled(move |b| preview.set_weight(if b.is_active() { 700 } else { 400 }));
         let preview = tag.clone();
@@ -344,6 +343,7 @@ impl TextEditor {
             popup,
             input,
             fonts,
+            family,
             px,
             bold,
             italic,
@@ -359,7 +359,7 @@ impl TextEditor {
             return;
         }
         let style = TextStyle {
-            family: family_name(&self.fonts),
+            family: self.family.label().to_string(),
             bold: self.bold.is_active(),
             italic: self.italic.is_active(),
         };

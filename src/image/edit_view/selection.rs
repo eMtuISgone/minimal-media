@@ -257,15 +257,15 @@ impl ImageEditorInner {
         let matrices = frames(original, ops);
         let tolerance = 7. / zoom;
         let selected = self.selection.take();
-        let handle = selected.and_then(|sel| {
+        let hit_handle = selected.and_then(|sel| {
             let op = ops.get(sel.index)?;
             let bounds = Bounds::of(op, op.state()?, &cr);
             let pos = local(sel.frame, p);
             nearest_handle(op, bounds, pos)
                 .filter(|(_, d)| *d <= tolerance)
-                .map(|_| sel.index)
+                .map(|(i, _)| (sel.index, i))
         });
-        let target = handle.or_else(|| {
+        let target = hit_handle.map(|(index, _)| index).or_else(|| {
             let (w, h) = doc.current_dimensions();
             if p.x < 0. || p.y < 0. || p.x >= f64::from(w) || p.y >= f64::from(h) {
                 return None;
@@ -284,6 +284,10 @@ impl ImageEditorInner {
                 if !hit(op, bounds, pos, pad) {
                     continue;
                 }
+                // An image behind a hollow shape is not a foreground stroke.
+                if matches!(op, EditOp::Image { .. }) {
+                    return interior.or(Some(i));
+                }
                 if matches!(op, EditOp::Rect { .. } | EditOp::Ellipse { .. })
                     && hit(op, bounds, pos, -pad)
                 {
@@ -300,7 +304,9 @@ impl ImageEditorInner {
             let frame = matrices[index];
             let origin = local(frame, p);
             let bounds = Bounds::of(op, base, &cr);
-            let handle = if resize {
+            let handle = if let Some((_, i)) = hit_handle {
+                Some(i)
+            } else if resize {
                 let Some((i, _)) = nearest_handle(op, bounds, origin) else {
                     self.area.queue_draw();
                     return;

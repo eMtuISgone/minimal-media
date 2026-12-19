@@ -182,7 +182,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   - Filter fonts on each keystroke. Enter in the search field chooses the
     first result and returns focus to the current draft.
   - Insert images asynchronously at up to 2048 pixels per edge. Keep one
-    shared Cairo surface per insertion. Resize proportionally with right-drag.
+    shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
   - Compact single top bar (hides the main `HeaderBar` while editing):
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
@@ -194,7 +194,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
     unselects it.
   - In Pan and idle Draw, left-drag moves a session annotation or pans on
-    empty space. Right-drag resizes from the nearest corner or arrow endpoint.
+    empty space. Left-drag on a visible handle resizes the selection.
+    Right-drag resizes from the nearest corner or arrow endpoint.
     Opening Draw preserves the selection for recoloring. Keep selection
     handles out of exported pixels. Store one inverse per drag and reuse the
     rendered surface for object changes. Esc clears selection first.

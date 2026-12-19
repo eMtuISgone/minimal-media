@@ -169,7 +169,7 @@ impl ImageEditor {
 
         let pan_btn = mode_toggle(
             "Pan",
-            "Drag objects to move, right-drag to resize, drag empty space to pan",
+            "Drag objects to move, drag handles or right-drag to resize, drag empty space to pan",
             None,
         );
         pan_btn.set_active(true);
@@ -296,7 +296,7 @@ impl ImageEditor {
         tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
         let insert_button = Button::from_icon_name("insert-image-symbolic");
-        insert_button.set_tooltip_text(Some("Insert image · Drag to move, right-drag to resize"));
+        insert_button.set_tooltip_text(Some("Insert image · Drag corners or right-drag to resize"));
         insert_button.add_css_class("flat");
         insert_button.add_css_class("edit-icon-tool");
         tools_grid.attach(&insert_button, 0, 3, 2, 1);
