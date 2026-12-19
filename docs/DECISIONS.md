@@ -169,3 +169,17 @@ weight choice, italic flag and pixel size with the annotation. A replacement
 keeps its original baseline, color and operation order. Swap only the text
 operation on undo and redo. Share Pango layout settings with hit testing and
 rendering. Exported images remain flattened.
+
+## Font search, media information and inserted images
+
+Keep font search in the text popover. A case-insensitive substring filter
+updates the list while typing. Enter chooses the first match without
+committing the text. Keep media information non-modal so I, Escape and
+navigation stay available. Dismiss it on a click elsewhere in the window.
+
+Load an inserted local image asynchronously, apply its orientation and
+preserve alpha. Limit the longest edge to the smaller of the canvas long
+edge and 2048 pixels, with no upscaling at import. This bounds retained ARGB
+pixels to 16 MiB per insertion. Decoder scratch buffers are additional.
+Share the surface during drags and store geometry changes in undo history.
+Right-drag keeps the opposite corner fixed and preserves aspect ratio.

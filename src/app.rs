@@ -352,6 +352,7 @@ impl AppController {
         self.bind_navigation(&self.previous_button, 8, Self::navigate_previous);
         self.bind_navigation(&self.next_button, 9, Self::navigate_next);
 
+        self.install_info_dismissal();
         let weak = Rc::downgrade(self);
         self.toolbar.info.connect_clicked(move |_| {
             if let Some(controller) = weak.upgrade() {

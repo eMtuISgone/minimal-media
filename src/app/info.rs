@@ -26,6 +26,33 @@ pub(super) fn is_shortcut(ch: Option<char>, modifiers: gdk::ModifierType) -> boo
 }
 
 impl AppController {
+    // Keep the popup non-modal so I and navigation still reach the window.
+    pub(super) fn install_info_dismissal(self: &Rc<Self>) {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            let window = &controller.window;
+            if controller.info_panel.borrow().is_none()
+                || gesture.current_event().and_then(|e| e.surface()) != window.surface()
+            {
+                return;
+            }
+            let button = &controller.toolbar.info;
+            if !window
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|w| w == *button || w.is_ancestor(button))
+            {
+                controller.close_info();
+            }
+        });
+        self.window.add_controller(click);
+    }
+
     pub(super) fn close_info(&self) -> bool {
         self.info_panel.take().is_some()
     }

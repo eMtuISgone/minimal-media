@@ -223,6 +223,8 @@ popover.edit-size-popup > contents {
   border-radius: 12px;
 }
 
+popover.edit-text-popup searchentry,
+popover.edit-text-popup listview,
 popover.edit-text-popup textview,
 popover.edit-text-popup textview text {
   background: #141921;
@@ -244,6 +246,7 @@ popover.edit-size-popup button {
   font-variant-numeric: tabular-nums;
 }
 
+popover.edit-text-popup listview row:selected,
 popover.edit-text-popup button:checked,
 popover.edit-text-popup button.suggested-action,
 popover.edit-text-popup button:hover,

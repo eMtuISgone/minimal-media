@@ -106,6 +106,7 @@ src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper 
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
 src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
+src/image/edit_view/insert.rs         Asynchronous image insertion with a bounded shared Cairo surface
 src/image/edit_view/text.rs           Lazy canvas text popover with font family, size, bold and italic
 src/image/edit_view/size_control.rs   Contextual size popovers, slider, numeric input and presets
 src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
@@ -170,7 +171,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   viewer rotation) to an un-premultiplied `gdk::MemoryTexture`.
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):
   - Revision-tracked non-destructive `EditDocument` (`Rotate90Cw`, `Crop`,
-    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`) over the untouched original
+    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`, `Image`) over the untouched original
     `ImageSurface`. Push and redo apply one operation to the rendered surface.
     Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
@@ -178,6 +179,10 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     support. Use the same font settings in rendering and hit testing. Text
     clicks and idle double-clicks reopen annotations. Reuse the text popup
     and record one undo step per accepted change.
+  - Filter fonts on each keystroke. Enter in the search field chooses the
+    first result and returns focus to the current draft.
+  - Insert images asynchronously at up to 2048 pixels per edge. Keep one
+    shared Cairo surface per insertion. Resize proportionally with right-drag.
   - Compact single top bar (hides the main `HeaderBar` while editing):
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
     Pan | Crop | Draw` on the right.
@@ -258,7 +263,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
   Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 2.5 s of
   pointer inactivity (disabled while `ImageEditor` is open).
-- `I` or the circled `i` button toggles a popover below the button. Reuse
+- `I` or the circled `i` button toggles a popover below the button. Outside clicks dismiss it. Reuse
   viewer dimensions and current playback streams. Never decode or start
   GStreamer just to show file information.
 - Mouse Back/Forward (GDK buttons 8/9 on Linux) share the toolbar navigation actions.

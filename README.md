@@ -27,7 +27,8 @@
   - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
   - In Draw, select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
-  - Choose **Draw → Text** and click the image to type at that point. Search installed fonts, adjust size and toggle bold or italic. Use Shift+Enter for a new line. Enter, Apply or clicking outside accepts nonempty text. Esc or Cancel discards the draft. Click existing text with the Text tool or double-click it in Pan or idle Draw to edit it during the session.
+  - Choose **Draw → Text** and click the image to type at that point. Click the font name and type any part of a family name. Enter selects the first match and returns to the draft. Adjust size and toggle bold or italic. Use Shift+Enter for a new line. Enter, Apply or clicking outside accepts nonempty text. Esc or Cancel discards the draft. Click existing text with the Text tool or double-click it in Pan or idle Draw to edit it during the session.
+  - Use the **Insert image** icon in Draw to add a local image. Left-drag to move it and right-drag to resize it proportionally. Transparency is preserved. The inserted image is decoded at up to 2048 pixels on its longest edge to limit memory. Enlarging it beyond this can soften details. The base image keeps its resolution.
   - In **Pan** or **Draw** with no tool active, left-click a drawing or text to select it. Left-drag to move it or drag empty space to pan. Right-drag an object to resize it from the nearest corner or arrow endpoint. Open Draw and choose a swatch or close the custom picker to recolor. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
   - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
 - **Audio & Video Playback (`playback`):**
@@ -132,7 +133,7 @@ identify people or places. Review these separately before sharing.
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
   - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
-  - `I` or the small circled `i` in the header toggles a media information popover below the button. Press `Esc` to close it. The panel closes when you switch files.
+  - `I` or the small circled `i` in the header toggles a media information popover below the button. Click outside the popover or press `Esc` to close it. The panel closes when you switch files.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.
   - `Esc`: Exit fullscreen or close active editor
   - `Delete`: Move current file to Trash (guarded during active exports)

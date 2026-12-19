@@ -25,6 +25,10 @@ pub use output::{
 /// a Cairo `ARgb32` `ImageSurface`.
 pub fn load_original_surface(path: &Path) -> Result<ImageSurface, String> {
     let pixbuf = Pixbuf::from_file(path).map_err(|error| error.to_string())?;
+    oriented_surface(pixbuf)
+}
+
+pub(super) fn oriented_surface(pixbuf: Pixbuf) -> Result<ImageSurface, String> {
     let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
     let width = oriented.width();
     let height = oriented.height();
@@ -86,6 +90,30 @@ pub fn apply_operation_in_place(surface: &ImageSurface, op: &EditOp) -> Result<b
 pub(super) fn draw_annotation(cr: &Context, op: &EditOp) -> Result<bool, String> {
     match op {
         EditOp::Rotate90Cw | EditOp::Crop(_) => Ok(false),
+        EditOp::Image { image, start, end } => {
+            let surface = &image.0;
+            cr.save().map_err(|e| e.to_string())?;
+            cr.translate(start.x, start.y);
+            cr.scale(
+                (end.x - start.x) / f64::from(surface.width()),
+                (end.y - start.y) / f64::from(surface.height()),
+            );
+            cr.rectangle(
+                0.,
+                0.,
+                f64::from(surface.width()),
+                f64::from(surface.height()),
+            );
+            cr.clip();
+            cr.set_source_surface(surface, 0., 0.)
+                .map_err(|e| e.to_string())?;
+            cr.source().set_extend(gtk::cairo::Extend::Pad);
+            cr.source().set_filter(gtk::cairo::Filter::Good);
+            let result = cr.paint();
+            cr.restore().map_err(|e| e.to_string())?;
+            result.map_err(|e| e.to_string())?;
+            Ok(true)
+        }
         EditOp::Rect {
             x,
             y,
@@ -425,6 +453,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn inserted_image_preserves_transparency_and_clips_to_its_bounds() {
+        let original = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
+        let cr = Context::new(&original).unwrap();
+        cr.set_source_rgb(0., 0., 1.);
+        cr.paint().unwrap();
+        let image = ImageSurface::create(Format::ARgb32, 4, 4).unwrap();
+        let brush = Context::new(&image).unwrap();
+        brush.set_source_rgba(1., 0., 0., 0.5);
+        brush.paint().unwrap();
+        let op = EditOp::Image {
+            image: crate::image::edit_model::InsertedImage(image),
+            start: CanvasPoint::new(4., 4.),
+            end: CanvasPoint::new(12., 12.),
+        };
+        let mut rendered = render_operations(&original, &[op]).unwrap();
+        let outside = sample_surface_color(&mut rendered, 3, 8).unwrap();
+        assert_eq!(outside.to_rgb8(), (0, 0, 255));
+        let (r, g, b) = sample_surface_color(&mut rendered, 8, 8).unwrap().to_rgb8();
+        assert!(r.abs_diff(128) <= 1 && g == 0 && b.abs_diff(128) <= 1);
     }
 
     #[test]

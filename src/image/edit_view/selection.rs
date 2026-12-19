@@ -169,7 +169,14 @@ impl Drag {
                 let fixed = corners[(i + 2) % 4];
                 let corner = corners[i];
                 let (x, y) = (corner.x - fixed.x, corner.y - fixed.y);
-                if matches!(self.preview, EditOp::Text { .. }) {
+                if matches!(self.preview, EditOp::Image { .. }) {
+                    // Project onto the diagonal to keep the source aspect ratio.
+                    let scale =
+                        (1. + (x * dx + y * dy) / (x * x + y * y)).max(1. / x.abs().max(y.abs()));
+                    let tip = Point::new(fixed.x + x * scale, fixed.y + y * scale);
+                    next.a = Point::new(fixed.x.min(tip.x), fixed.y.min(tip.y));
+                    next.b = Point::new(fixed.x.max(tip.x), fixed.y.max(tip.y));
+                } else if matches!(self.preview, EditOp::Text { .. }) {
                     let factor = 1. + (x * dx + y * dy) / (x * x + y * y).max(1.);
                     next.size = (self.base.size * factor).clamp(10., 160.);
                     let ratio = next.size / self.base.size;
@@ -200,6 +207,15 @@ impl Drag {
 }
 
 impl ImageEditorInner {
+    pub(super) fn select_inserted_image(&self, index: usize) {
+        self.selection.replace(Some(Selection {
+            index,
+            frame: Matrix::identity(),
+            drag: None,
+        }));
+        self.area.queue_draw();
+    }
+
     pub(super) fn clear_selection(&self) -> bool {
         let had = self.selection.take().is_some();
         if had {
@@ -300,7 +316,9 @@ impl ImageEditorInner {
                 handle,
                 preview: op.clone(),
             };
-            self.set_active_color(base.color);
+            if !matches!(op, EditOp::Image { .. }) {
+                self.set_active_color(base.color);
+            }
             self.selection.replace(Some(Selection {
                 index,
                 frame,
@@ -339,7 +357,9 @@ impl ImageEditorInner {
             .document
             .borrow()
             .as_ref()
-            .and_then(|d| d.ops().get(index)?.state());
+            .and_then(|d| d.ops().get(index))
+            .filter(|op| !matches!(op, EditOp::Image { .. }))
+            .and_then(EditOp::state);
         if let Some(mut state) = state {
             state.color = self.color.get();
             self.commit_object(index, state);
@@ -479,6 +499,45 @@ mod tests {
             color: EditColor::RED,
             line_width: 2.,
         }
+    }
+
+    #[test]
+    fn image_resize_preserves_ratio_and_reuses_pixels_across_history() {
+        use crate::image::edit_model::{EditDocument, InsertedImage};
+        let pixels =
+            InsertedImage(ImageSurface::create(gtk::cairo::Format::ARgb32, 40, 20).unwrap());
+        let op = EditOp::Image {
+            image: pixels.clone(),
+            start: Point::new(5., 5.),
+            end: Point::new(45., 25.),
+        };
+        let base = op.state().unwrap();
+        let mut drag = Drag {
+            origin: base.b,
+            handle: Some(2),
+            base,
+            bounds: Bounds {
+                a: base.a,
+                b: base.b,
+            },
+            preview: op.clone(),
+        };
+        drag.update(Point::new(75., 40.));
+        let next = drag.preview.state().unwrap();
+        assert_eq!(next.a, base.a);
+        assert_eq!(next.b, Point::new(75., 40.));
+        drag.update(Point::new(100., 40.));
+        let next = drag.preview.state().unwrap();
+        assert_eq!(next.b.x - next.a.x, 2. * (next.b.y - next.a.y));
+        let mut doc = EditDocument::new(200, 100);
+        doc.push(op);
+        assert!(doc.modify(0, next));
+        assert!(doc.undo());
+        assert_eq!(doc.ops()[0].state(), Some(base));
+        assert!(doc.undo());
+        assert!(doc.redo() && doc.redo());
+        assert_eq!(doc.ops()[0].state(), Some(next));
+        assert!(matches!(&doc.ops()[0], EditOp::Image{image,..} if image==&pixels));
     }
 
     #[test]

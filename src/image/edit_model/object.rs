@@ -22,6 +22,7 @@ impl EditOp {
     pub(in crate::image) fn state(&self) -> Option<ObjectState> {
         let (a, b, color, size) = match self {
             Self::Rotate90Cw | Self::Crop(_) => return None,
+            Self::Image { start, end, .. } => (*start, *end, EditColor::WHITE, 0.),
             Self::Rect {
                 x,
                 y,
@@ -77,6 +78,11 @@ impl EditOp {
     pub(in crate::image) fn set_state(&mut self, old: ObjectState, new: ObjectState) {
         let (ink, size) = match self {
             Self::Rotate90Cw | Self::Crop(_) => return,
+            Self::Image { start, end, .. } => {
+                *start = new.a;
+                *end = new.b;
+                return;
+            }
             Self::Rect {
                 x,
                 y,

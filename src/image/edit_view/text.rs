@@ -2,17 +2,16 @@
 use super::ImageEditorInner;
 use crate::image::edit_model::{CanvasPoint, EditColor, EditOp, TextStyle};
 use gtk::prelude::*;
-use gtk::{gdk, glib, pango, Button, DropDown, Orientation, Popover, TextView, ToggleButton};
+use gtk::{gdk, glib, pango, Button, Orientation, Popover, TextView, ToggleButton};
 use std::{cell::Cell, rc::Rc};
 
-fn family_name(fonts: &DropDown) -> String {
+fn family_name(fonts: &ToggleButton) -> String {
     fonts
-        .selected_item()
-        .and_downcast::<gtk::StringObject>()
-        .map_or_else(|| "Sans".into(), |s| s.string().to_string())
+        .label()
+        .map_or_else(|| "Sans".into(), |name| name.to_string())
 }
 
-fn family_picker(view: &TextView) -> DropDown {
+fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Box) {
     let mut names: Vec<_> = view
         .pango_context()
         .list_families()
@@ -23,11 +22,95 @@ fn family_picker(view: &TextView) -> DropDown {
     names.sort_unstable();
     names.dedup();
     let labels: Vec<_> = names.iter().map(String::as_str).collect();
-    let fonts = DropDown::from_strings(&labels);
-    fonts.set_enable_search(true);
+    let fonts = ToggleButton::builder().label("Sans").build();
+    let field = view.downgrade();
+    let column = gtk::Box::new(Orientation::Vertical, 5);
+    if let Some(label) = fonts.child().and_downcast::<gtk::Label>() {
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        label.set_width_chars(10);
+        label.set_max_width_chars(13);
+    }
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search fonts")
+        .build();
+    search.set_search_delay(0);
+    let filter = gtk::StringFilter::new(Some(gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        gtk::Expression::NONE,
+        "string",
+    )));
+    filter.set_match_mode(gtk::StringFilterMatchMode::Substring);
+    filter.set_ignore_case(true);
+    let results =
+        gtk::FilterListModel::new(Some(gtk::StringList::new(&labels)), Some(filter.clone()));
+    let selection = gtk::SingleSelection::new(Some(results.clone()));
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
+            let label = gtk::Label::builder()
+                .xalign(0.)
+                .margin_top(4)
+                .margin_bottom(4)
+                .build();
+            item.set_child(Some(&label));
+        }
+    });
+    factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(name), Some(label)) = (
+            item.item().and_downcast::<gtk::StringObject>(),
+            item.child().and_downcast::<gtk::Label>(),
+        ) {
+            label.set_text(&name.string());
+        }
+    });
+    let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    list.set_single_click_activate(true);
+    let scroll = gtk::ScrolledWindow::builder()
+        .min_content_width(240)
+        .min_content_height(132)
+        .child(&list)
+        .build();
+    let weak = list.downgrade();
+    search.connect_changed(move |entry| {
+        filter.set_search(Some(entry.text().trim()));
+        selection.set_selected(0);
+        if let Some(list) = weak.upgrade().filter(|_| selection.n_items() > 0) {
+            list.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+        }
+    });
+    let weak = fonts.downgrade();
+    let choose = Rc::new(move |i| {
+        if let (Some(button), Some(name)) = (
+            weak.upgrade(),
+            results.item(i).and_downcast::<gtk::StringObject>(),
+        ) {
+            button.set_label(&name.string());
+            button.set_active(false);
+        }
+    });
+    let first = choose.clone();
+    search.connect_activate(move |_| first(0));
+    list.connect_activate(move |_, i| choose(i));
+    column.append(&search);
+    column.append(&scroll);
+    let panel = pages.downgrade();
+    fonts.connect_toggled(move |button| {
+        if let Some(panel) = panel.upgrade() {
+            panel.set_visible_child_name(if button.is_active() { "fonts" } else { "write" });
+        }
+        if button.is_active() {
+            search.set_text("");
+            search.grab_focus();
+        } else if let Some(input) = field.upgrade() {
+            input.grab_focus();
+        }
+    });
     fonts.set_tooltip_text(Some("Font family"));
     fonts.set_hexpand(true);
-    fonts
+    (fonts, column)
 }
 
 struct Target {
@@ -39,7 +122,7 @@ struct Target {
 pub(super) struct TextEditor {
     pub(super) popup: Popover,
     input: TextView,
-    fonts: DropDown,
+    fonts: ToggleButton,
     px: gtk::SpinButton,
     bold: ToggleButton,
     italic: ToggleButton,
@@ -108,16 +191,8 @@ impl ImageEditorInner {
         editor
             .popup
             .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        if let Some(model) = editor.fonts.model() {
-            if let Some(i) = (0..model.n_items()).find(|&i| {
-                model
-                    .item(i)
-                    .and_downcast::<gtk::StringObject>()
-                    .is_some_and(|item| item.string().as_str() == style.family)
-            }) {
-                editor.fonts.set_selected(i);
-            }
-        }
+        editor.fonts.set_active(false);
+        editor.fonts.set_label(&style.family);
         editor.px.set_value(size);
         editor.bold.set_active(style.bold);
         editor.italic.set_active(style.italic);
@@ -144,7 +219,9 @@ impl TextEditor {
             .right_margin(8)
             .build();
         let buffer = input.buffer();
-        let fonts = family_picker(&input);
+        let pages = gtk::Stack::new();
+        let write = gtk::Box::new(Orientation::Vertical, 8);
+        let (fonts, results) = family_picker(&input, &pages);
         let px = gtk::SpinButton::with_range(10., 160., 1.);
         px.set_tooltip_text(Some("Font size in pixels"));
         px.set_digits(1);
@@ -161,6 +238,9 @@ impl TextEditor {
         row.append(&bold);
         row.append(&italic);
         body.append(&row);
+        pages.add_named(&write, Some("write"));
+        pages.add_named(&results, Some("fonts"));
+        body.append(&pages);
 
         // Keep the typing preview readable independently of image zoom.
         let tag = gtk::TextTag::new(None);
@@ -168,7 +248,7 @@ impl TextEditor {
         tag.set_family(Some(&family_name(&fonts)));
         buffer.tag_table().add(&tag);
         let preview = tag.clone();
-        fonts.connect_selected_notify(move |f| preview.set_family(Some(&family_name(f))));
+        fonts.connect_label_notify(move |f| preview.set_family(Some(&family_name(f))));
         let preview = tag.clone();
         bold.connect_toggled(move |b| preview.set_weight(if b.is_active() { 700 } else { 400 }));
         let preview = tag.clone();
@@ -189,7 +269,8 @@ impl TextEditor {
             .has_frame(true)
             .child(&input)
             .build();
-        body.append(&scroll);
+        scroll.set_vexpand(true);
+        write.append(&scroll);
         let footer = gtk::Box::new(Orientation::Horizontal, 6);
         let hint = gtk::Label::new(Some("Shift+Enter for a new line"));
         hint.add_css_class("dim-label");
@@ -201,7 +282,7 @@ impl TextEditor {
         footer.append(&hint);
         footer.append(&cancel);
         footer.append(&apply);
-        body.append(&footer);
+        write.append(&footer);
         popup.set_child(Some(&body));
 
         let target = Rc::new(Cell::new(None));
@@ -224,7 +305,15 @@ impl TextEditor {
         let weak = popup.downgrade();
         let dismiss = target.clone();
         let field = input.downgrade();
+        let picker = fonts.downgrade();
         keys.connect_key_pressed(move |_, key, _, mods| {
+            if let Some(button) = picker.upgrade().filter(|b| b.is_active()) {
+                if key == gdk::Key::Escape {
+                    button.set_active(false);
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             if key == gdk::Key::Escape {
                 dismiss.take();
             } else if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)

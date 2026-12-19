@@ -272,11 +272,26 @@ impl Default for TextStyle {
     }
 }
 
+/// Cloning a Cairo handle shares the immutable pixel storage across previews.
+#[derive(Debug, Clone)]
+pub struct InsertedImage(pub gtk::cairo::ImageSurface);
+
+impl PartialEq for InsertedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_raw_none() == other.0.to_raw_none()
+    }
+}
+
 /// A single non-destructive editing operation applied to the current canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Rotate90Cw,
     Crop(CropRect),
+    Image {
+        image: InsertedImage,
+        start: CanvasPoint,
+        end: CanvasPoint,
+    },
     Rect {
         x: f64,
         y: f64,
@@ -500,6 +515,7 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
             | EditOp::Ellipse { .. }
             | EditOp::Arrow { .. }
             | EditOp::Freehand { .. }
+            | EditOp::Image { .. }
             | EditOp::Text { .. } => {}
         }
     }

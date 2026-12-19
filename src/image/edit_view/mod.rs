@@ -14,6 +14,7 @@
 
 mod canvas;
 mod color_picker;
+mod insert;
 mod save;
 mod selection;
 mod size_control;
@@ -106,6 +107,7 @@ pub(super) struct ImageEditorInner {
     pub(super) area: DrawingArea,
     pan_button: ToggleButton,
     draw_sidebar: gtk::Box,
+    insert_task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     selection: RefCell<Option<selection::Selection>>,
     crop_pill: gtk::Box,
     text_editor: std::cell::OnceCell<text::TextEditor>,
@@ -293,6 +295,12 @@ impl ImageEditor {
         tools_grid.attach(&text_btn, 0, 2, 1, 1);
         tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
 
+        let insert_button = Button::from_icon_name("insert-image-symbolic");
+        insert_button.set_tooltip_text(Some("Insert image · Drag to move, right-drag to resize"));
+        insert_button.add_css_class("flat");
+        insert_button.add_css_class("edit-icon-tool");
+        tools_grid.attach(&insert_button, 0, 3, 2, 1);
+
         let draw_tool_buttons = vec![
             (freehand_btn, DrawTool::Freehand),
             (rect_btn, DrawTool::Rect),
@@ -354,6 +362,7 @@ impl ImageEditor {
             area,
             pan_button,
             draw_sidebar,
+            insert_task: RefCell::new(None),
             selection: RefCell::new(None),
             crop_pill,
             text_editor: std::cell::OnceCell::new(),
@@ -390,6 +399,12 @@ impl ImageEditor {
             on_fullscreen: RefCell::new(None),
         });
 
+        let weak = Rc::downgrade(&inner);
+        insert_button.connect_clicked(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.choose_image();
+            }
+        });
         inner.install_signals(
             &pan_btn,
             &crop_btn,
@@ -686,6 +701,7 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
+        self.cancel_insert();
         self.dismiss_text();
         *self.view.borrow_mut() = ViewTransform::default();
 
@@ -716,6 +732,7 @@ impl ImageEditorInner {
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
         self.reset_top_mode_to_pan();
+        self.cancel_insert();
         self.dismiss_text();
         self.status_label.set_text("");
         self.dimensions_label.set_text("");
@@ -880,6 +897,7 @@ impl ImageEditorInner {
     }
 
     fn reset(&self) {
+        self.cancel_insert();
         self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
