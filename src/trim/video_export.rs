@@ -176,6 +176,15 @@ pub fn export_video_sync(
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
 ) -> Result<PathBuf, String> {
+    export_video_ranges(request, cancel, progress_bits, &[])
+}
+
+pub(super) fn export_video_ranges(
+    request: &ExportRequest,
+    cancel: &AtomicBool,
+    progress_bits: &AtomicU64,
+    ranges: &[super::model::TrimRange],
+) -> Result<PathBuf, String> {
     validate_export_extension(&request.source, &request.destination)?;
     if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
@@ -208,12 +217,16 @@ pub fn export_video_sync(
 
     run_video_accurate_pipeline(
         request,
+        ranges,
         &temp_path,
         entry.accurate_cut,
         cancel,
         progress_bits,
     )?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Export cancelled.".into());
+    }
     commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
@@ -227,6 +240,7 @@ pub fn export_video_sync(
 
 fn run_video_accurate_pipeline(
     request: &ExportRequest,
+    ranges: &[super::model::TrimRange],
     temp_path: &Path,
     spec: VideoAccurateSpec,
     cancel: &AtomicBool,
@@ -341,6 +355,8 @@ fn run_video_accurate_pipeline(
                     &muxer,
                     &["queue", "videoconvert"],
                     spec.video_stages,
+                    ranges,
+                    false,
                 )?;
                 let video_sink_pad = video_entry
                     .static_pad("sink")
@@ -351,6 +367,7 @@ fn run_video_accurate_pipeline(
                     &video_pending.pad,
                     request.range,
                     filter_pre_seek,
+                    !ranges.is_empty(),
                     Arc::clone(&video_progress),
                 );
                 video_pending.pad.link(&video_sink_pad).map_err(|error| {
@@ -363,6 +380,8 @@ fn run_video_accurate_pipeline(
                         &muxer,
                         &["queue", "audioconvert", "audioresample"],
                         spec.audio_stages,
+                        ranges,
+                        true,
                     )?;
                     let audio_sink_pad = audio_entry
                         .static_pad("sink")
@@ -371,6 +390,7 @@ fn run_video_accurate_pipeline(
                         &audio_pending.pad,
                         request.range,
                         filter_pre_seek,
+                        !ranges.is_empty(),
                         Arc::clone(&audio_progress),
                     );
                     audio_pending.pad.link(&audio_sink_pad).map_err(|error| {
@@ -487,6 +507,8 @@ fn attach_stream_branch(
     muxer: &gst::Element,
     prefix_factories: &[&str],
     stages: &[&[&'static str]],
+    ranges: &[super::model::TrimRange],
+    audio: bool,
 ) -> Result<gst::Element, String> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(prefix_factories.len() + stages.len());
 
@@ -497,6 +519,9 @@ fn attach_stream_branch(
         elements.push(element);
     }
 
+    if !ranges.is_empty() {
+        elements.push(super::join::stage(ranges, audio)?);
+    }
     for stage in stages {
         let factory = resolve_factory(stage).ok_or_else(|| {
             format!("Missing GStreamer plugin element: {}.", stage.join(" or "))
@@ -570,6 +595,14 @@ mod tests {
     }
 
     fn inspect_media_duration_ns(path: &Path) -> Option<u64> {
+        inspect_streams(path).map(|(duration, _, _)| duration)
+    }
+
+    fn inspect_streams(path: &Path) -> Option<(u64, u64, u64)> {
+        use std::sync::Arc;
+        let audio = Arc::new(AtomicU64::new(0));
+        let video = Arc::new(AtomicU64::new(0));
+        let tracks = [video.clone(), audio.clone()];
         let uri = gtk::gio::File::for_path(path).uri();
         let pipeline = gst::Pipeline::with_name("mm-video-inspect");
         let decode = gst::ElementFactory::make("uridecodebin")
@@ -581,6 +614,17 @@ mod tests {
             let Some(pipeline) = pipeline_weak.upgrade() else {
                 return;
             };
+            let is_audio = pad.current_caps().is_some_and(|c| {
+                c.structure(0)
+                    .is_some_and(|s| s.name().starts_with("audio/"))
+            });
+            let decoded = tracks[usize::from(is_audio)].clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(t) = info.buffer().and_then(|b| b.duration()) {
+                    decoded.fetch_add(t.nseconds(), Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
             let Ok(sink) = gst::ElementFactory::make("fakesink")
                 .property("sync", false)
                 .build()
@@ -613,7 +657,11 @@ mod tests {
             }
         }
         let _ = pipeline.set_state(gst::State::Null);
-        duration
+        Some((
+            duration?,
+            video.load(Ordering::Relaxed),
+            audio.load(Ordering::Relaxed),
+        ))
     }
 
     fn generate_test_video(path: &Path, muxer_name: &str, with_audio: bool, num_frames: i32) {
@@ -774,6 +822,68 @@ mod tests {
             assert!(
                 (700_000_000..=1_400_000_000).contains(&dur_ns),
                 "expected ~1.0 s trimmed MKV duration, got {dur_ns} ns"
+            );
+        }
+    }
+
+    #[test]
+    fn joins_video_and_audio_when_plugins_exist() {
+        if gst::init().is_err() {
+            return;
+        }
+        let dir = TestDir::new();
+        for (ext, mux, audio) in [("mkv", "matroskamux", false), ("mp4", "mp4mux", true)] {
+            let source = dir.path().join(format!("input.{ext}"));
+            if !probe_video_export_capabilities(&source)
+                .accurate_cut
+                .supported
+                || [
+                    "x264enc",
+                    "videotestsrc",
+                    "audiotestsrc",
+                    "avdec_h264",
+                    "fakesink",
+                ]
+                .iter()
+                .any(|name| gst::ElementFactory::find(name).is_none())
+                || (audio && gst::ElementFactory::find("avenc_aac").is_none())
+            {
+                continue;
+            }
+            generate_test_video(&source, mux, audio, 60);
+            let destination = dir.path().join(format!("joined.{ext}"));
+            let mut selection = crate::trim::model::Selection::default();
+            selection.reset(Some(4_000_000_000));
+            selection.set_boundary(true, 400_000_000);
+            selection.set_boundary(false, 1_200_000_000);
+            selection.add();
+            selection.set_boundary(true, 2_600_000_000);
+            selection.set_boundary(false, 3_400_000_000);
+            let request = ExportRequest {
+                source,
+                destination: destination.clone(),
+                range: selection.bounds().unwrap(),
+                mode: TrimMode::AccurateCut,
+                allow_overwrite: false,
+            };
+            super::export_video_ranges(
+                &request,
+                &AtomicBool::new(false),
+                &AtomicU64::new(0),
+                &selection.ranges,
+            )
+            .unwrap();
+            let (ns, v, a) = inspect_streams(&destination).unwrap();
+            // Decoding both tracks catches clipped frames hidden by the longer track.
+            assert!(v.abs_diff(1_600_000_000) < 100_000_000);
+            if audio {
+                assert!(a.abs_diff(v) < 70_000_000);
+            } else {
+                assert_eq!(a, 0);
+            }
+            assert!(
+                ns.abs_diff(1_600_000_000) < 100_000_000,
+                "{ext} duration {ns}"
             );
         }
     }

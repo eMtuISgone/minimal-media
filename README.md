@@ -41,6 +41,9 @@
   - Multi-track audio switching, volume/mute control, fullscreen mode, and `0%` idle CPU usage when stopped or exited.
 - **Lossless & Accurate Media Trimming (`trim`):**
   - Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.
+  - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click another range or use **‹ / ›** to select it. **−** removes the active range. **Reset** restores the whole file.
+  - **Invert Selection** swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
+  - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
   - **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
   - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
 - **Native Desktop Integration:**

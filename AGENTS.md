@@ -245,7 +245,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 
 ### Trim (`src/trim/`)
 
-- `model.rs`: `TrimRange`, `TrimMode`, `default_output_path`
+- `model.rs`: ordered non-overlapping kept ranges, exact gap inversion, `TrimRange`, `TrimMode`, `default_output_path`
   (`original_trimmed.ext`), extension guard, sibling temp path, atomic commit.
 - `waveform.rs`: Audio-only short-lived `uridecodebin -> audioconvert ->
   audioresample -> appsink` (`sync=false`, 4 kHz mono `S16LE`) with
@@ -257,6 +257,10 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - `video_export.rs`: `VIDEO_EXPORT_TABLE` (`mp4`, `mkv`, `mov`, `avi`) with
   Accurate Cut for A/V and silent clips. Video Fast Cut is intentionally
   disabled (unreliable GStreamer remuxing).
+- `join.rs`: multi-range Accurate Cut maps decoded timestamps to stream time
+  and removes gaps before encoding. Clip PCM on sample boundaries. Single
+  ranges keep the existing fast/accurate paths. Advance queued preview
+  ranges only on SegmentDone, clearing them on user interruption.
 - `view.rs`: Collapsible `TrimPanel` with Cairo waveform (audio) or compact
   timeline (video), left-click Start / right-click End handles with live
   throttled scrubbing (100 ms + final seek on release), playhead sync,

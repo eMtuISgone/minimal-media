@@ -288,10 +288,40 @@ impl ExportJob {
         Self::start_with_worker("mm-video-export", request, export_video_sync)
     }
 
+    pub(super) fn start_selection(
+        request: ExportRequest,
+        ranges: Vec<TrimRange>,
+        video: bool,
+    ) -> Result<Self, String> {
+        if ranges.len() == 1 {
+            return if video {
+                Self::start_video(request)
+            } else {
+                Self::start(request)
+            };
+        }
+        if ranges.is_empty() || request.mode != TrimMode::AccurateCut {
+            return Err("Multiple ranges require Accurate Cut.".into());
+        }
+        Self::start_with_worker(
+            "mm-join-export",
+            request,
+            move |request, cancel, progress| {
+                if video {
+                    super::video_export::export_video_ranges(request, cancel, progress, &ranges)
+                } else {
+                    export_audio_ranges(request, cancel, progress, &ranges)
+                }
+            },
+        )
+    }
+
     fn start_with_worker(
         thread_name: &str,
         request: ExportRequest,
-        runner: fn(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>,
+        runner: impl FnOnce(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>
+            + Send
+            + 'static,
     ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -365,6 +395,15 @@ pub fn export_audio_sync(
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
 ) -> Result<PathBuf, String> {
+    export_audio_ranges(request, cancel, progress_bits, &[])
+}
+
+pub(super) fn export_audio_ranges(
+    request: &ExportRequest,
+    cancel: &AtomicBool,
+    progress_bits: &AtomicU64,
+    ranges: &[super::model::TrimRange],
+) -> Result<PathBuf, String> {
     validate_export_extension(&request.source, &request.destination)?;
     if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
@@ -406,6 +445,7 @@ pub fn export_audio_sync(
 
     run_export_pipeline(
         request,
+        ranges,
         &temp_path,
         stages,
         output_caps,
@@ -413,6 +453,9 @@ pub fn export_audio_sync(
         progress_bits,
     )?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Export cancelled.".into());
+    }
     commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
@@ -426,6 +469,7 @@ pub fn export_audio_sync(
 
 fn run_export_pipeline(
     request: &ExportRequest,
+    ranges: &[super::model::TrimRange],
     temp_path: &Path,
     stages: &[&[&'static str]],
     output_caps: Option<&str>,
@@ -476,6 +520,9 @@ fn run_export_pipeline(
             .map_err(|error| format!("Could not create audioresample: {error}"))?;
         tail_elements.push(convert);
         tail_elements.push(resample);
+        if !ranges.is_empty() {
+            tail_elements.push(super::join::stage(ranges, true)?);
+        }
     }
 
     for stage in stages {
@@ -635,6 +682,7 @@ fn run_export_pipeline(
                         &sink_pad,
                         request.range,
                         !request.range.is_full_duration(),
+                        !ranges.is_empty(),
                         Arc::clone(&probe_progress),
                     );
 
@@ -698,8 +746,13 @@ pub(crate) fn install_trim_range_probe(
     pad: &gst::Pad,
     range: TrimRange,
     filter_pre_seek: bool,
+    joining: bool,
     probe_progress: Arc<AtomicU64>,
 ) {
+    // A decoded PTS can include a container offset (e.g. reordered H.264).
+    // For joins, only gate preroll here. Join maps PTS through the segment
+    // before checking the kept intervals on the source timeline.
+    let filter_bounds = filter_pre_seek && !joining;
     let flush_completed = AtomicBool::new(!filter_pre_seek);
     let segment_seen = AtomicBool::new(!filter_pre_seek);
     let accumulated_ns = AtomicU64::new(0);
@@ -740,7 +793,7 @@ pub(crate) fn install_trim_range_probe(
                 if !segment_seen.load(Ordering::Acquire) {
                     return gst::PadProbeReturn::Drop;
                 }
-                if filter_pre_seek && is_buffer_out_of_range(buffer, start_ns, end_ns) {
+                if filter_bounds && is_buffer_out_of_range(buffer, start_ns, end_ns) {
                     return gst::PadProbeReturn::Drop;
                 }
                 record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
@@ -753,7 +806,7 @@ pub(crate) fn install_trim_range_probe(
                 let mut any_kept = false;
                 for buffer in list.iter() {
                     saw_any = true;
-                    if !filter_pre_seek || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
+                    if !filter_bounds || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
                         any_kept = true;
                         record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
                     }
@@ -1052,6 +1105,53 @@ mod tests {
             buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
         }
         assert!(is_buffer_out_of_range(&after_buf, start, end));
+    }
+
+    #[test]
+    fn joins_only_kept_wav_samples_when_plugins_exist() {
+        if gst::init().is_err() {
+            return;
+        }
+        let dir = TestDir::new();
+        let source = dir.path().join("ramp.wav");
+        if !probe_audio_export_capabilities(&source)
+            .accurate_cut
+            .supported
+        {
+            return;
+        }
+        let samples: Vec<i16> = (0..16000).collect();
+        write_test_wav(&source, 8000, &samples);
+        let mut selection = crate::trim::model::Selection::default();
+        selection.reset(Some(2_000_000_000));
+        selection.set_boundary(true, 125_000_000);
+        selection.set_boundary(false, 625_000_000);
+        selection.add();
+        selection.set_boundary(true, 1_375_000_000);
+        selection.set_boundary(false, 1_875_000_000);
+        let destination = dir.path().join("joined.wav");
+        let request = ExportRequest {
+            source,
+            destination: destination.clone(),
+            range: selection.bounds().unwrap(),
+            mode: TrimMode::AccurateCut,
+            allow_overwrite: false,
+        };
+        super::export_audio_ranges(
+            &request,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+            &selection.ranges,
+        )
+        .unwrap();
+        let bytes = fs::read(destination).unwrap();
+        let idx = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+        let len = u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap()) as usize;
+        assert_eq!(len, 16000);
+        let pcm = bytes[idx + 4..idx + 4 + len]
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]));
+        assert!(pcm.eq((1000..5000).chain(11000..15000)));
     }
 
     #[test]

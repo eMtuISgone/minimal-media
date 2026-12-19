@@ -22,7 +22,7 @@ use super::export::{
     probe_audio_export_capabilities, ExportJob, ExportRequest, FormatExportCapabilities,
 };
 use super::model::{
-    default_output_path, format_timestamp_tenths, validate_export_extension, TrimMode, TrimRange,
+    default_output_path, format_timestamp_tenths, validate_export_extension, Selection, TrimMode,
 };
 use super::video_export::probe_video_export_capabilities;
 use super::waveform::{WaveformData, WaveformJob, DEFAULT_WAVEFORM_BUCKETS};
@@ -64,7 +64,12 @@ struct TrimPanelInner {
     chrome_allowed: Cell<bool>,
     source_path: RefCell<Option<PathBuf>>,
     source_kind: Cell<MediaKind>,
-    range: Cell<Option<TrimRange>>,
+    selection: RefCell<Selection>,
+    add: Button,
+    remove: Button,
+    invert: Button,
+    previous: Button,
+    next: Button,
     capabilities: RefCell<Option<FormatExportCapabilities>>,
     selected_mode: Cell<TrimMode>,
     waveform: RefCell<Option<WaveformData>>,
@@ -109,14 +114,29 @@ impl TrimPanel {
 
         let close_button = flat_button("Close", "Close trim editor (Esc)");
         header_row.append(&title_label);
+        let previous = flat_button("‹", "Select previous range");
+        let next = flat_button("›", "Select next range");
+        let add = flat_button(
+            "+",
+            "Add a range in a free gap. Shorten a range first to make space.",
+        );
+        let remove = flat_button("−", "Remove active range");
+        let invert = flat_button(
+            "Invert Selection",
+            "Keep the gaps instead of the selected ranges",
+        );
+        header_row.append(&previous);
         header_row.append(&range_label);
+        for button in [&next, &add, &remove, &invert] {
+            header_row.append(button);
+        }
         header_row.append(&close_button);
 
         let waveform_area = DrawingArea::new();
         waveform_area.set_hexpand(true);
         waveform_area.set_content_height(AUDIO_TIMELINE_HEIGHT);
         waveform_area.set_tooltip_text(Some(
-            "Left-click/drag: set start • Right-click/drag: set end",
+            "Left: start • Right: end • Click a different range to select it",
         ));
         waveform_area.add_css_class("trim-waveform");
 
@@ -125,7 +145,7 @@ impl TrimPanel {
             .spacing(8)
             .hexpand(true)
             .build();
-        let preview_button = flat_button("Preview Selection", "Play only the selected trim range");
+        let preview_button = flat_button("Preview Selection", "Play all kept ranges in order");
         let reset_button = flat_button("Reset", "Reset trim handles to full duration");
 
         let fast_mode_button = ToggleButton::with_label("Fast Cut");
@@ -199,7 +219,12 @@ impl TrimPanel {
             chrome_allowed: Cell::new(true),
             source_path: RefCell::new(None),
             source_kind: Cell::new(MediaKind::Audio),
-            range: Cell::new(None),
+            selection: RefCell::default(),
+            add,
+            remove,
+            invert,
+            previous,
+            next,
             capabilities: RefCell::new(None),
             selected_mode: Cell::new(TrimMode::AccurateCut),
             waveform: RefCell::new(None),
@@ -265,6 +290,29 @@ impl TrimPanelInner {
     }
 
     fn install_signals(self: &Rc<Self>, close_button: &Button) {
+        type Action = fn(&mut Selection);
+        let actions: [(&Button, Action); 5] = [
+            (&self.add, Selection::add),
+            (&self.remove, Selection::remove),
+            (&self.invert, Selection::invert),
+            (&self.previous, |s| s.active = s.active.saturating_sub(1)),
+            (&self.next, |s| {
+                if s.active + 1 < s.ranges.len() {
+                    s.active += 1
+                }
+            }),
+        ];
+        for (button, action) in actions {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.player.pause_if_playing();
+                    action(&mut inner.selection.borrow_mut());
+                    inner.refresh_range_labels_and_controls();
+                    inner.waveform_area.queue_draw();
+                }
+            });
+        }
         let weak_player = Rc::downgrade(self);
         self.player.set_on_playback_change(move || {
             if let Some(inner) = weak_player.upgrade() {
@@ -370,6 +418,8 @@ impl TrimPanelInner {
 
     fn open(self: &Rc<Self>, media_path: PathBuf, kind: MediaKind) {
         self.stop_jobs_and_timers();
+        self.selection.borrow_mut().reset(None);
+        self.player.clear_preview_queue();
         self.source_kind.set(kind);
         self.last_scrub_seek.set(None);
 
@@ -414,7 +464,7 @@ impl TrimPanelInner {
         *self.waveform.borrow_mut() = None;
 
         let duration_ns = self.player.duration_ns();
-        self.range.set(duration_ns.and_then(TrimRange::new));
+        self.selection.borrow_mut().reset(duration_ns);
         self.refresh_range_labels_and_controls();
 
         self.progress_bar.set_visible(false);
@@ -433,7 +483,7 @@ impl TrimPanelInner {
                 Err(error) => {
                     warn!(%error, "Could not start waveform extraction");
                     self.status_label.set_text(&error);
-                    if self.range.get().is_none() && self.player.is_active() {
+                    if self.selection.borrow().current().is_none() && self.player.is_active() {
                         self.ensure_job_poll_timer();
                     }
                 }
@@ -441,7 +491,7 @@ impl TrimPanelInner {
         } else {
             self.status_label
                 .set_text("Left-click/drag sets start, right-click/drag sets end.");
-            if self.range.get().is_none() && self.player.is_active() {
+            if self.selection.borrow().current().is_none() && self.player.is_active() {
                 self.ensure_job_poll_timer();
             }
         }
@@ -457,7 +507,8 @@ impl TrimPanelInner {
         *self.source_path.borrow_mut() = None;
         *self.waveform.borrow_mut() = None;
         *self.capabilities.borrow_mut() = None;
-        self.range.set(None);
+        self.player.clear_preview_queue();
+        self.selection.borrow_mut().reset(None);
         self.active_handle.set(None);
         self.last_scrub_seek.set(None);
         self.progress_bar.set_visible(false);
@@ -483,44 +534,74 @@ impl TrimPanelInner {
 
     fn select_mode(&self, mode: TrimMode) {
         self.selected_mode.set(mode);
-        if let Some(caps) = self.capabilities.borrow().as_ref() {
-            self.mode_note_label.set_text(&caps.for_mode(mode).reason);
-        }
         self.refresh_range_labels_and_controls();
     }
 
     fn reset_range(&self) {
-        if let Some(mut range) = self.range.get() {
-            range.reset();
-            self.range.set(Some(range));
-            self.refresh_range_labels_and_controls();
-            self.waveform_area.queue_draw();
-        }
+        self.player.pause_if_playing();
+        let duration = self.selection.borrow().current().map(|r| r.duration_ns());
+        self.selection.borrow_mut().reset(duration);
+        self.refresh_range_labels_and_controls();
+        self.waveform_area.queue_draw();
     }
 
     fn preview_selection(self: &Rc<Self>) {
-        let Some(range) = self.range.get() else {
-            return;
-        };
-        self.player.play_segment(range.start_ns(), range.end_ns());
+        self.player.preview_ranges(
+            self.selection
+                .borrow()
+                .ranges
+                .iter()
+                .map(|r| (r.start_ns(), r.end_ns())),
+        );
         self.ensure_playhead_timer();
     }
 
     fn refresh_range_labels_and_controls(&self) {
         let exporting = self.export_job.borrow().is_some();
+        let selection = self.selection.borrow();
+        let count = selection.ranges.len();
+        let multi = count > 1;
+        let total = selection.total();
+        self.add
+            .set_sensitive(!exporting && selection.next_gap().is_some());
+        self.remove.set_sensitive(!exporting && multi);
+        self.previous
+            .set_sensitive(!exporting && selection.active > 0);
+        self.next
+            .set_sensitive(!exporting && selection.active + 1 < count);
+        self.invert.set_sensitive(
+            !exporting && selection.current().is_some_and(|r| total < r.duration_ns()),
+        );
+        if multi && self.selected_mode.get() == TrimMode::FastCut {
+            self.accurate_mode_button.set_active(true);
+        }
+        if let Some(caps) = self.capabilities.borrow().as_ref() {
+            self.fast_mode_button
+                .set_sensitive(!exporting && !multi && caps.fast_cut.supported);
+            self.accurate_mode_button
+                .set_sensitive(!exporting && caps.accurate_cut.supported);
+            self.mode_note_label
+                .set_text(if multi && caps.accurate_cut.supported {
+                    "Multiple ranges use Accurate Cut."
+                } else {
+                    &caps.for_mode(self.selected_mode.get()).reason
+                });
+        }
         let mode_supported = self
             .capabilities
             .borrow()
             .as_ref()
             .is_some_and(|caps| caps.for_mode(self.selected_mode.get()).supported);
 
-        match self.range.get() {
+        match selection.current() {
             Some(range) => {
                 self.range_label.set_text(&format!(
-                    "{} — {} ({})",
+                    "{}/{}  {} — {}  ·  Total {}",
+                    selection.active + 1,
+                    count,
                     format_timestamp_tenths(range.start_ns()),
                     format_timestamp_tenths(range.end_ns()),
-                    format_timestamp_tenths(range.selected_duration_ns()),
+                    format_timestamp_tenths(total),
                 ));
                 self.preview_button.set_sensitive(!exporting);
                 self.reset_button
@@ -542,12 +623,29 @@ impl TrimPanelInner {
     }
 
     fn begin_handle_drag(&self, button: u32, start_x: f64) {
-        if self.range.get().is_none() || self.export_job.borrow().is_some() {
+        if self.selection.borrow().current().is_none() || self.export_job.borrow().is_some() {
             return;
         }
         let Some(handle) = handle_for_mouse_button(button) else {
             return;
         };
+        self.active_handle.set(None);
+        let mut selection = self.selection.borrow_mut();
+        let fraction = x_to_fraction(start_x, f64::from(self.waveform_area.width().max(1)));
+        if let Some(i) = selection
+            .ranges
+            .iter()
+            .position(|r| fraction > r.start_fraction() && fraction < r.end_fraction())
+        {
+            if i != selection.active {
+                selection.active = i;
+                drop(selection);
+                self.refresh_range_labels_and_controls();
+                self.waveform_area.queue_draw();
+                return;
+            }
+        }
+        drop(selection);
         self.active_handle.set(Some(handle));
         self.drag_start_x.set(start_x);
         self.player.pause_if_playing();
@@ -575,21 +673,14 @@ impl TrimPanelInner {
     }
 
     fn apply_handle_x(&self, handle: DragHandle, x: f64) -> Option<u64> {
-        let mut range = self.range.get()?;
+        let range = self.selection.borrow().current()?;
         let width = f64::from(self.waveform_area.width().max(1));
         let fraction = x_to_fraction(x, width);
         let position_ns = range.position_from_fraction(fraction);
-        let applied_ns = match handle {
-            DragHandle::Start => {
-                range.set_start_ns(position_ns);
-                range.start_ns()
-            }
-            DragHandle::End => {
-                range.set_end_ns(position_ns);
-                range.end_ns()
-            }
-        };
-        self.range.set(Some(range));
+        let applied_ns = self
+            .selection
+            .borrow_mut()
+            .set_boundary(handle == DragHandle::Start, position_ns)?;
         self.refresh_range_labels_and_controls();
         self.waveform_area.queue_draw();
         Some(applied_ns)
@@ -616,7 +707,7 @@ impl TrimPanelInner {
         let Some(source) = self.source_path.borrow().clone() else {
             return;
         };
-        if self.range.get().is_none() {
+        if self.selection.borrow().current().is_none() {
             return;
         }
 
@@ -713,10 +804,12 @@ impl TrimPanelInner {
         let Some(source) = self.source_path.borrow().clone() else {
             return;
         };
-        let Some(range) = self.range.get() else {
+        let selection = self.selection.borrow();
+        let Some(range) = selection.bounds() else {
             return;
         };
-
+        let ranges = selection.ranges.clone();
+        drop(selection);
         let request = ExportRequest {
             source,
             destination,
@@ -726,11 +819,7 @@ impl TrimPanelInner {
         };
 
         let kind = self.source_kind.get();
-        let job_result = match kind {
-            MediaKind::Video => ExportJob::start_video(request),
-            MediaKind::Audio | MediaKind::Image => ExportJob::start(request),
-        };
-
+        let job_result = ExportJob::start_selection(request, ranges, kind == MediaKind::Video);
         match job_result {
             Ok(job) => {
                 *self.export_job.borrow_mut() = Some(job);
@@ -783,9 +872,9 @@ impl TrimPanelInner {
             return false;
         }
 
-        if self.range.get().is_none() {
+        if self.selection.borrow().current().is_none() {
             if let Some(duration_ns) = self.player.duration_ns() {
-                self.range.set(TrimRange::new(duration_ns));
+                self.selection.borrow_mut().reset(Some(duration_ns));
                 self.refresh_range_labels_and_controls();
                 self.waveform_area.queue_draw();
             }
@@ -800,11 +889,13 @@ impl TrimPanelInner {
             *self.waveform_job.borrow_mut() = None;
             match outcome {
                 Ok(data) => {
-                    if self.range.get().is_none() && data.total_samples > 0 && data.sample_rate > 0
+                    if self.selection.borrow().current().is_none()
+                        && data.total_samples > 0
+                        && data.sample_rate > 0
                     {
                         let estimated_ns = (u128::from(data.total_samples) * 1_000_000_000)
                             / u128::from(data.sample_rate as u64);
-                        self.range.set(TrimRange::new(estimated_ns as u64));
+                        self.selection.borrow_mut().reset(Some(estimated_ns as u64));
                         self.refresh_range_labels_and_controls();
                     }
                     *self.waveform.borrow_mut() = Some(data);
@@ -870,7 +961,7 @@ impl TrimPanelInner {
 
         self.waveform_job.borrow().is_some()
             || self.export_job.borrow().is_some()
-            || (self.range.get().is_none() && self.player.is_active())
+            || (self.selection.borrow().current().is_none() && self.player.is_active())
     }
 
     fn ensure_playhead_timer(self: &Rc<Self>) {
@@ -952,32 +1043,32 @@ impl TrimPanelInner {
             }
         }
 
-        let Some(range) = self.range.get() else {
+        let selection = self.selection.borrow();
+        let Some(range) = selection.current() else {
             return;
         };
-
+        let mut left = TIMELINE_PADDING_X;
+        for (i, r) in selection.ranges.iter().enumerate() {
+            let x = fraction_to_x(r.start_fraction(), w);
+            let end = fraction_to_x(r.end_fraction(), w);
+            cr.set_source_rgba(0.04, 0.05, 0.07, 0.62);
+            cr.rectangle(left, 0., x - left, h);
+            let _ = cr.fill();
+            cr.set_source_rgba(
+                0.35,
+                0.72,
+                0.98,
+                if i == selection.active { 0.32 } else { 0.16 },
+            );
+            cr.rectangle(x, 0., end - x, h);
+            let _ = cr.fill();
+            left = end;
+        }
+        cr.set_source_rgba(0.04, 0.05, 0.07, 0.62);
+        cr.rectangle(left, 0., w - TIMELINE_PADDING_X - left, h);
+        let _ = cr.fill();
         let start_x = fraction_to_x(range.start_fraction(), w);
         let end_x = fraction_to_x(range.end_fraction(), w);
-
-        // Dim excluded regions outside [start, end]
-        cr.set_source_rgba(0.04, 0.05, 0.07, 0.62);
-        if start_x > TIMELINE_PADDING_X {
-            cr.rectangle(TIMELINE_PADDING_X, 0.0, start_x - TIMELINE_PADDING_X, h);
-        }
-        if end_x < w - TIMELINE_PADDING_X {
-            cr.rectangle(end_x, 0.0, (w - TIMELINE_PADDING_X) - end_x, h);
-        }
-        let _ = cr.fill();
-
-        // Selection highlight
-        let tint_alpha = if self.source_kind.get() == MediaKind::Video {
-            0.22
-        } else {
-            0.10
-        };
-        cr.set_source_rgba(0.35, 0.72, 0.98, tint_alpha);
-        cr.rectangle(start_x, 0.0, (end_x - start_x).max(0.0), h);
-        let _ = cr.fill();
 
         // Playhead indicator
         if let Some(pos_ns) = self.player.position_ns() {

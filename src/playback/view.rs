@@ -47,6 +47,7 @@ struct PlayerViewInner {
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
     on_playback_change: RefCell<Option<PlaybackChangeCallback>>,
+    preview_queue: RefCell<std::collections::VecDeque<(u64, u64)>>,
     desired_playing: Cell<bool>,
     is_scrubbing: Cell<bool>,
     resume_after_scrub: Cell<bool>,
@@ -186,6 +187,7 @@ impl PlayerView {
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
             on_playback_change: RefCell::new(None),
+            preview_queue: RefCell::default(),
             desired_playing: Cell::new(false),
             is_scrubbing: Cell::new(false),
             resume_after_scrub: Cell::new(false),
@@ -363,7 +365,22 @@ impl PlayerView {
     }
 
     pub fn play_segment(&self, start_ns: u64, end_ns: u64) {
+        self.inner.preview_queue.borrow_mut().clear();
         self.inner.play_segment(start_ns, end_ns);
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn preview_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
+        let mut ranges = ranges;
+        if let Some((start, end)) = ranges.next() {
+            *self.inner.preview_queue.borrow_mut() = ranges.collect();
+            self.inner.play_segment(start, end);
+        }
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn clear_preview_queue(&self) {
+        self.inner.preview_queue.borrow_mut().clear();
     }
 
     pub(crate) fn stream_details(&self) -> Vec<(&'static str, String)> {
@@ -487,6 +504,7 @@ impl PlayerViewInner {
     }
 
     fn begin_scrub(&self) {
+        self.preview_queue.borrow_mut().clear();
         if self.session.borrow().is_none() || !self.seek_scale.is_sensitive() {
             return;
         }
@@ -559,6 +577,7 @@ impl PlayerViewInner {
     }
 
     fn pause_if_playing(&self) {
+        self.preview_queue.borrow_mut().clear();
         if !self.desired_playing.get() {
             return;
         }
@@ -575,6 +594,7 @@ impl PlayerViewInner {
     }
 
     fn toggle_play_pause(self: &Rc<Self>) {
+        self.preview_queue.borrow_mut().clear();
         if self.is_scrubbing.get() {
             return;
         }
@@ -624,6 +644,7 @@ impl PlayerViewInner {
                 self.notify_playback_change();
             }
             Some(Err(error)) => {
+                self.handle_bus_stopped(PlaybackStopReason::Error);
                 warn!(%error, "Could not start segment preview");
                 self.status.set_text(&error);
             }
@@ -632,6 +653,7 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        self.preview_queue.borrow_mut().clear();
         self.is_scrubbing.set(false);
         self.resume_after_scrub.set(false);
         self.scrub_target_secs.set(None);
@@ -653,7 +675,15 @@ impl PlayerViewInner {
         self.notify_playback_change();
     }
 
-    fn handle_bus_stopped(&self, reason: PlaybackStopReason) {
+    fn handle_bus_stopped(self: &Rc<Self>, reason: PlaybackStopReason) {
+        if reason == PlaybackStopReason::SegmentDone && self.desired_playing.get() {
+            let next = self.preview_queue.borrow_mut().pop_front();
+            if let Some((start, end)) = next {
+                self.play_segment(start, end);
+                return;
+            }
+        }
+        self.preview_queue.borrow_mut().clear();
         self.is_scrubbing.set(false);
         self.resume_after_scrub.set(false);
         self.scrub_target_secs.set(None);
@@ -988,6 +1018,7 @@ impl PlayerViewInner {
     }
 
     fn seek_to_seconds(self: &Rc<Self>, seconds: f64) {
+        self.preview_queue.borrow_mut().clear();
         let seek_result = {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -1033,6 +1064,7 @@ impl PlayerViewInner {
     }
 
     fn seek_relative(self: &Rc<Self>, delta_seconds: f64) {
+        self.preview_queue.borrow_mut().clear();
         let (current_secs, duration_secs) = {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {

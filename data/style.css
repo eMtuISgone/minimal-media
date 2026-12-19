@@ -132,6 +132,14 @@ window.minimal-media .trim-panel {
   background-color: #1b1e25;
 }
 
+window.minimal-media .trim-panel button.flat:not(:checked):not(:disabled) {
+  color: #edf3fa;
+}
+
+window.minimal-media .trim-panel button.flat:disabled {
+  color: #8993a6;
+}
+
 window.minimal-media .trim-waveform {
   background-color: #101319;
   border: 1px solid #30343d;

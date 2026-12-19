@@ -227,3 +227,16 @@ samples near its edges, so replay those edits in their original order.
 Group the three pens, Blur and Pixelate as mutually exclusive Freehand modes.
 Show a circular brush outline in canvas coordinates. Start pens at 10 px,
 preserve the 4 px shape default and keep the shared 96 px effect default.
+
+## Multiple kept ranges in Trim
+
+Store ordered, disjoint kept intervals. Inversion uses their complement
+over the whole source. Preview advances on each bounded playback EOS.
+One output file contains all kept regions in source order.
+
+Use one Accurate Cut pipeline for multiple intervals. Decode through gaps
+between the outer boundaries and discard excluded samples before encoding.
+This trades decode time for bounded memory and one encoder/muxer lifetime.
+Map each decoded PTS through its GStreamer segment before cutting, so
+container offsets do not drop reordered video frames. Both tracks use the
+same cumulative kept duration. Preserve single-range export behavior.
