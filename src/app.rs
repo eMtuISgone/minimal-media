@@ -563,8 +563,16 @@ impl AppController {
                 if !controller.image_editor.widget().is_sensitive() {
                     return gtk::glib::Propagation::Stop;
                 }
+                if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+                    controller.image_editor.delete_selection();
+                    return gtk::glib::Propagation::Stop;
+                }
                 if control_pressed {
                     if let Some(ch) = key.to_unicode() {
+                        if ch.eq_ignore_ascii_case(&'v') {
+                            controller.image_editor.paste_image();
+                            return gtk::glib::Propagation::Stop;
+                        }
                         if ch.eq_ignore_ascii_case(&'c') {
                             controller.image_editor.copy_to_clipboard();
                             return gtk::glib::Propagation::Stop;

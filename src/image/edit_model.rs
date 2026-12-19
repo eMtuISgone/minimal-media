@@ -364,12 +364,14 @@ pub enum EditOp {
     },
 }
 
-// Indices remain stable because annotations are updated in place and only
-// the last operation can be popped. A new branch clears the redo stack.
+// Undo restores a deleted object at its original index before older actions
+// run, so their indices still refer to the same objects.
 #[derive(Debug, Clone)]
 enum Action {
     Pop,
     Push(Box<EditOp>),
+    Insert(usize, Box<EditOp>),
+    Remove(usize),
     Modify(usize, Box<ObjectState>),
     ReplaceText(usize, Box<EditOp>),
 }
@@ -404,6 +406,9 @@ impl EditDocument {
     }
 
     pub(super) fn current_revision(&self) -> u64 {
+        if self.ops.is_empty() {
+            return 0;
+        }
         self.history.last().map_or(0, |(_, rev)| *rev)
     }
 
@@ -429,7 +434,7 @@ impl EditDocument {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.ops.is_empty()
+        !self.history.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
@@ -446,6 +451,15 @@ impl EditDocument {
     pub fn push(&mut self, op: EditOp) {
         self.ops.push(op);
         self.record(Action::Pop);
+    }
+
+    pub(super) fn delete_object(&mut self, index: usize) -> bool {
+        if self.ops.get(index).and_then(EditOp::state).is_none() {
+            return false;
+        }
+        let removed = self.ops.remove(index);
+        self.record(Action::Insert(index, Box::new(removed)));
+        true
     }
 
     pub(super) fn modify(&mut self, index: usize, next: ObjectState) -> bool {
@@ -481,6 +495,11 @@ impl EditDocument {
                 self.ops.push(*op);
                 Action::Pop
             }
+            Action::Insert(index, op) => {
+                self.ops.insert(index, *op);
+                Action::Remove(index)
+            }
+            Action::Remove(index) => Action::Insert(index, Box::new(self.ops.remove(index))),
             Action::ReplaceText(index, mut text) => {
                 std::mem::swap(&mut self.ops[index], &mut text);
                 Action::ReplaceText(index, text)
@@ -497,7 +516,10 @@ impl EditDocument {
 
     pub(super) fn last_modified_object(&self) -> Option<usize> {
         match self.history.last() {
-            Some((Action::Modify(index, _) | Action::ReplaceText(index, _), _)) => Some(*index),
+            Some((
+                Action::Modify(index, _) | Action::ReplaceText(index, _) | Action::Insert(index, _),
+                _,
+            )) => Some(*index),
             _ => None,
         }
     }
@@ -763,6 +785,56 @@ mod tests {
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn delete_restores_order_and_earlier_history() {
+        let mut doc = EditDocument::new(800, 600);
+        let arrow = EditOp::Arrow {
+            start: CanvasPoint::new(5., 8.),
+            end: CanvasPoint::new(60., 40.),
+            color: EditColor::RED,
+            line_width: 4.,
+        };
+        doc.push(arrow.clone());
+        doc.push(EditOp::Rotate90Cw);
+        doc.push(arrow.clone());
+        let mut state = arrow.state().unwrap();
+        state.color = EditColor::BLUE;
+        assert!(doc.modify(2, state));
+        doc.mark_saved();
+        let saved = doc.ops().to_vec();
+        assert!(!doc.delete_object(1));
+        assert!(!doc.delete_object(3));
+        assert!(doc.delete_object(0));
+        assert_eq!(doc.ops(), &saved[1..]);
+        assert!(doc.undo());
+        assert_eq!(doc.ops(), saved);
+        assert!(!doc.is_dirty());
+        assert!(doc.undo());
+        assert_eq!(doc.ops()[2], arrow);
+        assert!(doc.redo() && doc.redo());
+        assert_eq!(doc.ops(), &saved[1..]);
+    }
+
+    #[test]
+    fn deleting_last_object_restores_original_but_remains_undoable() {
+        let mut doc = EditDocument::new(100, 100);
+        doc.push(EditOp::Text {
+            position: CanvasPoint::new(0., 0.),
+            color: EditColor::RED,
+            text: "Test".into(),
+            style: Default::default(),
+            font_size: 16.,
+        });
+        assert!(doc.delete_object(0));
+        assert!(!doc.has_edits() && !doc.is_dirty() && doc.can_undo());
+        assert!(doc.undo());
+        doc.mark_saved();
+        assert!(doc.redo() && doc.is_dirty());
+        assert!(doc.undo() && !doc.is_dirty());
+        doc.push(EditOp::Rotate90Cw);
+        assert!(!doc.can_redo());
     }
 
     #[test]

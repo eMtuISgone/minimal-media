@@ -249,3 +249,16 @@ clicks, the close button, I, Escape and changing files still dismiss it.
 Render keys and values in one selectable label. Escape markup and use
 plain text for both partial selections and the copy-all button. Handle
 Ctrl+A and Ctrl+C before image shortcuts while the panel is visible.
+
+## Canvas shortcuts and reversible object deletion
+
+Middle-click fits and centers the current image in the viewer and editor.
+Preserve orientation, document history and selection. Delete in the editor
+moves the selected object into undo history with its previous index. Restore
+that index before replaying older actions. Undo availability follows history
+even when deleting the final object returns the canvas to its initial state.
+
+Request a clipboard texture asynchronously on Ctrl+V. Use premultiplied
+ARGB and the same retained size limit, task cancellation and placement as
+file insertion. The full clipboard texture and conversion surface can exist
+temporarily. Leave text-field shortcuts to GTK.

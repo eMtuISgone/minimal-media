@@ -229,6 +229,22 @@ impl ImageEditorInner {
         self.area.queue_draw();
     }
 
+    pub(super) fn delete_selection(&self) {
+        let Some(selected) = self.selection.take() else {
+            return;
+        };
+        self.drag_origin_widget.set(None);
+        let removed = self
+            .document
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|doc| doc.delete_object(selected.index));
+        if removed {
+            self.status_label.set_text("");
+            self.repaint_objects();
+        }
+    }
+
     pub(super) fn clear_selection(&self) -> bool {
         let had = self.selection.take().is_some();
         if had {

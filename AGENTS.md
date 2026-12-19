@@ -182,7 +182,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     and record one undo step per accepted change.
   - Filter fonts on each keystroke. Enter in the search field chooses the
     first result and returns focus to the current draft.
-  - Insert images asynchronously at up to 2048 pixels per edge. Keep one
+  - Read clipboard images on Ctrl+V only. File and clipboard insertion share
+    cancellation and placement. Retain at most 2048 pixels per edge. Keep one
     shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
   - Compact single top bar (hides the main `HeaderBar` while editing):
     `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
@@ -285,6 +286,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   app. Use one selectable label for all fields and route Ctrl+A/C to it. Reuse
   viewer dimensions and current playback streams. Never decode or start
   GStreamer just to show file information.
+- Middle-click on either image canvas resets zoom and pan only. Editor Delete
+  removes only the selection and never falls through to file deletion. Restore
+  the original operation index on undo, even when the canvas is now empty.
 - Mouse Back/Forward (GDK buttons 8/9 on Linux) share the toolbar navigation actions.
 - Capture-phase shortcuts skip when `gtk::Text`, `Entry`, `TextView`,
   `SearchEntry`, or `SpinButton` has focus or when any popover is open.

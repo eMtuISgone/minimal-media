@@ -32,7 +32,7 @@
   - Select **Blur** or **Pixelate** under **Draw → Freehand**. Choose a width (1–512 px) and strength (1–100%), then click or drag. Higher strengths soften a wider area or create larger blocks. Each mode remembers its strength during the session. Each stroke stays in place and can be undone. Blur and pixelation can leave sensitive details recognizable.
   - **Draw → Eraser** restores the original image under earlier annotations and inserted images. Choose a round or square tip, width (1–512 px) and opacity (1–100%). Drag or click to erase. Each stroke is one undo step. Erased regions stay in place if you move an earlier object.
   - After drawing an arrow, drag its body to move it or either endpoint to resize it. Both wings of the arrowhead are selectable. Choose Arrow again for another arrow. Saved images are flattened.
-  - Use the **Insert image** icon in Draw to add a local image. Drag its body to move it. Drag a corner with the left button or right-drag the image to resize it proportionally. Transparency is preserved. The inserted image is decoded at up to 2048 pixels on its longest edge to limit memory. Enlarging it beyond this can soften details. The base image keeps its resolution.
+  - Use the **Insert image** icon in Draw to add a local image or press **Ctrl+V** in the editor to paste a clipboard image. Drag its body to move it. Drag a corner with the left button or right-drag the image to resize it proportionally. Transparency is preserved. Each inserted image is stored at up to 2048 pixels on its longest edge. Pasting may temporarily need the full clipboard image. Enlarging it beyond this can soften details. The base image keeps its resolution.
   - In **Pan** or **Draw** with no tool active, left-click a drawing or text to select it. Left-drag its body to move it, a visible handle to resize it, or empty space to pan. Right-drag an object to resize it from the nearest corner or arrow endpoint. Open Draw and choose a swatch or close the custom picker to recolor. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
   - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
 - **Audio & Video Playback (`playback`):**
@@ -144,9 +144,12 @@ identify people or places. Review these separately before sharing.
   - Drag across rows to select labels and values together. With the panel open, `Ctrl+A` selects all details and `Ctrl+C` copies the selection, or all details if nothing is selected. The copy icon always copies all details as plain text.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.
   - `Esc`: Exit fullscreen or close active editor
-  - `Delete`: Move current file to Trash (guarded during active exports)
+  - `Delete` outside the image editor asks to move the current file to Trash (guarded during active exports).
 - **Images:**
   - `Mouse Wheel` / `+` / `-`: Cursor-centered zoom
+  - Middle-click the image to center it and fit it to the window in the viewer or editor. Rotation and edits are preserved.
+  - `Delete` in the editor removes the selected object. Use `Ctrl+Z` to restore it and `Ctrl+Y` to redo.
+  - `Ctrl+V` in the editor pastes an image as a selected object. Text fields keep normal text editing shortcuts.
   - `R`: Rotate clockwise
   - `Ctrl+C`: Copy current view to clipboard
   - `Ctrl+S`: Save edited image

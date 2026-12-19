@@ -64,6 +64,17 @@ impl ImageEditorInner {
         });
         self.area.add_controller(scroll);
 
+        let middle = GestureClick::new();
+        middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+        let weak = Rc::downgrade(self);
+        middle.connect_released(move |_, _, _, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.reset_view_preserving_pointer();
+                inner.area.queue_draw();
+            }
+        });
+        self.area.add_controller(middle);
+
         let click = GestureClick::new();
         click.set_button(gtk::gdk::BUTTON_PRIMARY);
         let weak = Rc::downgrade(self);

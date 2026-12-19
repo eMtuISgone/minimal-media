@@ -527,6 +527,14 @@ impl ImageEditor {
             || self.inner.font_size.is_open()
     }
 
+    pub(crate) fn paste_image(&self) {
+        self.inner.paste_image();
+    }
+
+    pub(crate) fn delete_selection(&self) {
+        self.inner.delete_selection();
+    }
+
     pub fn clear_selection(&self) -> bool {
         self.inner.clear_selection()
     }

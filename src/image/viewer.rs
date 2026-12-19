@@ -323,12 +323,7 @@ impl ImageViewer {
     }
 
     pub fn fit(&self) {
-        let mut view = self.inner.view.borrow_mut();
-        view.zoom = 0.0;
-        view.pan_x = 0.0;
-        view.pan_y = 0.0;
-        drop(view);
-        self.inner.area.queue_draw();
+        self.inner.fit();
     }
 
     pub fn zoom_in(&self) {
@@ -386,7 +381,27 @@ impl ImageViewerInner {
             });
     }
 
+    fn fit(&self) {
+        let mut view = self.view.borrow_mut();
+        view.zoom = 0.0;
+        view.pan_x = 0.0;
+        view.pan_y = 0.0;
+        view.drag_start_pan = None;
+        drop(view);
+        self.area.queue_draw();
+    }
+
     fn install_gestures(self: &Rc<Self>) {
+        let middle = gtk::GestureClick::new();
+        middle.set_button(gdk::BUTTON_MIDDLE);
+        let weak = Rc::downgrade(self);
+        middle.connect_released(move |_, _, _, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.fit();
+            }
+        });
+        self.area.add_controller(middle);
+
         let weak = Rc::downgrade(self);
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion(move |_controller, x, y| {
