@@ -293,3 +293,15 @@ editor in a reusable sidebar with live canvas placement and resizing.
 Use the same annotation geometry for draft and committed text. Record
 one change per accepted draft. Keep Arrow active until explicitly toggled
 off or another tool is chosen. Prefer installed serif families for UI labels.
+
+## Interface typography and repeated text placement
+
+Use installed Fira Sans, Noto Sans, Cantarell or system sans-serif, in
+that order. Use regular descriptions, medium controls and numeric values,
+and semibold titles. Allow GTK to measure labels with vertical padding.
+Show lavender underlines on hover, press or persistent active state only.
+
+Keep the Text tool active between placements. Commit a nonempty draft when
+another position is chosen. Draw the empty frame and caret on the canvas
+only. Preserve separate pen and shape widths, both initially 10 px, and
+start the eraser at 96 px.

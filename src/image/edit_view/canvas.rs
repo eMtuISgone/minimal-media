@@ -562,6 +562,8 @@ impl ImageEditorInner {
             }
             Self::outline(cr, zoom, &op, frame);
             cr.restore().ok();
+        } else {
+            self.draw_empty_text(cr, zoom, sw, sh);
         }
         // Draw live annotation draft or pending crop overlay in canvas coordinates.
         let color = self.color.get();

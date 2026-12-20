@@ -214,11 +214,7 @@ impl ImageEditorInner {
         if text.trim().is_empty() {
             return None;
         }
-        let style = TextStyle {
-            family: editor.family.label().to_string(),
-            bold: editor.bold.is_active(),
-            italic: editor.italic.is_active(),
-        };
+        let style = editor.style();
         let font_size = editor.px.value();
         let position = match target.position {
             Some(p) => p,
@@ -252,27 +248,104 @@ impl ImageEditorInner {
             return;
         };
         editor.drag.take();
+        // Hit-test the live draft before looking for a different annotation.
+        // Drop the surface borrow before committing a change to the document.
         if let Some((_, frame, op)) = self.text_preview() {
-            if let Some(cr) = self
+            let drag = self
                 .original_surface
                 .borrow()
                 .as_ref()
                 .and_then(|s| Context::new(s).ok())
-            {
-                editor.drag.replace(Drag::text(op, frame, point, zoom, &cr));
-            }
-        } else if let Some(hit) = self.text_at(point) {
-            self.start_text(Some(hit));
-        } else if let Some(mut target) = editor.target.get().filter(|t| t.index.is_none()) {
-            if self.document.borrow().as_ref().is_some_and(|doc| {
-                let (w, h) = doc.current_dimensions();
-                point.x >= 0. && point.y >= 0. && point.x < w as f64 && point.y < h as f64
-            }) {
-                target.position = Some(point);
-                editor.target.set(Some(target));
+                .and_then(|cr| Drag::text(op, frame, point, zoom, &cr));
+            if drag.is_some() {
+                editor.drag.replace(drag);
+                editor.input.grab_focus();
+                return;
             }
         }
+        let Some((w, h)) = self
+            .document
+            .borrow()
+            .as_ref()
+            .map(|doc| doc.current_dimensions())
+        else {
+            return;
+        };
+        if !(0.0..f64::from(w)).contains(&point.x) || !(0.0..f64::from(h)).contains(&point.y) {
+            return;
+        }
+        let hit = self.text_at(point);
+        self.commit_text(false);
+        if let Some(hit) = hit {
+            self.start_text(Some(hit));
+        } else {
+            let position = self
+                .original_surface
+                .borrow()
+                .as_ref()
+                .and_then(|s| Context::new(s).ok())
+                .map(|cr| {
+                    let (baseline, height) = editor.metrics(&cr);
+                    // Text operations store a baseline. Place the top of the
+                    // empty field at the pointer, keeping a line inside the image.
+                    CanvasPoint::new(
+                        point.x.min((f64::from(w) - editor.px.value()).max(0.)),
+                        point.y.min((f64::from(h) - height).max(0.)) + baseline,
+                    )
+                });
+            self.next_text(position);
+        }
+    }
+
+    fn next_text(&self, position: Option<CanvasPoint>) {
+        let Some(editor) = self.text_editor.get() else {
+            return;
+        };
+        editor.drag.take();
+        editor.target.set(Some(Target {
+            index: None,
+            frame: Matrix::identity(),
+            position,
+        }));
+        editor.fonts.set_active(false);
+        editor.input.buffer().set_text("");
         editor.input.grab_focus();
+        self.area.queue_draw();
+    }
+
+    // This guide never becomes an EditOp, a dirty revision or an exported pixel.
+    pub(super) fn draw_empty_text(&self, cr: &Context, zoom: f64, w: i32, h: i32) {
+        let Some(editor) = self.text_editor.get() else {
+            return;
+        };
+        let Some(position) = editor
+            .target
+            .get()
+            .filter(|t| t.index.is_none())
+            .and_then(|t| t.position)
+        else {
+            return;
+        };
+        let (baseline, height) = editor.metrics(cr);
+        let unit = 1. / zoom;
+        let width = (96. * unit)
+            .max(editor.px.value() * 3.)
+            .min(f64::from(w) - position.x);
+        let top = position.y - baseline;
+        cr.save().ok();
+        cr.rectangle(0., 0., w.into(), h.into());
+        cr.clip();
+        cr.rectangle(position.x, top, width, height);
+        cr.set_source_rgba(0.12, 0.09, 0.18, 0.32);
+        cr.fill_preserve().ok();
+        cr.set_line_width(1.5 * unit);
+        cr.set_source_rgb(0.75, 0.63, 1.);
+        cr.stroke().ok();
+        let caret = position.x + 3. * unit;
+        cr.move_to(caret, top + height * 0.15);
+        cr.line_to(caret, top + height * 0.85);
+        cr.stroke().ok();
+        cr.restore().ok();
     }
 
     pub(super) fn move_text(&self, x: f64, y: f64) {
@@ -298,10 +371,17 @@ impl ImageEditorInner {
         if !self.text_open() {
             return;
         }
-        let draft = if apply { self.text_preview() } else { None };
-        self.dismiss_text();
         self.set_draw_tool_selection(None);
-        if let Some((index, _, op)) = draft {
+        if apply {
+            self.commit_text(true);
+        }
+        self.dismiss_text();
+        self.refresh_controls();
+        self.area.queue_draw();
+    }
+
+    fn commit_text(&self, select_new: bool) {
+        if let Some((index, _, op)) = self.text_preview() {
             if let EditOp::Text { style, .. } = &op {
                 self.text_style.replace(style.clone());
             }
@@ -316,17 +396,39 @@ impl ImageEditorInner {
                 }
             } else {
                 self.push_op(op);
-                if let Some(doc) = self.document.borrow().as_ref() {
-                    self.select_new_object(doc.ops().len() - 1);
+                if select_new {
+                    if let Some(doc) = self.document.borrow().as_ref() {
+                        self.select_new_object(doc.ops().len() - 1);
+                    }
                 }
             }
         }
-        self.refresh_controls();
-        self.area.queue_draw();
+    }
+
+    fn apply_text(&self) {
+        self.commit_text(false);
+        self.next_text(None);
     }
 }
 
 impl TextEditor {
+    fn style(&self) -> TextStyle {
+        TextStyle {
+            family: self.family.label().to_string(),
+            bold: self.bold.is_active(),
+            italic: self.italic.is_active(),
+        }
+    }
+
+    fn metrics(&self, cr: &Context) -> (f64, f64) {
+        let layout =
+            crate::image::edit_render::text_layout(cr, "Mg", self.px.value(), &self.style());
+        (
+            f64::from(layout.baseline()) / f64::from(pango::SCALE),
+            f64::from(layout.pixel_size().1),
+        )
+    }
+
     fn new(inner: &Rc<ImageEditorInner>) -> Self {
         let body = gtk::Box::new(Orientation::Vertical, 12);
         let row = gtk::Box::new(Orientation::Horizontal, 5);
@@ -410,12 +512,16 @@ impl TextEditor {
             let weak = Rc::downgrade(inner);
             button.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.finish_text(accept)
+                    if accept {
+                        inner.apply_text()
+                    } else {
+                        inner.finish_text(false)
+                    }
                 }
             });
         }
         write.append(&footer);
-        let hint = gtk::Label::new(Some("Drag text to move it.\nDrag corners to resize."));
+        let hint = gtk::Label::new(Some("Click to place new text.\nDrag to move or resize."));
         hint.add_css_class("dim-label");
         write.append(&hint);
         let panel = gtk::ScrolledWindow::builder()
@@ -449,7 +555,7 @@ impl TextEditor {
                 && !mods.contains(gdk::ModifierType::SHIFT_MASK)
                 && e.input.has_focus()
             {
-                inner.finish_text(true);
+                inner.apply_text();
             } else {
                 return glib::Propagation::Proceed;
             }

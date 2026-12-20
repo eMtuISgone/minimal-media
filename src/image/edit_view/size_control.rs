@@ -16,8 +16,8 @@ impl SizeKind {
     fn settings(self) -> (&'static str, i32, i32, i32, [i32; 5]) {
         match self {
             Self::Pen => ("Pen width", 1, 48, 10, [1, 4, 10, 16, 32]),
-            Self::Stroke => ("Stroke width", 1, 48, 4, [1, 4, 8, 16, 32]),
-            Self::Eraser => ("Eraser width", 1, 512, 48, [8, 24, 48, 96, 256]),
+            Self::Stroke => ("Stroke width", 1, 48, 10, [1, 4, 10, 16, 32]),
+            Self::Eraser => ("Eraser width", 1, 512, 96, [8, 24, 48, 96, 256]),
             Self::BrushWidth => ("Brush width", 1, 512, 96, [16, 48, 96, 192, 384]),
             Self::Strength => ("Effect strength", 1, 100, 50, [10, 25, 50, 75, 100]),
             Self::Opacity => ("Eraser opacity", 1, 100, 100, [10, 25, 50, 75, 100]),
@@ -154,6 +154,7 @@ fn build_popup(
         .input_purpose(gtk::InputPurpose::Digits)
         .text(size.value().to_string())
         .build();
+    gtk::prelude::EntryExt::set_alignment(&entry, 0.5);
     entry.set_tooltip_text(Some(&format!(
         "Enter {}–{} {unit}",
         size.lower(),

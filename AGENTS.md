@@ -180,7 +180,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line
     support. Use the same font settings in rendering and hit testing. Text
     clicks and idle double-clicks reopen annotations. Reuse the text sidebar
-    and record one undo step per accepted change.
+    and record one undo step per accepted change. Show an empty frame on
+    placement and keep it out of history and exports.
   - Filter fonts on each keystroke. Enter in the search field chooses the
     first result and returns focus to the current draft.
   - Read clipboard images on Ctrl+V only. File and clipboard insertion share
@@ -201,11 +202,11 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     geometry for painting and hit testing. The insert icon has no dropdown.
   - Preserve round, highlighter and dashed pen styles during object edits.
     Group Blur and Pixelate under Freehand. Show a zoom-aware diameter ring.
-    Pens start at 10 px independently of shapes. Effects share a separate
+    Pens and shapes start at 10 px with independent settings. Effects share a separate
     width and keep independent strengths.
     Sample earlier edits on a canvas-aligned grid. Keep only the path and
     settings in history. Replay filters before subsequent crops.
-  - Eraser replaces the palette with shape, width and opacity controls. Share
+  - Eraser starts at 96 px and replaces the palette with shape, width and opacity controls. Share
     original pixels across strokes. Restore them once per stroke in the
     coordinate system in which the user erased, including after crops.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
