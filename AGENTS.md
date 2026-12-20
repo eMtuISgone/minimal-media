@@ -18,7 +18,7 @@ editor written in Rust:
 - Binary name: `mm`. Library crate: `minimal_media`. App id:
   `app.minimalmedia.viewer`.
 
-Target environment (one person, one machine — do not over-generalise):
+Primary environment (Windows x86-64 builds are experimental via MSYS2 UCRT64):
 
 - OS: CachyOS (Arch-based). Compositor: Sway. Display: native Wayland
   (`xdg_shell`, not Xwayland). Shell: Fish.
@@ -186,9 +186,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     cancellation and placement. Retain at most 2048 pixels per edge. Keep one
     shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
   - Compact single top bar (hides the main `HeaderBar` while editing):
-    `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
-    Pan | Crop | Draw` on the right.
-  - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
+    Done, Save and history on the left, Pan/Crop/Draw in the center and
+    Rotate, Privacy and Fullscreen on the right.
+  - Collapsible, vertically scrollable right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
     `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Eraser``), 2×3 quick palette, 2D HSV + HEX
     `ColorPicker` popover and contextual size controls. Stroke
     width and font size use separate adjustments. Build each popover on first
@@ -271,7 +271,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 ### App shell (`src/app.rs`)
 
 - `NON_UNIQUE | HANDLES_OPEN`: each launch is its own process/window.
-- Compact `#1e2129` header bar with Cairo vector icons (`Open`, `Previous`,
+- Compact `#1c2026` header bar with Cairo vector icons (`Open`, `Previous`,
   `Next`, `Zoom Out`, `Zoom In`, `Fit`, `Rotate`), ellipsized `filename (i/n)`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.
