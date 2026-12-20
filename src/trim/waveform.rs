@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
@@ -52,9 +52,9 @@ pub struct WaveformData {
 impl WaveformData {
     /// Returns the maximum absolute amplitude across all peaks (`0.0..=1.0`).
     pub fn max_amplitude(&self) -> f32 {
-        self.peaks
-            .iter()
-            .fold(0.0_f32, |acc, peak| acc.max(peak.min.abs()).max(peak.max.abs()))
+        self.peaks.iter().fold(0.0_f32, |acc, peak| {
+            acc.max(peak.min.abs()).max(peak.max.abs())
+        })
     }
 }
 
@@ -512,15 +512,39 @@ mod tests {
     #[test]
     fn downsamples_peak_slices_preserving_envelope() {
         let peaks = vec![
-            WaveformPeak { min: -0.2, max: 0.3 },
-            WaveformPeak { min: -0.9, max: 0.1 },
-            WaveformPeak { min: -0.1, max: 0.8 },
-            WaveformPeak { min: -0.4, max: 0.2 },
+            WaveformPeak {
+                min: -0.2,
+                max: 0.3,
+            },
+            WaveformPeak {
+                min: -0.9,
+                max: 0.1,
+            },
+            WaveformPeak {
+                min: -0.1,
+                max: 0.8,
+            },
+            WaveformPeak {
+                min: -0.4,
+                max: 0.2,
+            },
         ];
         let reduced = downsample_peaks(&peaks, 2);
         assert_eq!(reduced.len(), 2);
-        assert_eq!(reduced[0], WaveformPeak { min: -0.9, max: 0.3 });
-        assert_eq!(reduced[1], WaveformPeak { min: -0.4, max: 0.8 });
+        assert_eq!(
+            reduced[0],
+            WaveformPeak {
+                min: -0.9,
+                max: 0.3
+            }
+        );
+        assert_eq!(
+            reduced[1],
+            WaveformPeak {
+                min: -0.4,
+                max: 0.8
+            }
+        );
     }
 
     #[test]

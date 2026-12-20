@@ -1,9 +1,12 @@
 //! Compact toolbar/rail widget builders and Cairo vector tool icons for
 //! [`ImageEditor`](super::ImageEditor).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::prelude::*;
-use gtk::{Button, DrawingArea, Label, Orientation, ToggleButton};
+use gtk::{Button, DrawingArea, ToggleButton};
 
 use super::DrawTool;
 
@@ -13,6 +16,34 @@ pub(super) enum TopBarIcon {
     Undo,
     Redo,
     Reset,
+    Fullscreen,
+    ExitFullscreen,
+}
+
+pub(super) fn top_bar_fullscreen_button(tooltip: &str) -> (Button, Rc<Cell<bool>>, DrawingArea) {
+    let button = Button::new();
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.add_css_class("toolbar-icon-btn");
+
+    let active = Rc::new(Cell::new(false));
+    let active_draw = Rc::clone(&active);
+    let icon = DrawingArea::builder()
+        .content_width(20)
+        .content_height(20)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        let kind = if active_draw.get() {
+            TopBarIcon::ExitFullscreen
+        } else {
+            TopBarIcon::Fullscreen
+        };
+        draw_top_bar_icon(cr, kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    (button, active, icon)
 }
 
 pub(super) fn top_bar_icon_button(icon_kind: TopBarIcon, tooltip: &str) -> Button {
@@ -22,8 +53,8 @@ pub(super) fn top_bar_icon_button(icon_kind: TopBarIcon, tooltip: &str) -> Butto
     button.add_css_class("toolbar-icon-btn");
 
     let icon = DrawingArea::builder()
-        .content_width(16)
-        .content_height(16)
+        .content_width(20)
+        .content_height(20)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -130,50 +161,78 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
             cr.arc(cx, cy, w.min(h) * 0.075, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }
+        TopBarIcon::Fullscreen => {
+            let o = 0.16;
+            let i = 0.40;
+            let f = 0.84;
+            let k = 0.60;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * o, h * o);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * f, h * o);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * f, h * f);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * o, h * f);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::ExitFullscreen => {
+            let o = 0.16;
+            let i = 0.38;
+            let f = 0.84;
+            let k = 0.62;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * i, h * i);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * k, h * i);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * k, h * k);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * i, h * k);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
+        }
     }
 }
 
-pub(super) fn build_compact_stepper(
-    title: &str,
-    initial_value: &str,
-) -> (gtk::Box, Button, Label, Button) {
-    let container = gtk::Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
+pub(super) fn insert_button() -> Button {
+    let button = Button::new();
+    let icon = DrawingArea::builder()
+        .content_width(22)
+        .content_height(22)
         .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
         .build();
-
-    let title_label = Label::new(Some(title));
-    title_label.add_css_class("edit-rail-heading");
-    title_label.set_halign(gtk::Align::Center);
-
-    let row = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(2)
-        .halign(gtk::Align::Center)
-        .build();
-
-    let minus_btn = Button::with_label("−");
-    minus_btn.add_css_class("flat");
-    minus_btn.add_css_class("edit-step-btn");
-
-    let value_label = Label::new(Some(initial_value));
-    value_label.add_css_class("edit-step-value");
-    value_label.set_width_chars(3);
-    value_label.set_xalign(0.5);
-
-    let plus_btn = Button::with_label("+");
-    plus_btn.add_css_class("flat");
-    plus_btn.add_css_class("edit-step-btn");
-
-    row.append(&minus_btn);
-    row.append(&value_label);
-    row.append(&plus_btn);
-
-    container.append(&title_label);
-    container.append(&row);
-
-    (container, minus_btn, value_label, plus_btn)
+    icon.set_draw_func(|_, cr, w, h| {
+        cr.scale(f64::from(w) / 18., f64::from(h) / 18.);
+        cr.set_source_rgb(0.91, 0.92, 0.95);
+        cr.set_line_width(1.5);
+        cr.set_line_join(LineJoin::Round);
+        cr.rectangle(1.5, 2.5, 15., 13.);
+        cr.move_to(1.5, 13.);
+        cr.line_to(6., 8.);
+        cr.line_to(10., 12.);
+        cr.line_to(13., 9.);
+        cr.line_to(16.5, 13.);
+        let _ = cr.stroke();
+        cr.arc(12., 6., 1.45, 0., std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+    button.set_child(Some(&icon));
+    button
 }
 
 pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
@@ -183,8 +242,8 @@ pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     button.add_css_class("edit-icon-tool");
 
     let icon = DrawingArea::builder()
-        .content_width(18)
-        .content_height(18)
+        .content_width(22)
+        .content_height(22)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -202,10 +261,44 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     cr.set_line_join(LineJoin::Round);
 
     match tool {
+        DrawTool::Crop => {
+            cr.move_to(5., 2.);
+            cr.line_to(5., 17.);
+            cr.line_to(20., 17.);
+            cr.move_to(2., 5.);
+            cr.line_to(17., 5.);
+            cr.line_to(17., 20.);
+            let _ = cr.stroke();
+        }
+        DrawTool::Eraser => {
+            cr.scale(w / 18., h / 18.);
+            cr.move_to(2., 11.);
+            cr.line_to(11., 2.);
+            cr.line_to(16., 7.);
+            cr.line_to(8., 15.);
+            cr.line_to(6., 15.);
+            cr.close_path();
+            cr.move_to(6., 7.);
+            cr.line_to(11., 12.);
+            cr.move_to(8., 15.);
+            cr.line_to(16., 15.);
+            let _ = cr.stroke();
+        }
         DrawTool::Freehand => {
-            // Smooth S-curve pen stroke
-            cr.move_to(w * 0.16, h * 0.74);
-            cr.curve_to(w * 0.34, h * 0.22, w * 0.56, h * 0.82, w * 0.84, h * 0.26);
+            // A sharpened pencil with a separate cap and a trailing ink line.
+            cr.move_to(7., 15.);
+            cr.line_to(8., 10.8);
+            cr.line_to(16.5, 2.3);
+            cr.curve_to(17.9, 0.9, 21.1, 4.1, 19.7, 5.5);
+            cr.line_to(11.2, 14.);
+            cr.close_path();
+            cr.move_to(14.5, 4.3);
+            cr.line_to(17.7, 7.5);
+            let _ = cr.stroke();
+            cr.set_source_rgb(0.77, 0.66, 1.);
+            cr.move_to(4., 15.);
+            cr.curve_to(-2., 19., 5., 20., 10., 18.5);
+            cr.curve_to(14., 17.4, 17., 17.3, 20., 19.);
             let _ = cr.stroke();
         }
         DrawTool::Rect => {
@@ -278,17 +371,6 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
             let _ = cr.stroke();
         }
     }
-}
-
-pub(super) fn mode_toggle(label: &str, tooltip: &str, group: Option<&ToggleButton>) -> ToggleButton {
-    let button = ToggleButton::with_label(label);
-    button.set_tooltip_text(Some(tooltip));
-    button.add_css_class("flat");
-    button.add_css_class("toolbar-text-btn");
-    if let Some(group) = group {
-        button.set_group(Some(group));
-    }
-    button
 }
 
 pub(super) fn flat_button(label: &str, tooltip: &str) -> Button {

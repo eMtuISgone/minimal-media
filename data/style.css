@@ -1,19 +1,48 @@
 /* Minimal Media owns its dark surfaces; no desktop portal preference. */
+@define-color mm_panel #201f29;
+@define-color mm_field #16151d;
+@define-color mm_line #393642;
+@define-color mm_text #edeaf4;
+@define-color mm_muted #bbb6c9;
+@define-color mm_hover #34313f;
+@define-color mm_selected #403456;
+@define-color mm_accent #b69bff;
+
 window.minimal-media {
-  background-color: #15171c;
-  color: #e8eaf0;
+  font-family: "Fira Sans", "Noto Sans", Cantarell, sans-serif;
+  font-weight: 400;
+  background-color: #16151c;
+  color: @mm_text;
 }
 
+/* Let GTK measure the font at the current display scale. Leave space
+   above accents and below descenders even in compact controls. */
+window.minimal-media label {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+window.minimal-media button,
+window.minimal-media entry,
+window.minimal-media spinbutton,
+window.minimal-media label.playback-time,
+window.minimal-media label.audio-duration,
+window.minimal-media label.trim-range-label,
+window.minimal-media label.edit-meta-label {
+  font-weight: 500;
+}
+window.minimal-media .heading {
+  font-weight: 600;
+}
 window.minimal-media headerbar,
 window.minimal-media headerbar.titlebar,
 window.minimal-media headerbar:backdrop,
 window.minimal-media headerbar.titlebar:backdrop {
   min-height: 0;
   padding: 0 6px;
-  background-color: #1e2129;
+  background-color: @mm_panel;
   background-image: none;
-  color: #e8eaf0;
-  border-bottom: 1px solid #30343d;
+  color: @mm_text;
+  border-bottom: 1px solid @mm_line;
   box-shadow: none;
 }
 
@@ -30,18 +59,18 @@ window.minimal-media headerbar > windowhandle > box > box.end {
 }
 
 window.minimal-media headerbar label.header-title {
+  min-height: 24px;
   padding: 2px 4px;
   margin: 0;
-  font-size: 0.92em;
+  font-size: 1em;
   font-weight: 600;
-  line-height: 1.25;
 }
 
 window.minimal-media headerbar button,
 window.minimal-media .edit-toolbar button {
   margin-top: 0;
   margin-bottom: 0;
-  min-height: 24px;
+  min-height: 28px;
   min-width: 24px;
 }
 
@@ -59,8 +88,8 @@ window.minimal-media headerbar windowcontrols > button {
 
 window.minimal-media headerbar button.toolbar-icon-btn,
 window.minimal-media .edit-toolbar button.toolbar-icon-btn {
-  min-width: 26px;
-  min-height: 24px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 2px 4px;
   border-radius: 5px;
 }
@@ -72,21 +101,21 @@ window.minimal-media button.edit-icon-tool:disabled {
 
 window.minimal-media headerbar button.toolbar-text-btn,
 window.minimal-media .edit-toolbar button.toolbar-text-btn {
-  min-height: 24px;
+  min-height: 28px;
   padding: 2px 8px;
-  font-size: 0.9em;
+  font-size: 0.94em;
   border-radius: 5px;
 }
 
 window.minimal-media .image-canvas {
-  background-color: #0e1014;
+  background-color: #101015;
 }
 
 window.minimal-media label.viewer-status {
   color: #d9dde6;
   background-color: alpha(#20232b, 0.94);
   padding: 12px 18px;
-  border: 1px solid #3b404b;
+  border: 1px solid @mm_line;
   border-radius: 8px;
 }
 
@@ -97,18 +126,18 @@ window.minimal-media .audio-view {
 window.minimal-media label.audio-title {
   font-size: 1.35em;
   font-weight: 600;
-  color: #e8eaf0;
+  color: @mm_text;
 }
 
 window.minimal-media label.audio-duration {
-  color: #9aa3b5;
+  color: @mm_muted;
   font-variant-numeric: tabular-nums;
 }
 
 window.minimal-media .playback-controls {
   padding: 6px 12px;
-  border-top: 1px solid #30343d;
-  background-color: #1e2129;
+  border-top: 1px solid @mm_line;
+  background-color: @mm_panel;
 }
 
 window.minimal-media label.playback-time {
@@ -120,27 +149,105 @@ window.minimal-media button.is-muted {
   color: #f08a8a;
 }
 
-window.minimal-media label.tracks-section-title {
-  color: #9aa3b5;
+window.minimal-media button.tracks-button,
+window.minimal-media .trim-panel button.toolbar-icon-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  transition: none;
+}
+
+window.minimal-media button.tracks-button:hover,
+window.minimal-media .trim-panel button.toolbar-icon-btn:hover {
+  background: @mm_hover;
+}
+
+window.minimal-media button.tracks-button:checked,
+window.minimal-media .trim-panel button.flat:checked {
+  color: @mm_text;
+  background: @mm_selected;
+  box-shadow: inset 0 -2px @mm_accent;
+}
+
+.tracks-popup {
+  background: @mm_panel;
+  color: @mm_text;
+  border: 1px solid @mm_line;
+  min-width: 238px;
+  padding: 6px;
+  border-radius: 8px;
+}
+
+.tracks-popup label.tracks-section-title {
+  color: @mm_accent;
+  padding: 3px 6px;
   font-weight: 600;
-  font-size: 0.85em;
+  font-size: 0.92em;
+}
+
+.tracks-popup separator {
+  margin: 3px 0;
+  background: @mm_line;
+}
+
+.tracks-popup checkbutton,
+.tracks-popup button.flat {
+  color: @mm_text;
+  padding: 5px 8px;
+  border-radius: 5px;
+}
+
+.tracks-popup checkbutton:hover,
+.tracks-popup button.flat:hover {
+  background: @mm_hover;
+}
+
+.tracks-popup checkbutton:checked {
+  background: @mm_selected;
+}
+
+.tracks-popup checkbutton radio,
+.tracks-popup checkbutton check {
+  background: @mm_field;
+  border: 1px solid @mm_muted;
+  color: @mm_accent;
+  box-shadow: none;
+}
+
+.tracks-popup checkbutton:checked radio,
+.tracks-popup checkbutton:checked check {
+  border-color: @mm_accent;
+  background: @mm_accent;
+  color: @mm_field;
 }
 
 window.minimal-media .trim-panel {
   padding: 10px 14px;
-  border-top: 1px solid #30343d;
-  background-color: #1b1e25;
+  border-top: 1px solid @mm_line;
+  background-color: @mm_panel;
+}
+
+window.minimal-media .trim-panel button.flat:not(:checked):not(:disabled) {
+  color: @mm_text;
+}
+
+window.minimal-media .trim-panel button.flat:disabled {
+  color: #8993a6;
 }
 
 window.minimal-media .trim-waveform {
   background-color: #101319;
-  border: 1px solid #30343d;
+  border: 1px solid @mm_line;
   border-radius: 6px;
 }
 
 window.minimal-media label.trim-title {
   font-weight: 600;
-  color: #e8eaf0;
+  color: @mm_text;
 }
 
 window.minimal-media label.trim-range-label {
@@ -149,98 +256,267 @@ window.minimal-media label.trim-range-label {
 }
 
 window.minimal-media label.trim-mode-note {
-  color: #9aa3b5;
-  font-size: 0.9em;
+  color: @mm_muted;
+  font-size: 0.94em;
 }
 
 window.minimal-media label.trim-status {
   color: #c7cedc;
-  font-size: 0.9em;
+  font-size: 0.94em;
 }
 
 window.minimal-media .edit-toolbar {
-  min-height: 30px;
-  padding: 3px 8px;
-  border-bottom: 1px solid #30343d;
-  background-color: #1e2129;
-  background-image: none;
+  padding: 5px 8px;
+  border-bottom: 1px solid @mm_line;
+  background: @mm_panel;
 }
 
-window.minimal-media .edit-draw-sidebar {
-  min-width: 82px;
-  padding: 12px 8px;
-  border-left: 1px solid #30343d;
-  background-color: #1a1d24;
+window.minimal-media .edit-toolbar separator,
+window.minimal-media .edit-options separator {
+  background: @mm_line;
+  margin: 4px;
 }
 
-window.minimal-media button.edit-icon-tool {
-  min-width: 32px;
-  min-height: 32px;
-  padding: 4px;
-  border-radius: 6px;
+window.minimal-media .edit-toolbar button,
+window.minimal-media headerbar button.toolbar-icon-btn,
+window.minimal-media .edit-options button.edit-icon-tool,
+window.minimal-media .edit-floating-pill button {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  box-shadow: none;
+  text-shadow: none;
+  transition: none;
+  color: @mm_text;
 }
 
-window.minimal-media button.edit-icon-tool:checked {
-  background-color: alpha(#52adf9, 0.24);
-  border: 1px solid alpha(#52adf9, 0.65);
+window.minimal-media .edit-toolbar button:not(.edit-swatch):hover,
+window.minimal-media headerbar button.toolbar-icon-btn:hover,
+window.minimal-media button.edit-icon-tool.flat:hover,
+window.minimal-media .edit-floating-pill button:hover {
+  background: @mm_hover;
 }
 
-window.minimal-media label.edit-rail-heading {
-  color: #8f98aa;
-  font-size: 0.78em;
+window.minimal-media .edit-toolbar button.edit-save-btn {
+  min-width: 30px;
+  min-height: 26px;
+  padding: 2px 3px;
+  background: @mm_accent;
+}
+
+
+window.minimal-media .edit-floating-pill button.suggested-action {
+  background: @mm_accent;
+  color: #1b1429;
   font-weight: 600;
+  padding: 2px 12px;
 }
 
-window.minimal-media button.edit-step-btn {
-  min-width: 22px;
-  min-height: 22px;
-  padding: 0 4px;
+window.minimal-media .edit-toolbar button.edit-save-btn:not(:disabled):hover,
+window.minimal-media .edit-floating-pill button.suggested-action:hover {
+  background: #cbb8ff;
+}
+
+window.minimal-media .edit-toolbar button.edit-save-btn:disabled {
+  background: @mm_muted;
+}
+
+window.minimal-media .edit-tools {
+  margin: 0 12px;
+}
+
+window.minimal-media button.edit-color-trigger:disabled {
+  opacity: 0.35;
+}
+
+window.minimal-media .edit-toolbar.compact {
+  padding: 4px;
+}
+
+window.minimal-media .edit-toolbar.compact button:not(.edit-swatch) {
+  min-width: 25px;
+  padding: 2px;
+}
+
+window.minimal-media .edit-toolbar.compact button.toolbar-text-btn {
+  padding: 2px 5px;
+}
+
+window.minimal-media .edit-toolbar.compact separator {
+  margin: 5px 1px;
+}
+
+window.minimal-media .edit-options {
+  padding: 4px 8px;
+}
+
+window.minimal-media .edit-tools button.edit-icon-tool,
+window.minimal-media .edit-options button.edit-icon-tool {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 2px 3px;
   border-radius: 4px;
 }
 
-window.minimal-media label.edit-step-value {
-  color: #e8eaf0;
-  font-size: 0.85em;
+window.minimal-media .edit-tools button.edit-icon-tool:checked,
+window.minimal-media .edit-options button.edit-icon-tool:checked {
+  background: @mm_selected;
+  color: @mm_accent;
+  box-shadow: inset 0 -2px @mm_accent;
+}
+
+window.minimal-media .playback-controls button,
+window.minimal-media .trim-panel button {
+  min-height: 30px;
+  min-width: 30px;
+  font-size: 1em;
+}
+
+window.minimal-media scale highlight,
+window.minimal-media progressbar progress {
+  background: @mm_accent;
+  border-color: @mm_accent;
+}
+
+window.minimal-media button:focus-visible {
+  outline-color: @mm_accent;
+}
+
+window.minimal-media button.edit-size {
+  min-width: 68px;
+  margin: 1px 0;
+  min-height: 26px;
+  padding: 2px 4px;
+  color: @mm_text;
+  background: @mm_field;
+  border: 1px solid @mm_line;
+  border-radius: 5px;
+  box-shadow: none;
+  font-size: 1em;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+}
+
+/* Match the quick palette width so switching effects keeps the pens in place. */
+window.minimal-media button.effect-strength {
+  min-width: 195px;
+}
+
+window.minimal-media button.edit-size:hover,
+window.minimal-media button.edit-size:checked,
+window.minimal-media button.edit-color-trigger:hover,
+window.minimal-media button.edit-color-trigger:checked {
+  border-color: @mm_accent;
+}
+
+.edit-color-popup,
+.edit-text-popup,
+.edit-size-popup {
+  background: @mm_panel;
+  color: @mm_text;
+  border: 1px solid @mm_line;
+  padding: 12px;
+  border-radius: 7px;
+}
+
+.edit-color-popup entry,
+.edit-text-popup searchentry,
+.edit-text-popup listview,
+.edit-text-popup textview,
+.edit-text-popup textview text {
+  background: @mm_field;
+  color: @mm_text;
+  caret-color: @mm_accent;
+}
+
+.edit-text-popup spinbutton,
+.edit-text-popup button,
+.edit-size-popup entry,
+.edit-size-popup button {
+  font-size: 1em;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 6px;
+  color: @mm_text;
+  background: @mm_hover;
+  border: 1px solid @mm_line;
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.edit-size-popup entry {
+  min-width: 3em;
+  padding: 3px 6px;
+}
+
+.edit-text-popup listview row:selected,
+.edit-text-popup button:checked,
+.edit-text-popup button.suggested-action,
+.edit-text-popup button:hover,
+.edit-size-popup button.current,
+.edit-size-popup button:hover,
+.edit-size-popup entry:focus-within {
+  background: @mm_selected;
+  border-color: @mm_accent;
+}
+
+.edit-size-popup scale trough {
+  min-height: 5px;
+  background: #4e485e;
+}
+
+.edit-size-popup scale highlight {
+  background: @mm_accent;
 }
 
 window.minimal-media .edit-floating-pill {
   padding: 6px 10px;
-  background-color: alpha(#1e2129, 0.94);
-  border: 1px solid #3b404b;
-  border-radius: 10px;
+  background-color: alpha(@mm_panel, 0.94);
+  border: 1px solid @mm_line;
+  border-radius: 6px;
 }
 
 window.minimal-media .edit-info-pill {
   padding: 4px 10px;
-  background-color: alpha(#181b22, 0.82);
-  border: 1px solid alpha(#3b404b, 0.75);
+  background-color: alpha(#1d1b25, 0.82);
+  border: 1px solid alpha(@mm_line, 0.75);
   border-radius: 8px;
 }
 
 window.minimal-media label.edit-meta-label {
-  color: #9aa3b5;
-  font-size: 0.85em;
+  color: @mm_muted;
+  font-size: 0.93em;
   font-variant-numeric: tabular-nums;
 }
 
 window.minimal-media label.edit-status-label {
   color: #d6dce8;
-  font-size: 0.85em;
+  font-size: 0.93em;
+}
+
+window.minimal-media .edit-options button.edit-swatch {
+  min-width: 20px;
+  min-height: 20px;
 }
 
 window.minimal-media button.edit-swatch {
+  margin: 0 1px;
+  box-shadow: none;
   min-width: 24px;
   min-height: 24px;
   padding: 0;
-  border-radius: 12px;
-  border: 2px solid #3b404b;
+  border-radius: 50%;
+  border: 2px solid @mm_panel;
   background-image: none;
 }
 
+window.minimal-media button.edit-swatch:hover {
+  border-color: @mm_muted;
+}
+
 window.minimal-media button.edit-swatch.is-selected {
-  border-color: #e8eaf0;
-  box-shadow: 0 0 0 1px #52adf9;
+  border-color: @mm_text;
+  box-shadow: 0 0 0 1px @mm_accent;
 }
 
 window.minimal-media button.edit-swatch-red {
@@ -267,23 +543,120 @@ window.minimal-media button.edit-swatch-black {
   background-color: #101217;
 }
 
-window.minimal-media menubutton.edit-color-trigger > button {
-  min-width: 54px;
-  min-height: 26px;
-  padding: 3px;
-  border-radius: 7px;
-  border: 1px solid #3b404b;
-  background-color: #232732;
-}
-
-window.minimal-media .edit-color-popover {
-  padding: 10px;
+window.minimal-media button.edit-swatch-black:not(.is-selected) {
+  box-shadow: inset 0 0 0 1px #59616c;
 }
 
 window.minimal-media entry.edit-color-hex-entry {
   min-height: 30px;
   padding: 2px 8px;
   border-radius: 6px;
-  font-family: monospace;
-  font-size: 0.95em;
+  font-size: 1em;
+}
+
+.media-info {
+  background-color: @mm_panel;
+  color: @mm_text;
+  border: 1px solid @mm_line;
+  padding: 10px 14px 14px;
+  border-radius: 7px;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22);
+}
+
+.media-info label selection {
+  background-color: #634799;
+  color: white;
+}
+
+.media-info button {
+  color: @mm_text;
+  padding: 0;
+}
+
+.nav-overlay-btn {
+    min-width: 46px;
+    min-height: 46px;
+    padding: 0;
+    border-radius: 9999px;
+    background-color: rgba(18, 20, 26, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    opacity: 0.62;
+    transition: none;
+}
+
+.nav-overlay-btn:hover {
+    opacity: 1.0;
+    background-color: rgba(28, 32, 42, 0.85);
+    border-color: rgba(255, 255, 255, 0.2);
+}
+
+.nav-overlay-btn:active {
+    background-color: rgba(40, 46, 60, 0.95);
+}
+
+window.minimal-media .playback-controls button.flat:not(.is-muted) {
+  color: @mm_text;
+}
+
+window.minimal-media .playback-controls scale trough {
+  background: #514d5f;
+}
+
+window.minimal-media .playback-controls scale slider {
+  background: @mm_text;
+  border: 1px solid @mm_panel;
+  box-shadow: none;
+}
+
+window.minimal-media .trim-panel button:not(.flat) {
+  background: @mm_hover;
+  color: @mm_text;
+  border: 1px solid @mm_line;
+  border-radius: 5px;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+window.minimal-media .playback-controls button.flat,
+window.minimal-media .trim-panel button.flat:not(:checked):not(:hover):not(:active) {
+  border-radius: 5px;
+  box-shadow: none;
+}
+
+window.minimal-media .playback-controls button.flat:hover:not(:disabled),
+window.minimal-media .playback-controls button.flat:active,
+window.minimal-media .playback-controls button.is-muted,
+window.minimal-media .trim-panel button:hover:not(:disabled),
+window.minimal-media .trim-panel button:active {
+  background: @mm_selected;
+  box-shadow: inset 0 -2px @mm_accent;
+}
+
+window.minimal-media .text-sidebar {
+  background: @mm_panel;
+  border-right: 1px solid @mm_line;
+}
+window.minimal-media .edit-text-popup {
+  border: none;
+}
+window.minimal-media .edit-text-popup .heading {
+  color: @mm_accent;
+  font-size: 1.18em;
+  font-weight: 600;
+}
+window.minimal-media .edit-text-popup searchentry,
+window.minimal-media .edit-text-popup searchentry text,
+window.minimal-media .edit-text-popup textview text {
+  background: @mm_field;
+  color: @mm_text;
+  caret-color: @mm_accent;
+}
+window.minimal-media .edit-text-popup button.suggested-action,
+window.minimal-media .edit-text-popup button:checked {
+  background: @mm_selected;
+  box-shadow: inset 0 -2px @mm_accent;
+}
+window.minimal-media .edit-text-popup .dim-label {
+  color: @mm_muted;
+  opacity: 1;
 }

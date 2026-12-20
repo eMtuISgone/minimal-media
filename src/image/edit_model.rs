@@ -3,18 +3,16 @@
 //!
 //! All edits are stored as an ordered list of [`EditOp`] values layered over
 //! the untouched original image surface. Each operation acts on the canvas
-//! produced by the preceding operations, keeping Undo/Redo/Reset trivial and
-//! exact.
+//! produced by the preceding operations. History stores inverse actions.
+
+mod object;
+pub(super) use object::ObjectState;
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Minimum allowed width or height (in pixels) for crop operations.
 pub const MIN_IMAGE_DIMENSION: i32 = 1;
-
-static NEXT_TEMP_SAVE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// RGBA color in `0.0..=1.0` channel range.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -257,11 +255,78 @@ impl CropRect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: "Sans".into(),
+            bold: true,
+            italic: false,
+        }
+    }
+}
+
+/// Cloning a Cairo handle shares the immutable pixel storage across previews.
+#[derive(Debug, Clone)]
+pub struct InsertedImage(pub gtk::cairo::ImageSurface);
+
+impl PartialEq for InsertedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_raw_none() == other.0.to_raw_none()
+    }
+}
+
+/// The original is a shared Cairo reference. The frame maps it to the
+/// canvas at the time of the stroke, including prior crops and rotations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EraseStroke {
+    pub original: InsertedImage,
+    pub frame: gtk::cairo::Matrix,
+    pub points: Vec<CanvasPoint>,
+    pub width: f64,
+    pub opacity: f64,
+    pub square: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pen {
+    Round,
+    Highlighter,
+    Dashed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Blur,
+    Pixelate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectStroke {
+    pub points: Vec<CanvasPoint>,
+    pub width: f64,
+    pub effect: Effect,
+    pub strength: u8,
+}
+
 /// A single non-destructive editing operation applied to the current canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Rotate90Cw,
     Crop(CropRect),
+    Erase(Box<EraseStroke>),
+    Effect(EffectStroke),
+    Image {
+        image: InsertedImage,
+        start: CanvasPoint,
+        end: CanvasPoint,
+    },
     Rect {
         x: f64,
         y: f64,
@@ -285,6 +350,7 @@ pub enum EditOp {
         line_width: f64,
     },
     Freehand {
+        pen: Pen,
         points: Vec<CanvasPoint>,
         color: EditColor,
         line_width: f64,
@@ -292,9 +358,22 @@ pub enum EditOp {
     Text {
         position: CanvasPoint,
         text: String,
+        style: TextStyle,
         color: EditColor,
         font_size: f64,
     },
+}
+
+// Undo restores a deleted object at its original index before older actions
+// run, so their indices still refer to the same objects.
+#[derive(Debug, Clone)]
+enum Action {
+    Pop,
+    Push(Box<EditOp>),
+    Insert(usize, Box<EditOp>),
+    Remove(usize),
+    Modify(usize, Box<ObjectState>),
+    ReplaceText(usize, Box<EditOp>),
 }
 
 /// Ordered list of editing operations with Undo/Redo/Reset and save-state tracking.
@@ -303,8 +382,8 @@ pub struct EditDocument {
     original_width: i32,
     original_height: i32,
     ops: Vec<EditOp>,
-    op_revisions: Vec<u64>,
-    redo_stack: Vec<(EditOp, u64)>,
+    history: Vec<(Action, u64)>,
+    redo_stack: Vec<(Action, u64)>,
     saved_revision: u64,
     next_revision: u64,
 }
@@ -315,7 +394,7 @@ impl EditDocument {
             original_width: original_width.max(MIN_IMAGE_DIMENSION),
             original_height: original_height.max(MIN_IMAGE_DIMENSION),
             ops: Vec::new(),
-            op_revisions: Vec::new(),
+            history: Vec::new(),
             redo_stack: Vec::new(),
             saved_revision: 0,
             next_revision: 1,
@@ -326,8 +405,11 @@ impl EditDocument {
         &self.ops
     }
 
-    fn current_revision(&self) -> u64 {
-        self.op_revisions.last().copied().unwrap_or(0)
+    pub(super) fn current_revision(&self) -> u64 {
+        if self.ops.is_empty() {
+            return 0;
+        }
+        self.history.last().map_or(0, |(_, rev)| *rev)
     }
 
     /// Returns `true` when the current edit state differs from the last saved
@@ -344,47 +426,125 @@ impl EditDocument {
     /// Records the current edit revision as saved so closing does not prompt
     /// about unsaved changes unless further edits are made.
     pub fn mark_saved(&mut self) {
-        self.saved_revision = self.current_revision();
+        self.mark_revision_saved(self.current_revision());
+    }
+
+    pub(super) fn mark_revision_saved(&mut self, revision: u64) {
+        self.saved_revision = revision;
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.ops.is_empty()
+        !self.history.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
 
-    pub fn push(&mut self, op: EditOp) {
+    fn record(&mut self, inverse: Action) {
         let rev = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
-        self.ops.push(op);
-        self.op_revisions.push(rev);
+        self.history.push((inverse, rev));
         self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self) -> bool {
-        if let (Some(op), Some(rev)) = (self.ops.pop(), self.op_revisions.pop()) {
-            self.redo_stack.push((op, rev));
-            true
-        } else {
-            false
+    pub fn push(&mut self, op: EditOp) {
+        self.ops.push(op);
+        self.record(Action::Pop);
+    }
+
+    pub(super) fn delete_object(&mut self, index: usize) -> bool {
+        if self.ops.get(index).and_then(EditOp::state).is_none() {
+            return false;
+        }
+        let removed = self.ops.remove(index);
+        self.record(Action::Insert(index, Box::new(removed)));
+        true
+    }
+
+    pub(super) fn modify(&mut self, index: usize, next: ObjectState) -> bool {
+        let Some(old) = self.ops.get(index).and_then(EditOp::state) else {
+            return false;
+        };
+        if old == next {
+            return false;
+        }
+        self.ops[index].set_state(old, next);
+        self.record(Action::Modify(index, Box::new(old)));
+        true
+    }
+
+    pub(super) fn replace_text(&mut self, index: usize, next: EditOp) -> bool {
+        let Some(old @ EditOp::Text { .. }) = self.ops.get_mut(index) else {
+            return false;
+        };
+        if !matches!(next, EditOp::Text { .. }) || *old == next {
+            return false;
+        }
+        let previous = std::mem::replace(old, next);
+        self.record(Action::ReplaceText(index, Box::new(previous)));
+        true
+    }
+
+    fn apply(&mut self, action: Action) -> Action {
+        match action {
+            Action::Pop => Action::Push(Box::new(
+                self.ops.pop().expect("history references an operation"),
+            )),
+            Action::Push(op) => {
+                self.ops.push(*op);
+                Action::Pop
+            }
+            Action::Insert(index, op) => {
+                self.ops.insert(index, *op);
+                Action::Remove(index)
+            }
+            Action::Remove(index) => Action::Insert(index, Box::new(self.ops.remove(index))),
+            Action::ReplaceText(index, mut text) => {
+                std::mem::swap(&mut self.ops[index], &mut text);
+                Action::ReplaceText(index, text)
+            }
+            Action::Modify(index, mut state) => {
+                let op = &mut self.ops[index];
+                let current = op.state().expect("history references a drawing");
+                op.set_state(current, *state);
+                *state = current;
+                Action::Modify(index, state)
+            }
         }
     }
 
-    pub fn redo(&mut self) -> bool {
-        if let Some((op, rev)) = self.redo_stack.pop() {
-            self.ops.push(op);
-            self.op_revisions.push(rev);
-            true
-        } else {
-            false
+    pub(super) fn last_modified_object(&self) -> Option<usize> {
+        match self.history.last() {
+            Some((
+                Action::Modify(index, _) | Action::ReplaceText(index, _) | Action::Insert(index, _),
+                _,
+            )) => Some(*index),
+            _ => None,
         }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((action, rev)) = self.history.pop() else {
+            return false;
+        };
+        let inverse = self.apply(action);
+        self.redo_stack.push((inverse, rev));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((action, rev)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let inverse = self.apply(action);
+        self.history.push((inverse, rev));
+        true
     }
 
     pub fn reset(&mut self) {
         self.ops.clear();
-        self.op_revisions.clear();
+        self.history.clear();
         self.redo_stack.clear();
     }
 
@@ -413,6 +573,9 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
             | EditOp::Ellipse { .. }
             | EditOp::Arrow { .. }
             | EditOp::Freehand { .. }
+            | EditOp::Effect(_)
+            | EditOp::Erase(_)
+            | EditOp::Image { .. }
             | EditOp::Text { .. } => {}
         }
     }
@@ -449,19 +612,7 @@ pub fn default_edited_output_path(source: &Path, fallback_extension: Option<&str
 /// Returns a unique temporary file path in the same directory as `destination`
 /// so the final rename is atomic on the same filesystem.
 pub fn temporary_save_path(destination: &Path) -> Result<PathBuf, String> {
-    let file_name = destination
-        .file_name()
-        .ok_or_else(|| "Destination path does not contain a filename.".to_string())?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let id = NEXT_TEMP_SAVE_ID.fetch_add(1, Ordering::Relaxed);
-
-    let mut temp_name = OsString::from(".");
-    temp_name.push(file_name);
-    temp_name.push(format!(".mm-edit-tmp-{}-{id}", std::process::id()));
-    Ok(parent.join(temp_name))
+    crate::atomic_output::temporary_path(destination)
 }
 
 /// Atomically moves a completed temporary image file into `destination`.
@@ -473,11 +624,7 @@ pub fn commit_temporary_save(
     destination: &Path,
     allow_overwrite: bool,
 ) -> Result<(), String> {
-    if !allow_overwrite && fs::symlink_metadata(destination).is_ok() {
-        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
-    }
-    fs::rename(temp_path, destination)
-        .map_err(|error| format!("Could not move edited image into place: {error}"))
+    crate::atomic_output::commit(temp_path, destination, allow_overwrite)
 }
 
 #[cfg(test)]
@@ -638,6 +785,112 @@ mod tests {
         assert!(!doc.can_undo());
         assert!(!doc.can_redo());
         assert_eq!(doc.current_dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn delete_restores_order_and_earlier_history() {
+        let mut doc = EditDocument::new(800, 600);
+        let arrow = EditOp::Arrow {
+            start: CanvasPoint::new(5., 8.),
+            end: CanvasPoint::new(60., 40.),
+            color: EditColor::RED,
+            line_width: 4.,
+        };
+        doc.push(arrow.clone());
+        doc.push(EditOp::Rotate90Cw);
+        doc.push(arrow.clone());
+        let mut state = arrow.state().unwrap();
+        state.color = EditColor::BLUE;
+        assert!(doc.modify(2, state));
+        doc.mark_saved();
+        let saved = doc.ops().to_vec();
+        assert!(!doc.delete_object(1));
+        assert!(!doc.delete_object(3));
+        assert!(doc.delete_object(0));
+        assert_eq!(doc.ops(), &saved[1..]);
+        assert!(doc.undo());
+        assert_eq!(doc.ops(), saved);
+        assert!(!doc.is_dirty());
+        assert!(doc.undo());
+        assert_eq!(doc.ops()[2], arrow);
+        assert!(doc.redo() && doc.redo());
+        assert_eq!(doc.ops(), &saved[1..]);
+    }
+
+    #[test]
+    fn deleting_last_object_restores_original_but_remains_undoable() {
+        let mut doc = EditDocument::new(100, 100);
+        doc.push(EditOp::Text {
+            position: CanvasPoint::new(0., 0.),
+            color: EditColor::RED,
+            text: "Test".into(),
+            style: Default::default(),
+            font_size: 16.,
+        });
+        assert!(doc.delete_object(0));
+        assert!(!doc.has_edits() && !doc.is_dirty() && doc.can_undo());
+        assert!(doc.undo());
+        doc.mark_saved();
+        assert!(doc.redo() && doc.is_dirty());
+        assert!(doc.undo() && !doc.is_dirty());
+        doc.push(EditOp::Rotate90Cw);
+        assert!(!doc.can_redo());
+    }
+
+    #[test]
+    fn editing_text_and_style_is_one_reversible_revision() {
+        let mut doc = EditDocument::new(800, 600);
+        let original = EditOp::Text {
+            position: CanvasPoint::new(35., 80.),
+            color: EditColor::RED,
+            text: "Önce".into(),
+            style: Default::default(),
+            font_size: 24.,
+        };
+        doc.push(original.clone());
+        doc.push(EditOp::Rotate90Cw);
+        doc.mark_saved();
+        let mut edited = original.clone();
+        if let EditOp::Text {
+            text,
+            style,
+            font_size,
+            ..
+        } = &mut edited
+        {
+            *text = "İkinci\nsatır".into();
+            style.family = "Serif".into();
+            style.bold = false;
+            style.italic = true;
+            *font_size = 48.;
+        }
+        assert!(!doc.replace_text(0, original.clone()));
+        assert!(!doc.replace_text(1, edited.clone()));
+        assert!(!doc.replace_text(0, EditOp::Rotate90Cw));
+        assert!(!doc.is_dirty());
+        assert!(doc.replace_text(0, edited.clone()));
+        assert_eq!(doc.last_modified_object(), Some(0));
+        assert_eq!(doc.ops(), &[edited.clone(), EditOp::Rotate90Cw]);
+        assert!(doc.undo());
+        assert_eq!(doc.ops()[0], original);
+        assert!(!doc.is_dirty());
+        assert!(doc.redo());
+        assert_eq!(doc.ops()[0], edited);
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn asynchronous_save_marks_only_the_snapshot_revision() {
+        let mut doc = EditDocument::new(640, 480);
+        doc.push(EditOp::Rotate90Cw);
+        let snapshot = doc.current_revision();
+        doc.push(EditOp::Rotate90Cw);
+        doc.mark_revision_saved(snapshot);
+        assert!(doc.is_dirty());
+        assert!(doc.undo());
+        assert!(!doc.is_dirty());
+        assert!(doc.redo());
+        assert!(doc.is_dirty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Shared trim model, waveform extraction, and GStreamer export pipelines.
 
 mod export;
+mod join;
 mod model;
 mod video_export;
 mod view;

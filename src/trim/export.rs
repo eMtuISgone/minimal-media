@@ -16,8 +16,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -25,6 +25,7 @@ use super::model::{
     commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode, TrimRange,
 };
 use super::video_export::export_video_sync;
+use crate::atomic_output::TempFileGuard;
 
 pub(crate) const BUS_POLL_MS: u64 = 25;
 
@@ -287,10 +288,40 @@ impl ExportJob {
         Self::start_with_worker("mm-video-export", request, export_video_sync)
     }
 
+    pub(super) fn start_selection(
+        request: ExportRequest,
+        ranges: Vec<TrimRange>,
+        video: bool,
+    ) -> Result<Self, String> {
+        if ranges.len() == 1 {
+            return if video {
+                Self::start_video(request)
+            } else {
+                Self::start(request)
+            };
+        }
+        if ranges.is_empty() || request.mode != TrimMode::AccurateCut {
+            return Err("Multiple ranges require Accurate Cut.".into());
+        }
+        Self::start_with_worker(
+            "mm-join-export",
+            request,
+            move |request, cancel, progress| {
+                if video {
+                    super::video_export::export_video_ranges(request, cancel, progress, &ranges)
+                } else {
+                    export_audio_ranges(request, cancel, progress, &ranges)
+                }
+            },
+        )
+    }
+
     fn start_with_worker(
         thread_name: &str,
         request: ExportRequest,
-        runner: fn(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>,
+        runner: impl FnOnce(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>
+            + Send
+            + 'static,
     ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -352,32 +383,6 @@ impl Drop for PipelineGuard {
     }
 }
 
-/// Deletes the temporary output file automatically on error or cancellation.
-pub(crate) struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            if let Err(error) = fs::remove_file(&self.path) {
-                warn!(path = %self.path.display(), %error, "Could not remove temporary export file");
-            }
-        }
-    }
-}
-
 struct PendingAudioPad {
     pad: gst::Pad,
     probe_id: gst::PadProbeId,
@@ -389,6 +394,15 @@ pub fn export_audio_sync(
     request: &ExportRequest,
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
+) -> Result<PathBuf, String> {
+    export_audio_ranges(request, cancel, progress_bits, &[])
+}
+
+pub(super) fn export_audio_ranges(
+    request: &ExportRequest,
+    cancel: &AtomicBool,
+    progress_bits: &AtomicU64,
+    ranges: &[super::model::TrimRange],
 ) -> Result<PathBuf, String> {
     validate_export_extension(&request.source, &request.destination)?;
     if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
@@ -418,7 +432,7 @@ pub fn export_audio_sync(
     };
 
     let temp_path = temporary_export_path(&request.destination)?;
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
 
     info!(
         source = %request.source.display(),
@@ -431,6 +445,7 @@ pub fn export_audio_sync(
 
     run_export_pipeline(
         request,
+        ranges,
         &temp_path,
         stages,
         output_caps,
@@ -438,6 +453,9 @@ pub fn export_audio_sync(
         progress_bits,
     )?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Export cancelled.".into());
+    }
     commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
@@ -451,6 +469,7 @@ pub fn export_audio_sync(
 
 fn run_export_pipeline(
     request: &ExportRequest,
+    ranges: &[super::model::TrimRange],
     temp_path: &Path,
     stages: &[&[&'static str]],
     output_caps: Option<&str>,
@@ -467,9 +486,9 @@ fn run_export_pipeline(
                 .property("uri", uri.as_str())
                 .build()
                 .map_err(|error| format!("Could not create uridecodebin: {error}"))?;
-            pipeline
-                .add(&uridecodebin)
-                .map_err(|error| format!("Could not add uridecodebin to export pipeline: {error}"))?;
+            pipeline.add(&uridecodebin).map_err(|error| {
+                format!("Could not add uridecodebin to export pipeline: {error}")
+            })?;
             uridecodebin
         }
         TrimMode::FastCut => {
@@ -501,12 +520,14 @@ fn run_export_pipeline(
             .map_err(|error| format!("Could not create audioresample: {error}"))?;
         tail_elements.push(convert);
         tail_elements.push(resample);
+        if !ranges.is_empty() {
+            tail_elements.push(super::join::stage(ranges, true)?);
+        }
     }
 
     for stage in stages {
-        let factory = resolve_factory(stage).ok_or_else(|| {
-            format!("Missing GStreamer plugin element: {}.", stage.join(" or "))
-        })?;
+        let factory = resolve_factory(stage)
+            .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
         let element = gst::ElementFactory::make(factory)
             .build()
             .map_err(|error| format!("Could not create {factory}: {error}"))?;
@@ -568,10 +589,11 @@ fn run_export_pipeline(
         }
 
         let blocked_flag = Arc::clone(&pad_blocked_for_cb);
-        let probe_id = src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
-            blocked_flag.store(true, Ordering::Release);
-            gst::PadProbeReturn::Ok
-        });
+        let probe_id =
+            src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
+                blocked_flag.store(true, Ordering::Release);
+                gst::PadProbeReturn::Ok
+            });
 
         if let Some(probe_id) = probe_id {
             if let Ok(mut slot) = pending_for_cb.lock() {
@@ -660,6 +682,7 @@ fn run_export_pipeline(
                         &sink_pad,
                         request.range,
                         !request.range.is_full_duration(),
+                        !ranges.is_empty(),
                         Arc::clone(&probe_progress),
                     );
 
@@ -683,10 +706,8 @@ fn run_export_pipeline(
                             gst::ClockTime::from_nseconds(request.range.end_ns()),
                         );
                         if !pad.send_event(seek_event) {
-                            return Err(
-                                "Could not seek source audio to the selected trim range."
-                                    .to_string(),
-                            );
+                            return Err("Could not seek source audio to the selected trim range."
+                                .to_string());
                         }
                     }
 
@@ -723,8 +744,13 @@ pub(crate) fn install_trim_range_probe(
     pad: &gst::Pad,
     range: TrimRange,
     filter_pre_seek: bool,
+    joining: bool,
     probe_progress: Arc<AtomicU64>,
 ) {
+    // A decoded PTS can include a container offset (e.g. reordered H.264).
+    // For joins, only gate preroll here. Join maps PTS through the segment
+    // before checking the kept intervals on the source timeline.
+    let filter_bounds = filter_pre_seek && !joining;
     let flush_completed = AtomicBool::new(!filter_pre_seek);
     let segment_seen = AtomicBool::new(!filter_pre_seek);
     let accumulated_ns = AtomicU64::new(0);
@@ -765,7 +791,7 @@ pub(crate) fn install_trim_range_probe(
                 if !segment_seen.load(Ordering::Acquire) {
                     return gst::PadProbeReturn::Drop;
                 }
-                if filter_pre_seek && is_buffer_out_of_range(buffer, start_ns, end_ns) {
+                if filter_bounds && is_buffer_out_of_range(buffer, start_ns, end_ns) {
                     return gst::PadProbeReturn::Drop;
                 }
                 record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
@@ -778,7 +804,7 @@ pub(crate) fn install_trim_range_probe(
                 let mut any_kept = false;
                 for buffer in list.iter() {
                     saw_any = true;
-                    if !filter_pre_seek || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
+                    if !filter_bounds || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
                         any_kept = true;
                         record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
                     }
@@ -889,8 +915,8 @@ mod tests {
         ModeSpec,
     };
     use crate::trim::{TrimMode, TrimRange};
-    use gstreamer as gst;
     use gst::prelude::*;
+    use gstreamer as gst;
     use gtk::gio::prelude::FileExt;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1080,6 +1106,53 @@ mod tests {
     }
 
     #[test]
+    fn joins_only_kept_wav_samples_when_plugins_exist() {
+        if gst::init().is_err() {
+            return;
+        }
+        let dir = TestDir::new();
+        let source = dir.path().join("ramp.wav");
+        if !probe_audio_export_capabilities(&source)
+            .accurate_cut
+            .supported
+        {
+            return;
+        }
+        let samples: Vec<i16> = (0..16000).collect();
+        write_test_wav(&source, 8000, &samples);
+        let mut selection = crate::trim::model::Selection::default();
+        selection.reset(Some(2_000_000_000));
+        selection.set_boundary(true, 125_000_000);
+        selection.set_boundary(false, 625_000_000);
+        selection.add();
+        selection.set_boundary(true, 1_375_000_000);
+        selection.set_boundary(false, 1_875_000_000);
+        let destination = dir.path().join("joined.wav");
+        let request = ExportRequest {
+            source,
+            destination: destination.clone(),
+            range: selection.bounds().unwrap(),
+            mode: TrimMode::AccurateCut,
+            allow_overwrite: false,
+        };
+        super::export_audio_ranges(
+            &request,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+            &selection.ranges,
+        )
+        .unwrap();
+        let bytes = fs::read(destination).unwrap();
+        let idx = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+        let len = u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap()) as usize;
+        assert_eq!(len, 16000);
+        let (samples, remainder) = bytes[idx + 4..idx + 4 + len].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let pcm = samples.iter().copied().map(i16::from_le_bytes);
+        assert!(pcm.eq((1000..5000).chain(11000..15000)));
+    }
+
+    #[test]
     fn exports_trimmed_wav_in_accurate_and_fast_modes_when_plugins_exist() {
         if gst::init().is_err() {
             return;
@@ -1152,14 +1225,8 @@ mod tests {
         let source = dir.path().join("tagged.flac");
 
         // Build a valid 1x1 PNG in memory via GdkPixbuf (works headless).
-        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(
-            gtk::gdk_pixbuf::Colorspace::Rgb,
-            false,
-            8,
-            1,
-            1,
-        )
-        .expect("create 1x1 pixbuf");
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 1, 1)
+            .expect("create 1x1 pixbuf");
         let cover_png = pixbuf
             .save_to_bufferv("png", &[])
             .expect("encode 1x1 cover png");
@@ -1253,8 +1320,8 @@ mod tests {
         )
         .expect("flac trim export succeeds");
 
-        let (out_tags, out_duration) = inspect_audio_file_tags_and_duration(&destination)
-            .expect("inspect exported flac");
+        let (out_tags, out_duration) =
+            inspect_audio_file_tags_and_duration(&destination).expect("inspect exported flac");
         assert_eq!(
             out_tags
                 .get::<gst::tags::Title>()

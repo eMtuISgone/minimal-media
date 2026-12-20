@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{info, warn};
 
@@ -84,7 +84,8 @@ impl PlaybackSession {
     ) -> Result<Self, String> {
         initialize_gstreamer()?;
         if kind == MediaKind::Video {
-            log_available_va_decoders();
+            static LOG_DECODERS: std::sync::Once = std::sync::Once::new();
+            LOG_DECODERS.call_once(log_available_va_decoders);
         }
 
         let playbin_name = selected_playbin_name()?;
@@ -130,7 +131,10 @@ impl PlaybackSession {
         )?;
 
         if kind == MediaKind::Video {
+            // The GTK paintable owns the frame it displays. We never read
+            // GstBaseSink's additional last-sample reference.
             let video_sink = gst::ElementFactory::make("gtk4paintablesink")
+                .property("enable-last-sample", false)
                 .build()
                 .map_err(|error| {
                     format!(
@@ -363,10 +367,7 @@ impl PlaybackSession {
                 .map_err(|error| format!("Could not seek playback: {error}"))?;
         } else {
             self.pipeline
-                .seek_simple(
-                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                    position,
-                )
+                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
                 .map_err(|error| format!("Could not seek playback: {error}"))?;
         }
         self.finished.set(false);
@@ -419,13 +420,81 @@ impl PlaybackSession {
 
     /// Sets the output volume in the `0.0..=1.0` linear range.
     pub fn set_volume(&self, volume: f64) {
-        self.pipeline
-            .set_property("volume", volume.clamp(0.0, 1.0));
+        self.pipeline.set_property("volume", volume.clamp(0.0, 1.0));
     }
 
     /// Sets whether audio output is muted.
     pub fn set_muted(&self, muted: bool) {
         self.pipeline.set_property("mute", muted);
+    }
+
+    /// Read only the selected tracks from the existing playbin. The optional
+    /// playbin3 backend does not expose the legacy track actions.
+    pub(super) fn append_stream_details(&self, rows: &mut Vec<(&'static str, String)>) {
+        for kind in ["video", "audio"] {
+            let count = format!("n-{kind}");
+            if self.pipeline.find_property(&count).is_none()
+                || self.pipeline.property::<i32>(&count) <= 0
+            {
+                continue;
+            }
+            let index = self
+                .pipeline
+                .property::<i32>(&format!("current-{kind}"))
+                .max(0);
+            let tags = self
+                .pipeline
+                .emit_by_name::<Option<gst::TagList>>(&format!("get-{kind}-tags"), &[&index]);
+            if let Some(tags) = tags {
+                if kind == "video" {
+                    if let Some(codec) = tags.get::<gst::tags::VideoCodec>() {
+                        rows.push(("Video codec", codec.get().to_owned()));
+                    }
+                } else if let Some(codec) = tags.get::<gst::tags::AudioCodec>() {
+                    rows.push(("Audio codec", codec.get().to_owned()));
+                }
+                let rate = tags
+                    .get::<gst::tags::Bitrate>()
+                    .map(|t| t.get())
+                    .or_else(|| tags.get::<gst::tags::NominalBitrate>().map(|t| t.get()));
+                if let Some(rate) = rate.filter(|r| *r > 0) {
+                    let label = if kind == "video" {
+                        "Video bitrate"
+                    } else {
+                        "Audio bitrate"
+                    };
+                    rows.push((label, format!("{:.0} kb/s", rate as f64 / 1000.0)));
+                }
+            }
+
+            let pad = self
+                .pipeline
+                .emit_by_name::<Option<gst::Pad>>(&format!("get-{kind}-pad"), &[&index]);
+            let Some(caps) = pad.and_then(|p| p.current_caps()) else {
+                continue;
+            };
+            let Some(s) = caps.structure(0) else { continue };
+            if kind == "video" {
+                if let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) {
+                    rows.push(("Resolution", format!("{w} × {h}")));
+                }
+                if let Ok(fps) = s.get::<gst::Fraction>("framerate") {
+                    if fps.numer() > 0 && fps.denom() > 0 {
+                        rows.push((
+                            "Frame rate",
+                            format!("{:.2} fps", fps.numer() as f64 / fps.denom() as f64),
+                        ));
+                    }
+                }
+            } else {
+                if let Ok(rate) = s.get::<i32>("rate") {
+                    rows.push(("Sample rate", format!("{rate} Hz")));
+                }
+                if let Ok(channels) = s.get::<i32>("channels") {
+                    rows.push(("Channels", channels.to_string()));
+                }
+            }
+        }
     }
 
     /// Lists available audio tracks in the current stream.
@@ -606,13 +675,11 @@ fn validate_segment_bounds(start: gst::ClockTime, end: gst::ClockTime) -> Result
 
 /// Checks whether `path` has a supported external subtitle extension.
 pub fn is_subtitle_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| {
-            SUBTITLE_EXTENSIONS
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        SUBTITLE_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+    })
 }
 
 /// Looks for a sidecar subtitle in the same folder matching `media_path`'s
@@ -629,22 +696,20 @@ pub fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
     }
 
     let prefix = format!("{stem}.");
-    let mut suffixed_matches: Vec<PathBuf> = std::fs::read_dir(parent)
+    // Only stat plausible subtitles. Keep the first match in lexical
+    // order without collecting or sorting the directory.
+    std::fs::read_dir(parent)
         .ok()?
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|candidate| {
-            candidate.is_file()
-                && is_subtitle_file(candidate)
-                && candidate
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.starts_with(&prefix))
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if !name.to_str()?.starts_with(&prefix) || !is_subtitle_file(Path::new(&name)) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_file().then_some(path)
         })
-        .collect();
-
-    suffixed_matches.sort();
-    suffixed_matches.into_iter().next()
+        .min()
 }
 
 fn format_track_label(
@@ -989,6 +1054,12 @@ mod tests {
         let lang_srt = dir.join("film.tr.srt");
         fs::write(&lang_srt, b"1\n00:00:01,000 --> 00:00:02,000\nMerhaba\n").unwrap();
         assert_eq!(find_sidecar_subtitle(&video), Some(lang_srt));
+
+        fs::create_dir(dir.join("film.aa.srt")).unwrap();
+        fs::write(dir.join("film.en.txt"), b"ignore").unwrap();
+        let english = dir.join("film.en.srt");
+        fs::write(&english, b"subtitle").unwrap();
+        assert_eq!(find_sidecar_subtitle(&video), Some(english));
 
         let exact_ass = dir.join("film.ass");
         fs::write(&exact_ass, b"[Script Info]").unwrap();

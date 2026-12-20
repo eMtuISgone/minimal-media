@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
-use gtk::{DrawingArea, Entry, GestureDrag, MenuButton, Orientation, Popover};
+use gtk::{DrawingArea, Entry, GestureDrag, Orientation, ToggleButton};
 
 use crate::image::edit_model::EditColor;
 
@@ -19,8 +19,8 @@ const HUE_PAD_X: f64 = 4.0;
 type ColorSelectedCallback = Box<dyn Fn(EditColor)>;
 
 struct ColorPickerInner {
-    trigger: MenuButton,
-    popover: Popover,
+    trigger: ToggleButton,
+
     trigger_swatch: DrawingArea,
     sv_area: DrawingArea,
     hue_area: DrawingArea,
@@ -41,12 +41,12 @@ pub(super) struct ColorPicker {
 }
 
 impl ColorPicker {
-    pub(super) fn new(initial: EditColor) -> Self {
+    pub(super) fn new(initial: EditColor, swatches: &gtk::Box) -> Self {
         let (h, s, v) = initial.to_hsv();
 
         let trigger_swatch = DrawingArea::builder()
-            .content_width(44)
-            .content_height(18)
+            .content_width(20)
+            .content_height(20)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .build();
@@ -74,22 +74,22 @@ impl ColorPicker {
         hex_entry.set_max_length(7);
         hex_entry.set_placeholder_text(Some("#RRGGBB"));
 
+        container.append(swatches);
         container.append(&sv_area);
         container.append(&hue_area);
         container.append(&hex_entry);
 
-        let popover = Popover::builder().child(&container).build();
-        let trigger = MenuButton::builder()
-            .tooltip_text("Custom color")
-            .popover(&popover)
-            .halign(gtk::Align::Center)
+        container.add_css_class("edit-color-popup");
+        let trigger = ToggleButton::builder()
+            .tooltip_text("Color · Swatches, spectrum and HEX")
             .build();
+        crate::app::attach_panel(&trigger, false, move |_| container.clone().upcast());
         trigger.add_css_class("edit-color-trigger");
         trigger.set_child(Some(&trigger_swatch));
 
         let inner = Rc::new(ColorPickerInner {
             trigger,
-            popover,
+
             trigger_swatch,
             sv_area,
             hue_area,
@@ -109,16 +109,24 @@ impl ColorPicker {
         Self { inner }
     }
 
-    pub(super) fn widget(&self) -> &MenuButton {
+    pub(super) fn widget(&self) -> &ToggleButton {
         &self.inner.trigger
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.inner.popover.is_visible()
+        self.inner.trigger.is_active()
     }
 
     pub(super) fn close(&self) {
-        self.inner.popover.popdown();
+        self.inner.trigger.set_active(false);
+    }
+
+    pub(super) fn on_closed(&self, callback: impl Fn() + 'static) {
+        self.inner.trigger.connect_toggled(move |t| {
+            if !t.is_active() {
+                callback()
+            }
+        });
     }
 
     pub(super) fn set_on_changed(&self, callback: impl Fn(EditColor) + 'static) {
@@ -379,12 +387,16 @@ fn draw_hue_bar(cr: &Context, w: f64, h: f64, hue: f64) {
 
 fn draw_color_fill(cr: &Context, color: EditColor, w: f64, h: f64) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
-    cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.fill();
-
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
-    cr.set_line_width(1.0);
-    cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+    cr.arc(
+        w / 2.,
+        h / 2.,
+        w.min(h) / 2. - 1.,
+        0.,
+        std::f64::consts::TAU,
+    );
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1., 1., 1., 0.5);
+    cr.set_line_width(1.);
     let _ = cr.stroke();
 }
 

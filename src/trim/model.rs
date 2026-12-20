@@ -1,14 +1,10 @@
 //! Shared trim range model and safe output-path helpers for audio and video.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Minimum allowed span between start and end markers (100 ms).
 pub const MIN_SELECTION_NS: u64 = 100_000_000;
-
-static NEXT_TEMP_EXPORT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Export strategy for trimming media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +97,154 @@ impl TrimRange {
     }
 }
 
+/// Chronological, non-overlapping kept intervals. Empty only before discovery.
+#[derive(Default)]
+pub(super) struct Selection {
+    pub ranges: Vec<TrimRange>,
+    pub active: usize,
+}
+
+impl Selection {
+    pub fn reset(&mut self, duration: Option<u64>) {
+        self.ranges = duration.and_then(TrimRange::new).into_iter().collect();
+        self.active = 0;
+    }
+
+    pub fn current(&self) -> Option<TrimRange> {
+        self.ranges.get(self.active).copied()
+    }
+
+    pub fn total(&self) -> u64 {
+        self.ranges
+            .iter()
+            .map(TrimRange::selected_duration_ns)
+            .sum()
+    }
+
+    pub fn bounds(&self) -> Option<TrimRange> {
+        Some(TrimRange {
+            end_ns: self.ranges.last()?.end_ns,
+            ..*self.ranges.first()?
+        })
+    }
+
+    fn gaps(&self) -> impl Iterator<Item = TrimRange> + '_ {
+        let duration_ns = self.current().map_or(0, |r| r.duration_ns);
+        let mut start_ns = 0;
+        self.ranges
+            .iter()
+            .map(|r| (r.start_ns, r.end_ns))
+            .chain(std::iter::once((duration_ns, duration_ns)))
+            .filter_map(move |(end_ns, next)| {
+                let gap = TrimRange {
+                    duration_ns,
+                    start_ns,
+                    end_ns,
+                };
+                start_ns = next;
+                (gap.start_ns < gap.end_ns).then_some(gap)
+            })
+    }
+
+    pub fn next_gap(&self) -> Option<TrimRange> {
+        let end = self.current()?.end_ns;
+        self.gaps()
+            .filter(|r| r.selected_duration_ns() >= MIN_SELECTION_NS)
+            .min_by_key(|r| (r.start_ns < end, r.start_ns))
+    }
+
+    pub fn add(&mut self) {
+        if let Some(mut gap) = self.next_gap() {
+            let space = gap.selected_duration_ns() / 3;
+            if space >= MIN_SELECTION_NS {
+                if self.current().is_some_and(|r| gap.start_ns >= r.end_ns) {
+                    gap.start_ns += space;
+                } else {
+                    gap.end_ns -= space;
+                }
+            }
+            self.active = self.ranges.partition_point(|r| r.end_ns <= gap.start_ns);
+            self.ranges.insert(self.active, gap);
+        }
+    }
+
+    pub fn remove(&mut self) {
+        if self.ranges.len() > 1 {
+            self.ranges.remove(self.active);
+            self.active = self.active.min(self.ranges.len() - 1);
+        }
+    }
+
+    pub fn invert(&mut self) {
+        // Preserve exact complements, even a short remainder at a file edge.
+        let gaps: Vec<_> = self.gaps().collect();
+        if !gaps.is_empty() {
+            self.ranges = gaps;
+            self.active = 0;
+        }
+    }
+
+    pub fn set_boundary(&mut self, start: bool, position: u64) -> Option<u64> {
+        let i = self.active;
+        let r = self.current()?;
+        let span = MIN_SELECTION_NS.min(r.selected_duration_ns());
+        let left = if i == 0 { 0 } else { self.ranges[i - 1].end_ns };
+        let right = self.ranges.get(i + 1).map_or(r.duration_ns, |n| n.start_ns);
+        let current = &mut self.ranges[i];
+        if start {
+            current.start_ns = position.clamp(left, r.end_ns - span);
+            Some(current.start_ns)
+        } else {
+            current.end_ns = position.clamp(r.start_ns + span, right);
+            Some(current.end_ns)
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    const S: u64 = 1_000_000_000;
+    #[test]
+    fn selections_clamp_to_neighbors_and_invert_exactly() {
+        let mut s = Selection::default();
+        s.reset(Some(10 * S));
+        s.set_boundary(true, S);
+        s.set_boundary(false, 3 * S);
+        s.add();
+        assert_eq!(s.active, 1);
+        assert_eq!(s.set_boundary(true, 0), Some(3 * S));
+        s.set_boundary(true, 5 * S);
+        s.set_boundary(false, 9 * S);
+        s.active = 0;
+        assert_eq!(s.set_boundary(false, 10 * S), Some(5 * S));
+        s.set_boundary(false, 3 * S);
+        assert_eq!(s.total(), 6 * S);
+        let before = s.ranges.clone();
+        s.invert();
+        assert_eq!(s.total(), 4 * S);
+        assert_eq!(s.ranges.len(), 3);
+        s.invert();
+        assert_eq!(s.ranges, before);
+        s.remove();
+        assert_eq!(s.current().unwrap().start_ns(), 5 * S);
+    }
+    #[test]
+    fn short_edges_and_full_selection_are_safe() {
+        let mut s = Selection::default();
+        s.reset(Some(S));
+        s.invert();
+        assert_eq!(s.total(), S);
+        s.set_boundary(true, 5_000_000);
+        s.invert();
+        assert_eq!(s.total(), 5_000_000);
+        s.set_boundary(false, 0);
+        assert_eq!(s.total(), 5_000_000);
+        s.invert();
+        assert_eq!(s.total(), 995_000_000);
+    }
+}
+
 /// Builds the default non-destructive export path (`original_trimmed.ext`) in
 /// the same directory as `source`.
 pub fn default_output_path(source: &Path) -> PathBuf {
@@ -140,19 +284,7 @@ pub fn validate_export_extension(source: &Path, destination: &Path) -> Result<()
 /// Returns a unique temporary file path in the same directory as `destination`
 /// so the final rename is atomic on the same filesystem.
 pub fn temporary_export_path(destination: &Path) -> Result<PathBuf, String> {
-    let file_name = destination
-        .file_name()
-        .ok_or_else(|| "Destination path does not contain a filename.".to_string())?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let id = NEXT_TEMP_EXPORT_ID.fetch_add(1, Ordering::Relaxed);
-
-    let mut temp_name = OsString::from(".");
-    temp_name.push(file_name);
-    temp_name.push(format!(".mm-tmp-{}-{id}", std::process::id()));
-    Ok(parent.join(temp_name))
+    crate::atomic_output::temporary_path(destination)
 }
 
 /// Atomically moves a completed temporary export into `destination`.
@@ -164,11 +296,7 @@ pub fn commit_temporary_export(
     destination: &Path,
     allow_overwrite: bool,
 ) -> Result<(), String> {
-    if !allow_overwrite && fs::symlink_metadata(destination).is_ok() {
-        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
-    }
-    fs::rename(temp_path, destination)
-        .map_err(|error| format!("Could not move trimmed file into place: {error}"))
+    crate::atomic_output::commit(temp_path, destination, allow_overwrite)
 }
 
 /// Formats a nanosecond timestamp as `m:ss.d` (or `h:mm:ss.d` for >= 1 hour).
@@ -344,7 +472,10 @@ mod tests {
         let error = commit_temporary_export(&temp, &destination, false)
             .expect_err("must refuse unconfirmed overwrite");
         assert!(error.contains("already exists"));
-        assert_eq!(fs::read(&destination).expect("original intact"), b"original");
+        assert_eq!(
+            fs::read(&destination).expect("original intact"),
+            b"original"
+        );
 
         commit_temporary_export(&temp, &destination, true).expect("confirmed overwrite succeeds");
         assert_eq!(fs::read(&destination).expect("overwritten"), b"replacement");

@@ -84,22 +84,37 @@ Notes:
 ## 4. Code map
 
 ```text
+src/memory.rs                         Linux/glibc process allocator tuning before GTK startup
+src/atomic_output.rs                  shared temporary output, sync and no-overwrite publication
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController
+src/app/icons.rs                      Shared editor, tracks and trim glyphs
+src/app/privacy.rs                    EXIF tag action and EXIF confirmation (image-edit)
+src/image/privacy/                    Bounded EXIF inspection, TIFF rewrite and lossless copy
+src/app/info.rs                       On-demand media information overlay and shortcut
 src/library.rs                        MediaKind, MediaItem, MediaLibrary: scan, natural sort, looping navigation, removal
 src/image/mod.rs                      image module exports (`ImageViewer`, feature-gated editor modules)
 src/image/viewer.rs                   ImageViewer: coalescing decode worker, SVG scaling, cache, zoom/pan/rotate, clipboard copy
+src/image/viewer/decode.rs            Preview and full-resolution decoding, EXIF orientation
+src/image/pixels.rs                   Shared Cairo, clipboard and encoder pixel conversions
 src/image/edit_model.rs               EditOp, EditDocument (revision-tracked Undo/Redo/Reset/Save), CropRect, EditColor (RGB/HSL/HSV/HEX)
-src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler, GdkPixbuf atomic saver
-src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, undo/redo/reset lifecycle
+src/image/edit_model/object.rs        Compact annotation geometry and style for object history
+src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler
+src/image/edit_render/eraser.rs        Restore original pixels through round or square strokes
+src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
+src/image/edit_view/mod.rs            ImageEditor widget, top bar, tool options, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
-src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
+src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker panel
+src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
-src/image/edit_view/widgets.rs        Compact steppers, toggle helpers, Cairo vector icons
+src/image/edit_view/insert.rs         Asynchronous image insertion with a bounded shared Cairo surface
+src/image/edit_view/text.rs           Lazy text sidebar and live preview with font family, size, bold and italic
+src/image/edit_view/size_control.rs   Contextual size panels, slider, numeric input and presets
+src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
 src/playback/mod.rs                   playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
 src/playback/session.rs               PlaybackSession: playbin pipeline, flags, bus watch, seek/segment, audio & subtitle tracks
-src/playback/view.rs                  PlayerView: stack, video picture, audio card, scrub-pause seek bar, scroll/cubic volume (70% default), tracks popover
+src/playback/view.rs                  PlayerView: stack, video picture, audio card, scrub-pause seek bar, scroll/cubic volume (70% default), tracks panel
 src/trim/mod.rs                       trim module exports (`TrimPanel`, range model, waveform, audio & video export)
 src/trim/model.rs                     TrimRange, TrimMode, output/temp path helpers, extension guard, atomic commit
 src/trim/waveform.rs                  Streaming GStreamer appsink waveform extractor with bounded PeakReducer
@@ -135,41 +150,75 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   case-insensitive, deterministic tie-break).
 - Symlink entries and subdirectories are skipped; an explicitly opened symlink
   canonicalizes to its target before scanning.
-- `AppController::open_path` enables looping directory navigation by default
+- `AppController::open_path` runs the initial scan on the GIO worker pool.
+  A new open or window close cancels the previous request. Only the latest
+  result can update GTK. Successful opens enable looping navigation by default
   (`library.set_looping(true)`). `remove_path_and_select_neighbor` updates the
   in-memory list after moving a file to trash.
+- During rapid navigation, skip prefetch and defer intermediate playback
+  by 160 ms. Cancel pending starts on reselection, close and teardown.
 
 ### Image viewer & editor (`src/image/`)
 
 - `viewer.rs`: One named worker thread (`image-decode-worker`) with a
   coalescing `WorkerQueue` (1 foreground slot + 1 prefetch slot). Raster images
-  decode via `Pixbuf::from_file` + EXIF orientation and scale down to
-  `2560×1440` with `InterpType::Bilinear` (intentional maintainer preference
-  for crisp landscape fit scaling); full resolution loads at `1.05x` zoom. SVGs
+  use EXIF orientation and bilinear scaling to fit `2560×1440`. JPEG previews
+  at 12 MP and above request a reduced decode first to limit peak memory.
+  Full resolution loads at `1.05x` zoom and in the editor. SVGs
   rasterize via `Pixbuf::from_file_at_scale` up to preview bounds. Cache holds
-  up to 3 preview surfaces; `invalidate_cache` drops overwritten/trashed paths.
+  up to 3 preview surfaces within a 32 MiB pixel budget. Reserve space before
+  prefetching during image navigation. Release the current image and previews
+  before playback. `invalidate_cache` drops overwritten/trashed paths.
   `copy_to_clipboard` converts the Cairo `ARgb32` surface (applying any active
   viewer rotation) to an un-premultiplied `gdk::MemoryTexture`.
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):
   - Revision-tracked non-destructive `EditDocument` (`Rotate90Cw`, `Crop`,
-    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`) over the untouched original
-    `ImageSurface`. Drawing ops apply incrementally in place via
-    `apply_operation_in_place`; `Flip H`, `Flip V`, and `Resize` were
+    `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`, `Image`, `Erase`) over the untouched original
+    `ImageSurface`. Push and redo apply one operation to the rendered surface.
+    Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line
-    support.
-  - Compact single top bar (hides the main `HeaderBar` while editing):
-    `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
-    Pan | Crop | Draw` on the right.
-  - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`), 2×3 quick palette, 2D HSV + HEX
-    `ColorPicker` popover, and `Stroke` / `Font` steppers. Tool toggles are
-    ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
-    unselects it.
+    support. Use the same font settings in rendering and hit testing. Text
+    clicks and idle double-clicks reopen annotations. Reuse the text sidebar
+    and record one undo step per accepted change. Show an empty frame on
+    placement and keep it out of history and exports.
+  - Filter fonts on each keystroke. Enter in the search field chooses the
+    first result and returns focus to the current draft.
+  - Read clipboard images on Ctrl+V only. File and clipboard insertion share
+    cancellation and placement. Retain at most 2048 pixels per edge. Keep one
+    shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
+  - The editor replaces the viewer header. Group Done, Save and history on
+    the left, tools and color in the center, and rotate, privacy and fullscreen
+    on the right. Keep Crop and drawing toggles independent. Clicking the
+    active tool again returns to pan. Use one optional row for brush styles,
+    size, quick colors or eraser settings. Keep the HSV and HEX picker and
+    presets accessible for recoloring while idle. Build size panels lazily.
+  - With no tool selected, left-drag moves a session annotation or pans on
+    empty space. Left-drag on a visible handle resizes the selection.
+    Right-drag resizes from the nearest corner or arrow endpoint.
+    Keep selection handles out of exported pixels. Store one inverse per drag
+    and reuse the rendered surface for object changes. Esc clears selection first.
+  - Arrow stays active for repeated strokes. Use the same arrowhead
+    geometry for painting and hit testing. The insert icon has no dropdown.
+  - Preserve round, highlighter and dashed pen styles during object edits.
+    Group Blur and Pixelate under Freehand. Show a zoom-aware diameter ring.
+    Pens and shapes start at 10 px with independent settings. Effects share a separate
+    width and keep independent strengths.
+    Sample earlier edits on a canvas-aligned grid. Keep only the path and
+    settings in history. Replay filters before subsequent crops.
+  - Eraser starts at 96 px and replaces the palette with shape, width and opacity controls. Share
+    original pixels across strokes. Restore them once per stroke in the
+    coordinate system in which the user erased, including after crops.
   - Save probes `Pixbuf::formats()` (`is_writable()`) at runtime, defaults to
     `original_edited.ext` (`.png` fallback for read-only formats like WebP),
     `fsync`s a sibling temp file, and atomically renames after overwrite
-    confirmation.
+    confirmation. Prepare one output buffer in strips on the GTK thread.
+    Encode and publish on a worker, marking only the captured revision saved.
+    Insert the saved image into the active folder in natural order.
+
+- The right-hand tag reviews JPEG, PNG and WebP EXIF only on demand.
+  Keep the source intact, require confirmation and publish a new copy without
+  re-encoding. Explicitly disclose that other metadata can remain.
 
 ### Playback (`src/playback/`)
 
@@ -182,7 +231,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`); `text` is enabled only when a sidecar
   subtitle is auto-loaded or the user selects a subtitle track.
 - Subtitles: sidecar auto-discovery (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`,
-  `.smi`), embedded/external selection via `Tracks` popover, and non-blocking
+  `.smi`), embedded/external selection via the `Tracks` panel, and non-blocking
   external subtitle restore on `MessageView::AsyncDone`.
 - Seeking uses `FLUSH | ACCURATE`. The seek bar uses `EventControllerLegacy`
   in Capture phase for scrub-pause. Volume uses a cubic curve (`v³`), defaults
@@ -194,7 +243,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 
 ### Trim (`src/trim/`)
 
-- `model.rs`: `TrimRange`, `TrimMode`, `default_output_path`
+- `model.rs`: ordered non-overlapping kept ranges, exact gap inversion, `TrimRange`, `TrimMode`, `default_output_path`
   (`original_trimmed.ext`), extension guard, sibling temp path, atomic commit.
 - `waveform.rs`: Audio-only short-lived `uridecodebin -> audioconvert ->
   audioresample -> appsink` (`sync=false`, 4 kHz mono `S16LE`) with
@@ -206,6 +255,10 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - `video_export.rs`: `VIDEO_EXPORT_TABLE` (`mp4`, `mkv`, `mov`, `avi`) with
   Accurate Cut for A/V and silent clips. Video Fast Cut is intentionally
   disabled (unreliable GStreamer remuxing).
+- `join.rs`: multi-range Accurate Cut maps decoded timestamps to stream time
+  and removes gaps before encoding. Clip PCM on sample boundaries. Single
+  ranges keep the existing fast/accurate paths. Advance queued preview
+  ranges only on SegmentDone, clearing them on user interruption.
 - `view.rs`: Collapsible `TrimPanel` with Cairo waveform (audio) or compact
   timeline (video), left-click Start / right-click End handles with live
   throttled scrubbing (100 ms + final seek on release), playhead sync,
@@ -215,7 +268,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 ### App shell (`src/app.rs`)
 
 - `NON_UNIQUE | HANDLES_OPEN`: each launch is its own process/window.
-- Compact `#1e2129` header bar with Cairo vector icons (`Open`, `Previous`,
+- Compact `#201f29` header bar with Cairo vector icons (`Open`, `Previous`,
   `Next`, `Zoom Out`, `Zoom In`, `Fit`, `Rotate`), ellipsized `filename (i/n)`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.
@@ -225,6 +278,15 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
   Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 2.5 s of
   pointer inactivity (disabled while `ImageEditor` is open).
+- `I` or the circled `i` button toggles an in-window overlay below the button.
+  Keep it visible across focus changes. Dismiss on outside clicks within the
+  app. Use one selectable label for all fields and route Ctrl+A/C to it. Reuse
+  viewer dimensions and current playback streams. Never decode or start
+  GStreamer just to show file information.
+- Middle-click on either image canvas resets zoom and pan only. Editor Delete
+  removes only the selection and never falls through to file deletion. Restore
+  the original operation index on undo, even when the canvas is now empty.
+- Mouse Back/Forward (GDK buttons 8/9 on Linux) share the toolbar navigation actions.
 - Capture-phase shortcuts skip when `gtk::Text`, `Entry`, `TextView`,
   `SearchEntry`, or `SpinButton` has focus or when any popover is open.
   Unsaved image edits and active trim exports require confirmation before
@@ -242,8 +304,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Extension-only media detection; natural mixed-media sort.
 - Automatic GStreamer decoder selection stays default; software decode is an
   env-var fallback.
-- Full-file decode before `2560×1440` preview downscale in
-  `src/image/viewer.rs` is an intentional maintainer preference.
+- Prefer full decode before bilinear preview downscaling for small JPEGs
+  and other raster formats. For JPEGs of 12 MP or more, prioritize lower
+  preview memory use even if sharpness differs slightly.
 - No `F`/`F11` fullscreen shortcut (Sway `Mod+F` and the Fullscreen button
   handle fullscreen).
 - Dark-to-bright video pixelation reproduced identically in mpv comes from the

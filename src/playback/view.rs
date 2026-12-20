@@ -11,9 +11,8 @@ use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, EventControllerLegacy, EventControllerScroll,
-    EventControllerScrollFlags, FileFilter, Label, MenuButton, Orientation, Popover,
-    PropagationPhase, Scale, Separator,
+    Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
+    FileFilter, Label, Orientation, PropagationPhase, Scale, Separator, ToggleButton,
 };
 use tracing::{info, warn};
 
@@ -39,14 +38,15 @@ struct PlayerViewInner {
     play_pause_button: Button,
     seek_scale: Scale,
     time_label: Label,
-    tracks_button: MenuButton,
-    tracks_popover: Popover,
+    tracks_button: ToggleButton,
+
     tracks_box: gtk::Box,
     mute_button: Button,
     volume_scale: Scale,
     session: RefCell<Option<PlaybackSession>>,
     poll_source: RefCell<Option<SourceId>>,
     on_playback_change: RefCell<Option<PlaybackChangeCallback>>,
+    preview_queue: RefCell<std::collections::VecDeque<(u64, u64)>>,
     desired_playing: Cell<bool>,
     is_scrubbing: Cell<bool>,
     resume_after_scrub: Cell<bool>,
@@ -142,15 +142,27 @@ impl PlayerView {
             .margin_start(8)
             .margin_end(8)
             .build();
-        let tracks_popover = Popover::builder().child(&tracks_box).build();
-        let tracks_button = MenuButton::builder()
-            .label("Tracks")
-            .tooltip_text("Audio & subtitle tracks")
-            .popover(&tracks_popover)
+        let tracks_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(320)
+            .child(&tracks_box)
             .build();
-        tracks_button.add_css_class("flat");
+        tracks_scroll.add_css_class("tracks-popup");
+        let tracks_button = ToggleButton::builder()
+            .tooltip_text("Tracks · Audio and subtitles")
+            .build();
+        crate::app::attach_panel(&tracks_button, true, move |_| {
+            tracks_scroll.clone().upcast()
+        });
+        tracks_button.add_css_class("tracks-button");
+        tracks_button.update_property(&[gtk::accessible::Property::Label("Tracks")]);
+        tracks_button.set_child(Some(&crate::app::icons::Icon::Tracks.widget()));
 
-        let mute_button = control_button("Mute", "Mute or unmute audio (M)");
+        let mute_button = Button::from_icon_name("audio-volume-high-symbolic");
+        mute_button.add_css_class("flat");
+        mute_button.set_tooltip_text(Some("Mute (M)"));
+        mute_button.update_property(&[gtk::accessible::Property::Label("Mute")]);
 
         let volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
         volume_scale.set_width_request(96);
@@ -179,13 +191,14 @@ impl PlayerView {
             seek_scale,
             time_label,
             tracks_button,
-            tracks_popover: tracks_popover.clone(),
+
             tracks_box,
             mute_button,
             volume_scale,
             session: RefCell::new(None),
             poll_source: RefCell::new(None),
             on_playback_change: RefCell::new(None),
+            preview_queue: RefCell::default(),
             desired_playing: Cell::new(false),
             is_scrubbing: Cell::new(false),
             resume_after_scrub: Cell::new(false),
@@ -213,7 +226,7 @@ impl PlayerView {
             let Some(inner) = weak_scroll.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
             };
-            if inner.tracks_popover.is_visible() {
+            if inner.tracks_button.is_active() {
                 return gtk::glib::Propagation::Proceed;
             }
             if dy < 0.0 {
@@ -279,7 +292,10 @@ impl PlayerView {
             });
 
         let weak = Rc::downgrade(&inner);
-        tracks_popover.connect_show(move |_| {
+        inner.tracks_button.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
+            }
             if let Some(inner) = weak.upgrade() {
                 inner.rebuild_tracks_popover();
             }
@@ -328,7 +344,7 @@ impl PlayerView {
     }
 
     pub fn is_popover_open(&self) -> bool {
-        self.inner.tracks_popover.is_visible()
+        self.inner.tracks_button.is_active()
     }
 
     pub fn set_chrome_visible(&self, visible: bool) {
@@ -363,7 +379,33 @@ impl PlayerView {
     }
 
     pub fn play_segment(&self, start_ns: u64, end_ns: u64) {
+        self.inner.preview_queue.borrow_mut().clear();
         self.inner.play_segment(start_ns, end_ns);
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn preview_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
+        let mut ranges = ranges;
+        if let Some((start, end)) = ranges.next() {
+            *self.inner.preview_queue.borrow_mut() = ranges.collect();
+            self.inner.play_segment(start, end);
+        }
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn clear_preview_queue(&self) {
+        self.inner.preview_queue.borrow_mut().clear();
+    }
+
+    pub(crate) fn stream_details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(ns) = self.duration_ns() {
+            rows.push(("Duration", format_seconds(ns / 1_000_000_000)));
+        }
+        if let Some(session) = self.inner.session.borrow().as_ref() {
+            session.append_stream_details(&mut rows);
+        }
+        rows
     }
 
     pub fn duration_ns(&self) -> Option<u64> {
@@ -418,7 +460,8 @@ impl PlayerViewInner {
         self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
         self.play_pause_button.set_sensitive(true);
-        self.tracks_button.set_visible(item.kind == MediaKind::Video);
+        self.tracks_button
+            .set_visible(item.kind == MediaKind::Video);
         self.reset_seek_bar();
 
         let is_audio = item.kind == MediaKind::Audio;
@@ -463,8 +506,7 @@ impl PlayerViewInner {
             }
             Err(error) => {
                 warn!(path = %item.path.display(), %error, "Could not start media playback");
-                self.picture
-                    .set_paintable(None::<&gtk::gdk::Paintable>);
+                self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
                 self.status.set_text(&error);
                 self.play_pause_button.set_sensitive(false);
                 self.tracks_button.set_visible(false);
@@ -476,6 +518,7 @@ impl PlayerViewInner {
     }
 
     fn begin_scrub(&self) {
+        self.preview_queue.borrow_mut().clear();
         if self.session.borrow().is_none() || !self.seek_scale.is_sensitive() {
             return;
         }
@@ -524,11 +567,7 @@ impl PlayerViewInner {
         }
 
         if should_resume {
-            let resume_result = self
-                .session
-                .borrow()
-                .as_ref()
-                .map(PlaybackSession::resume);
+            let resume_result = self.session.borrow().as_ref().map(PlaybackSession::resume);
             match resume_result {
                 Some(Ok(())) => {
                     self.desired_playing.set(true);
@@ -548,6 +587,7 @@ impl PlayerViewInner {
     }
 
     fn pause_if_playing(&self) {
+        self.preview_queue.borrow_mut().clear();
         if !self.desired_playing.get() {
             return;
         }
@@ -564,6 +604,7 @@ impl PlayerViewInner {
     }
 
     fn toggle_play_pause(self: &Rc<Self>) {
+        self.preview_queue.borrow_mut().clear();
         if self.is_scrubbing.get() {
             return;
         }
@@ -613,6 +654,7 @@ impl PlayerViewInner {
                 self.notify_playback_change();
             }
             Some(Err(error)) => {
+                self.handle_bus_stopped(PlaybackStopReason::Error);
                 warn!(%error, "Could not start segment preview");
                 self.status.set_text(&error);
             }
@@ -621,14 +663,14 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        self.preview_queue.borrow_mut().clear();
         self.is_scrubbing.set(false);
         self.resume_after_scrub.set(false);
         self.scrub_target_secs.set(None);
         self.desired_playing.set(false);
         self.stop_progress_timer();
         let was_active = self.session.borrow_mut().take().is_some();
-        self.picture
-            .set_paintable(None::<&gtk::gdk::Paintable>);
+        self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
         self.audio_card.set_visible(false);
         self.audio_title.set_text("");
         self.audio_duration_label.set_text("");
@@ -642,7 +684,15 @@ impl PlayerViewInner {
         self.notify_playback_change();
     }
 
-    fn handle_bus_stopped(&self, reason: PlaybackStopReason) {
+    fn handle_bus_stopped(self: &Rc<Self>, reason: PlaybackStopReason) {
+        if reason == PlaybackStopReason::SegmentDone && self.desired_playing.get() {
+            let next = self.preview_queue.borrow_mut().pop_front();
+            if let Some((start, end)) = next {
+                self.play_segment(start, end);
+                return;
+            }
+        }
+        self.preview_queue.borrow_mut().clear();
         self.is_scrubbing.set(false);
         self.resume_after_scrub.set(false);
         self.scrub_target_secs.set(None);
@@ -785,6 +835,7 @@ impl PlayerViewInner {
         let weak_open = Rc::downgrade(self);
         open_sub_button.connect_clicked(move |_| {
             if let Some(inner) = weak_open.upgrade() {
+                inner.tracks_button.set_active(false);
                 inner.open_subtitle_dialog();
             }
         });
@@ -847,7 +898,7 @@ impl PlayerViewInner {
                     .unwrap_or_else(|| "subtitle".to_string());
                 self.status
                     .set_text(&format!("Subtitle loaded: {file_name}"));
-                self.tracks_popover.popdown();
+                self.tracks_button.set_active(false);
                 if self.desired_playing.get() {
                     self.start_progress_timer();
                 }
@@ -940,11 +991,7 @@ impl PlayerViewInner {
         self.apply_progress(duration, duration);
     }
 
-    fn apply_progress(
-        &self,
-        position: Option<gst::ClockTime>,
-        duration: Option<gst::ClockTime>,
-    ) {
+    fn apply_progress(&self, position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) {
         match duration {
             Some(duration) if duration > gst::ClockTime::ZERO => {
                 let duration_secs = duration.nseconds() as f64 / 1_000_000_000.0;
@@ -955,10 +1002,8 @@ impl PlayerViewInner {
                     self.seek_scale.set_range(0.0, duration_secs);
                     self.seek_scale_duration.set(Some(duration));
                     if self.audio_card.is_visible() {
-                        self.audio_duration_label.set_text(&format!(
-                            "Duration: {}",
-                            format_seconds(duration.seconds())
-                        ));
+                        self.audio_duration_label
+                            .set_text(&format!("Duration: {}", format_seconds(duration.seconds())));
                     }
                 }
                 self.seek_scale.set_value(position_secs);
@@ -977,6 +1022,7 @@ impl PlayerViewInner {
     }
 
     fn seek_to_seconds(self: &Rc<Self>, seconds: f64) {
+        self.preview_queue.borrow_mut().clear();
         let seek_result = {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -1022,6 +1068,7 @@ impl PlayerViewInner {
     }
 
     fn seek_relative(self: &Rc<Self>, delta_seconds: f64) {
+        self.preview_queue.borrow_mut().clear();
         let (current_secs, duration_secs) = {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -1076,8 +1123,16 @@ impl PlayerViewInner {
 
     fn set_muted(&self, muted: bool) {
         self.muted.set(muted);
+        let label = if muted { "Unmute" } else { "Mute" };
+        self.mute_button.set_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
         self.mute_button
-            .set_label(if muted { "Unmute" } else { "Mute" });
+            .set_tooltip_text(Some(&format!("{label} (M)")));
+        self.mute_button
+            .update_property(&[gtk::accessible::Property::Label(label)]);
         if muted {
             self.mute_button.add_css_class("is-muted");
         } else {
@@ -1126,11 +1181,7 @@ fn ui_volume_to_linear(volume: f64) -> f64 {
     clamped * clamped * clamped
 }
 
-fn compute_relative_seek_seconds(
-    current_secs: f64,
-    duration_secs: f64,
-    delta_seconds: f64,
-) -> f64 {
+fn compute_relative_seek_seconds(current_secs: f64, duration_secs: f64, delta_seconds: f64) -> f64 {
     let max_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
         duration_secs
     } else {
@@ -1155,10 +1206,7 @@ fn format_seconds(total_seconds: u64) -> String {
     format!("{minutes}:{seconds:02}")
 }
 
-fn format_progress(
-    position: Option<gst::ClockTime>,
-    duration: Option<gst::ClockTime>,
-) -> String {
+fn format_progress(position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) -> String {
     match duration {
         Some(duration) if duration > gst::ClockTime::ZERO => {
             let duration_secs = duration.seconds();

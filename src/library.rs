@@ -41,10 +41,18 @@ impl MediaLibrary {
     /// A bare filename (for example, `photo.jpg`) is resolved from the current
     /// working directory. Unsupported files are not selected.
     pub fn from_file(file_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_file_cancellable(file_path.as_ref(), || false)
+    }
+
+    pub(crate) fn from_file_cancellable(
+        file_path: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        check_cancelled(&cancelled)?;
         // Resolve a symlink before scanning so a file opened through a link
         // selects its real directory entry. The viewer then navigates the
         // directory that contains the actual target file.
-        let canonical_path = fs::canonicalize(file_path.as_ref())?;
+        let canonical_path = fs::canonicalize(file_path)?;
         if !fs::metadata(&canonical_path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -61,9 +69,7 @@ impl MediaLibrary {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let selected_path = directory.join(file_name);
-
-        Self::scan_directory_with_current(directory, Some(&selected_path))
+        Self::scan_directory_with_current(directory, Some(file_name), cancelled)
     }
 
     /// Scans only the immediate children of `directory`.
@@ -72,43 +78,55 @@ impl MediaLibrary {
     /// entries that cannot be inspected are skipped so one inaccessible or
     /// disappearing entry does not abort the entire scan.
     pub fn scan_directory(directory: impl AsRef<Path>) -> io::Result<Self> {
-        Self::scan_directory_with_current(directory.as_ref(), None)
+        Self::scan_directory_with_current(directory.as_ref(), None, || false)
     }
 
     fn scan_directory_with_current(
         directory: &Path,
-        selected_path: Option<&Path>,
+        selected_name: Option<&OsStr>,
+        cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        let mut items = Vec::new();
+        let mut entries = Vec::new();
 
-        for entry_result in fs::read_dir(directory)? {
+        for (index, entry_result) in fs::read_dir(directory)?.enumerate() {
+            if index % 64 == 0 {
+                check_cancelled(&cancelled)?;
+            }
             let Ok(entry) = entry_result else {
                 continue;
             };
 
-            // DirEntry::metadata does not follow symlinks. Only regular
-            // files are included; directories and symlink entries are skipped.
-            let Ok(metadata) = entry.metadata() else {
+            // Reject unrelated names before asking the filesystem for type
+            // information. file_type does not follow symlinks and can often
+            // use the directory entry directly, without a separate stat.
+            let name = entry.file_name();
+            let Some(kind) = detect_media_kind(Path::new(&name)) else {
                 continue;
             };
-            if !metadata.is_file() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
 
-            let path = entry.path();
-            let Some(kind) = detect_media_kind(&path) else {
-                continue;
-            };
-
-            items.push(MediaItem { path, kind });
+            entries.push((name, kind));
         }
 
-        items.sort_by(compare_media_items);
-        let current_index = selected_path.and_then(|selected| {
-            items
-                .iter()
-                .position(|item| item.path.as_path() == selected)
+        // Each name is unique within this directory. Sort just the names to
+        // avoid walking the same parent path on every comparison.
+        check_cancelled(&cancelled)?;
+        entries.sort_unstable_by(|a, b| compare_names(&a.0, &b.0));
+        check_cancelled(&cancelled)?;
+        let current_index = selected_name.and_then(|selected| {
+            entries
+                .binary_search_by(|(name, _)| compare_names(name, selected))
+                .ok()
         });
+        let items = entries
+            .into_iter()
+            .map(|(name, kind)| MediaItem {
+                path: directory.join(name),
+                kind,
+            })
+            .collect();
 
         Ok(Self {
             directory: directory.to_path_buf(),
@@ -118,12 +136,42 @@ impl MediaLibrary {
         })
     }
 
+    /// Insert a newly published, canonical path without rescanning the folder.
+    #[cfg(feature = "image-edit")]
+    pub(crate) fn include_saved_image(&mut self, path: &Path) {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        if path.parent() != Some(&self.directory)
+            || detect_media_kind(path) != Some(MediaKind::Image)
+        {
+            return;
+        }
+        let Err(index) = self.items.binary_search_by(|item| {
+            compare_names(item.path.file_name().unwrap_or_default(), name)
+        }) else {
+            return;
+        };
+        self.items.insert(
+            index,
+            MediaItem {
+                path: path.to_owned(),
+                kind: MediaKind::Image,
+            },
+        );
+        if let Some(current) = &mut self.current_index {
+            if *current >= index {
+                *current += 1;
+            }
+        }
+    }
+
     /// Re-scans the original directory, preserving the current path when it
     /// still exists. No filesystem watcher or background task is used.
     pub fn refresh(&mut self) -> io::Result<()> {
-        let selected_path = self.current().map(|item| item.path.clone());
+        let selected_name = self.current().and_then(|item| item.path.file_name());
         let mut refreshed =
-            Self::scan_directory_with_current(&self.directory, selected_path.as_deref())?;
+            Self::scan_directory_with_current(&self.directory, selected_name, || false)?;
         refreshed.looping = self.looping;
         *self = refreshed;
         Ok(())
@@ -142,9 +190,7 @@ impl MediaLibrary {
         }
 
         let next_index = match self.current_index {
-            Some(current) if current == removed_index => {
-                removed_index.min(self.items.len() - 1)
-            }
+            Some(current) if current == removed_index => removed_index.min(self.items.len() - 1),
             Some(current) if current > removed_index => current - 1,
             Some(current) => current.min(self.items.len() - 1),
             None => return None,
@@ -281,10 +327,14 @@ pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
     }
 }
 
-fn compare_media_items(left: &MediaItem, right: &MediaItem) -> Ordering {
-    let left_name = left.path.file_name().unwrap_or(OsStr::new(""));
-    let right_name = right.path.file_name().unwrap_or(OsStr::new(""));
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
 
+fn compare_names(left_name: &OsStr, right_name: &OsStr) -> Ordering {
     natural_cmp(&left_name.to_string_lossy(), &right_name.to_string_lossy())
         // Keep ordering deterministic when names differ only by ASCII case,
         // or when distinct non-UTF-8 names have the same lossy representation.
@@ -368,10 +418,8 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             let id = NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "minimal-media-test-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("minimal-media-test-{}-{id}", std::process::id()));
             fs::create_dir_all(&path).expect("create test directory");
             Self(path)
         }
@@ -604,6 +652,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "image-edit")]
+    fn saved_images_keep_natural_order_and_current_selection() {
+        let dir = TestDirectory::new();
+        let selected = dir.add_file("pic10.jpg", b"");
+        let mut library = MediaLibrary::from_file(&selected).unwrap();
+        let saved = dir.add_file("pic2.jpg", b"").canonicalize().unwrap();
+        library.include_saved_image(&saved);
+        library.include_saved_image(&saved);
+        library.include_saved_image(&TestDirectory::new().add_file("other.jpg", b""));
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.current_index(), Some(1));
+        assert_eq!(library.previous_item().unwrap().path, saved);
+    }
+
+    #[test]
     fn refresh_updates_items_and_preserves_selection_and_looping() {
         let directory = TestDirectory::new();
         let selected = directory.add_file("photo2.jpg", b"");
@@ -659,6 +722,9 @@ mod tests {
         let target = target_dir.add_file("target-image.png", b"not decoded here");
         let link = link_dir.path().join("opened-through-link.png");
         symlink(&target, &link).expect("create symbolic link");
+
+        let links = MediaLibrary::scan_directory(link_dir.path()).expect("scan link directory");
+        assert!(links.is_empty(), "directory scans must skip symlinks");
 
         let library = MediaLibrary::from_file(&link).expect("scan target directory");
         let current = library.current().expect("select canonical target");
@@ -737,6 +803,39 @@ mod tests {
         assert!(library.previous_item().is_none());
         assert!(library.next_item().is_none());
         assert_eq!(library.current_index(), Some(0));
+    }
+
+    #[test]
+    fn interrupted_open_does_not_publish_a_partial_library() {
+        let dir = TestDirectory::new();
+        let path = dir.add_file("first.jpg", b"");
+        let calls = std::cell::Cell::new(0);
+        let result = MediaLibrary::from_file_cancellable(&path, || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        });
+        assert_eq!(
+            result.expect_err("cancelled").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            MediaLibrary::from_file(path).expect("retry").items().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn binary_search_selects_exact_name_in_natural_order() {
+        let directory = TestDirectory::new();
+        let names = ["a10.jpg", "a2.jpg", "a02.jpg", "a1.jpg", "a11.jpg"];
+        for name in names {
+            directory.add_file(name, b"");
+        }
+        for name in names {
+            let library = MediaLibrary::from_file(directory.path().join(name)).expect("open");
+            let selected = library.current().expect("selected item");
+            assert_eq!(selected.path.file_name().expect("name"), name);
+        }
     }
 
     #[test]
