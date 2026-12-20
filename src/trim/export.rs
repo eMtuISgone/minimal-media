@@ -1146,9 +1146,9 @@ mod tests {
         let idx = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
         let len = u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap()) as usize;
         assert_eq!(len, 16000);
-        let pcm = bytes[idx + 4..idx + 4 + len]
-            .chunks_exact(2)
-            .map(|p| i16::from_le_bytes([p[0], p[1]]));
+        let (samples, remainder) = bytes[idx + 4..idx + 4 + len].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let pcm = samples.iter().copied().map(i16::from_le_bytes);
         assert!(pcm.eq((1000..5000).chain(11000..15000)));
     }
 
