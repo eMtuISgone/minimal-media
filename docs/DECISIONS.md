@@ -313,3 +313,11 @@ gtk4paintablesink before building. Use the Windows GUI subsystem for release
 builds and keep a debug console for diagnostics. Prefer ordinary drive and
 UNC paths for GIO only when resolving them returns the same canonical path.
 Keep the existing race-safe hard-link publication on Windows.
+
+## Portable Windows test archive
+
+Windows builds ship a native launcher that configures the bundled GTK and
+GStreamer runtime for its child process. Load Fira Sans privately through
+Pango so testing needs no system font installation. Keep the archive as a
+temporary CI artifact and test it on a separate Windows runner without the
+build environment before sharing it.

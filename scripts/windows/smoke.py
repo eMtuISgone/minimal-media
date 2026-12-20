@@ -58,8 +58,9 @@ os.environ["GST_REGISTRY_1_0"] = str(base / "registry.bin")
 os.environ["GDK_PIXBUF_MODULE_FILE"] = str(root / "lib/gdk-pixbuf-2.0/2.10.0/loaders.cache")
 with os.add_dll_directory(str(root / "bin")):
     pixbuf = c.CDLL(str(root / "bin/libgdk_pixbuf-2.0-0.dll"))
-    pixbuf.gdk_pixbuf_new_from_file.restype = c.c_void_p
-    if not pixbuf.gdk_pixbuf_new_from_file(bytes(str(image), "utf8"), None):
+    decode = getattr(pixbuf, "gdk_pixbuf_new_from_file_utf8", None) or pixbuf.gdk_pixbuf_new_from_file
+    decode.restype = c.c_void_p
+    if not decode(bytes(str(image), "utf8"), None):
         raise RuntimeError("Bundled PNG decoder failed")
     gst = c.CDLL(str(root / "bin/libgstreamer-1.0-0.dll"))
     gst.gst_init(None, None)

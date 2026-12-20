@@ -57,11 +57,22 @@
 
 ## Windows x86-64 (experimental)
 
+### Portable test build
+
+Extract **Minimal-Media-Windows-x64.zip** in full and open **Minimal Media.exe**
+from the extracted folder. You can also drop a file onto the launcher.
+Keep all subfolders together. GTK, GStreamer, image loaders and Fira Sans
+are included. The fonts load privately for this app. Use a local NTFS
+folder for exports. These unsigned test builds are produced on the
+`windows` branch and checked on a separate Windows runner.
+
+### Building from source
+
 Use the **UCRT64** terminal from [MSYS2](https://www.msys2.org/).
 Update with `pacman -Syu` and restart UCRT64 if prompted. In the repository root run
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,adwaita-icon-theme,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-plugins-rs,gst-libav}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,adwaita-icon-theme,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-plugins-rs,gst-libav,librsvg,webp-pixbuf-loader,libheif,libavif,libjxl}
 gst-inspect-1.0 gtk4paintablesink
 cargo test --locked
 cargo build --release --locked --bin mm
@@ -72,7 +83,7 @@ Run from UCRT64 so the program can find the GTK and GStreamer DLLs and plugins.
 The release executable hides its console. Use `cargo run --locked` for diagnostics.
 Use an NTFS directory for saves and exports. Publishing a new file requires
 hard links to avoid replacing a file created concurrently.
-The Windows build currently requires the MSYS2 runtime packages.
+For a portable copy, use the Windows CI artifact instead of copying the build output alone.
 
 ## 1. Linux prerequisites
 

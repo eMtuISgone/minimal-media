@@ -111,4 +111,4 @@ jobs:
         with:
           name: windows-portable
       - name: Open an image on a fresh Windows runner
-        run: python scripts/windows/smoke.py
+        run: python -X utf8 scripts/windows/smoke.py

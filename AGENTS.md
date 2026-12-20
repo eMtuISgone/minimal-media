@@ -81,6 +81,8 @@ Notes:
 - `.github/workflows/ci.yml` runs this verification chain on push and pull
   request (with `cargo fmt --check` informational). Windows CI checks the
   GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
+  Pushes to windows also produce a portable test ZIP using scripts/windows/
+  and verify it on a separate runner. Keep bundled fonts private to the app.
 
 ## 4. Code map
 
