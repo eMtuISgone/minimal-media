@@ -27,6 +27,7 @@ use super::edit_model::{CanvasPoint, CropRect, EditColor, EditDocument, EditOp};
 use super::edit_render::{
     apply_next_operation, load_original_surface, preferred_fallback_extension, render_operations,
 };
+use crate::app::icons::Icon;
 use color_picker::ColorPicker;
 use size_control::{SizeControl, SizeKind};
 use widgets::{
@@ -164,8 +165,8 @@ impl ImageEditor {
         top_bar.add_css_class("edit-toolbar");
 
         let rotate_btn = top_bar_icon_button(TopBarIcon::RotateCw, "Rotate 90° clockwise");
-        let privacy_button = top_bar_icon_button(
-            TopBarIcon::Privacy,
+        let privacy_button = Icon::Exif.button(
+            "EXIF",
             "Review private EXIF data and save a cleaned copy (JPEG, PNG, WebP)",
         );
         let undo_button = top_bar_icon_button(TopBarIcon::Undo, "Undo last edit (Ctrl+Z)");
@@ -174,11 +175,10 @@ impl ImageEditor {
 
         let (fullscreen_button, fullscreen_icon_active, fullscreen_icon_area) =
             top_bar_fullscreen_button("Toggle fullscreen");
-        let save_button = Button::with_label("Save…");
-        save_button.add_css_class("toolbar-text-btn");
+        let save_button = Icon::Save.button("Save", "Save edited image (Ctrl+S)");
         save_button.add_css_class("edit-save-btn");
-        save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
-        let done_button = flat_button("Done", "Close image editor (Esc)");
+        save_button.set_valign(gtk::Align::Center);
+        let done_button = Icon::Done.button("Done", "Done · Close image editor (Esc)");
 
         let session = gtk::Box::new(Orientation::Horizontal, 3);
         session.append(&done_button);
@@ -670,37 +670,6 @@ impl ImageEditorInner {
                 inner.request_close();
             }
         });
-
-        let dismiss_popups = gtk::GestureClick::new();
-        dismiss_popups.set_button(0);
-        dismiss_popups.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(self);
-        dismiss_popups.connect_pressed(move |_gesture, _, x, y| {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let picked = inner.root.pick(x, y, gtk::PickFlags::DEFAULT);
-            let controls: [&SizeControl; 8] = [
-                &inner.brushes.pen_width,
-                &inner.brushes.width,
-                &inner.brushes.blur_strength,
-                &inner.brushes.pixel_strength,
-                &inner.eraser_width,
-                &inner.eraser_opacity,
-                &inner.stroke_width,
-                &inner.font_size,
-            ];
-            for control in controls {
-                let on_trigger = picked.as_ref().is_some_and(|w| {
-                    w == control.button.upcast_ref::<gtk::Widget>()
-                        || w.is_ancestor(&control.button)
-                });
-                if !on_trigger {
-                    control.close();
-                }
-            }
-        });
-        self.root.add_controller(dismiss_popups);
 
         let weak = Rc::downgrade(self);
         self.area.set_draw_func(move |_area, cr, width, height| {

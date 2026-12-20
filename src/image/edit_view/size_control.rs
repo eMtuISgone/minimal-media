@@ -117,12 +117,6 @@ impl SizeControl {
         self.button.popover().is_some_and(|p| p.is_visible())
     }
 
-    pub fn close(&self) {
-        if self.is_open() {
-            self.button.popdown();
-        }
-    }
-
     pub fn show(&self, visible: bool) {
         if !visible && self.is_open() {
             self.button.popdown();
@@ -204,7 +198,8 @@ fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) ->
         choices.append(&preset);
     }
     body.append(&choices);
-    let popup = Popover::builder().child(&body).autohide(false).build();
+    let popup = Popover::builder().child(&body).build();
+    crate::app::keep_popover_open(&popup);
     let esc = gtk::EventControllerKey::new();
     let weak_esc = popup.downgrade();
     esc.connect_key_pressed(move |_, keyval, _, _| {

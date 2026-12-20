@@ -20,11 +20,12 @@
 
 - **Unified Media Library:** Opens single files, directories, or drag-and-drop media in one naturally sorted, looping folder collection. Opening a file scans its folder in the background.
 - **Fast Image Viewer & Annotator (`image-edit`):**
-  - The shield in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
+  - The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
   - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
   - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still load the full image.
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
   - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
+  - The check mark closes the editor. The disk saves a copy or asks before overwriting. The color, size, text and Tracks panels stay open when focus leaves the application. Press Esc or click outside the panel within the window to dismiss it.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
   - Select any tool directly in the top bar. Click the active tool again to pan. Select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
   - Select **Crop**, drag a rectangle and choose **Apply Crop** or **Cancel**. Both return to panning.
@@ -39,11 +40,12 @@
 - **Audio & Video Playback (`playback`):**
   - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.
   - Rapid navigation skips speculative image loads and briefly defers playback so skipped clips do not each start a decoder.
+  - Open **Tracks** with the mixer icon beside the time display to change audio or subtitles.
   - Multi-track audio switching, volume/mute control, fullscreen mode, and `0%` idle CPU usage when stopped or exited.
 - **Lossless & Accurate Media Trimming (`trim`):**
   - Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.
-  - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click another range or use **‹ / ›** to select it. **−** removes the active range. **Reset** restores the whole file.
-  - **Invert Selection** swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
+  - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click inside another kept range on the timeline to select it. **−** removes the active range. **Reset** restores the whole file.
+  - **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
   - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
   - **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
   - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
@@ -125,7 +127,7 @@ make install
 
 ### Private EXIF cleanup
 
-The shield lists the categories found before writing a copy. These may include GPS,
+The **EXIF** tag lists the categories found before writing a copy. These may include GPS,
 timestamps, author and copyright text, device identifiers, comments, software
 history, maker notes and embedded previews. Camera and lens models, orientation,
 color profiles and exposure settings are preserved when stored separately from

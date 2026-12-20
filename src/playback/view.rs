@@ -142,13 +142,23 @@ impl PlayerView {
             .margin_start(8)
             .margin_end(8)
             .build();
-        let tracks_popover = Popover::builder().child(&tracks_box).build();
+        let tracks_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(320)
+            .child(&tracks_box)
+            .build();
+        let tracks_popover = Popover::builder().child(&tracks_scroll).build();
+        tracks_popover.add_css_class("tracks-popup");
+        crate::app::keep_popover_open(&tracks_popover);
         let tracks_button = MenuButton::builder()
-            .label("Tracks")
-            .tooltip_text("Audio & subtitle tracks")
+            .tooltip_text("Tracks · Audio and subtitles")
+            .direction(gtk::ArrowType::Up)
             .popover(&tracks_popover)
             .build();
-        tracks_button.add_css_class("flat");
+        tracks_button.add_css_class("tracks-button");
+        tracks_button.update_property(&[gtk::accessible::Property::Label("Tracks")]);
+        tracks_button.set_child(Some(&crate::app::icons::Icon::Tracks.widget()));
 
         let mute_button = control_button("Mute", "Mute or unmute audio (M)");
 
@@ -820,6 +830,7 @@ impl PlayerViewInner {
         let weak_open = Rc::downgrade(self);
         open_sub_button.connect_clicked(move |_| {
             if let Some(inner) = weak_open.upgrade() {
+                inner.tracks_popover.popdown();
                 inner.open_subtitle_dialog();
             }
         });

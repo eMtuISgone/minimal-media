@@ -272,3 +272,14 @@ Show only the active tool’s settings below the header. Reduce spacing in
 narrow windows and allow horizontal scrolling at smaller widths. Use a
 lavender underline for the active tool and keep drawing colors independent
 of the application accent.
+
+## Toolbar symbols and screenshot-friendly panels
+
+Use a check mark for Done, a disk for Save and a labeled tag for EXIF.
+The mixer opens Tracks. Select kept ranges directly on the timeline.
+Use two stacked intervals to represent inversion.
+
+Color, size, text and Tracks popovers do not take an automatic dismissal
+grab. While mapped, listen for outside presses on the main window and
+Escape. Keep text draft cancellation and font search handling local to the
+text editor. A compositor screenshot shortcut must leave the panel open.

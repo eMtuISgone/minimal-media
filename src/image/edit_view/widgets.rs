@@ -13,7 +13,6 @@ use super::DrawTool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TopBarIcon {
     RotateCw,
-    Privacy,
     Undo,
     Redo,
     Reset,
@@ -89,19 +88,6 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
             cr.move_to(tip_x, tip_y - wing);
             cr.line_to(tip_x, tip_y);
             cr.line_to(tip_x - wing, tip_y);
-            let _ = cr.stroke();
-        }
-        TopBarIcon::Privacy => {
-            cr.set_line_width(1.35);
-            cr.move_to(8.0, 1.25);
-            cr.line_to(14.0, 3.5);
-            cr.curve_to(14.0, 9.0, 13.0, 12.0, 8.0, 14.75);
-            cr.curve_to(3.0, 12.0, 2.0, 9.0, 2.0, 3.5);
-            cr.close_path();
-            let _ = cr.stroke();
-            cr.move_to(5.5, 7.5);
-            cr.line_to(7.25, 9.25);
-            cr.line_to(10.75, 5.75);
             let _ = cr.stroke();
         }
         TopBarIcon::Undo => {

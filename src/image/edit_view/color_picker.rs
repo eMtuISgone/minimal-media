@@ -80,6 +80,7 @@ impl ColorPicker {
         container.append(&hex_entry);
 
         let popover = Popover::builder().child(&container).build();
+        crate::app::keep_popover_open(&popover);
         popover.add_css_class("edit-color-popup");
         let trigger = MenuButton::builder()
             .tooltip_text("Color · Swatches, spectrum and HEX")

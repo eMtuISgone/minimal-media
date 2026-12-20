@@ -26,6 +26,7 @@ use super::model::{
 };
 use super::video_export::probe_video_export_capabilities;
 use super::waveform::{WaveformData, WaveformJob, DEFAULT_WAVEFORM_BUCKETS};
+use crate::app::icons::Icon;
 use crate::library::MediaKind;
 use crate::playback::PlayerView;
 
@@ -68,8 +69,6 @@ struct TrimPanelInner {
     add: Button,
     remove: Button,
     invert: Button,
-    previous: Button,
-    next: Button,
     capabilities: RefCell<Option<FormatExportCapabilities>>,
     selected_mode: Cell<TrimMode>,
     waveform: RefCell<Option<WaveformData>>,
@@ -112,22 +111,19 @@ impl TrimPanel {
         range_label.set_hexpand(true);
         range_label.set_halign(gtk::Align::Center);
 
-        let close_button = flat_button("Close", "Close trim editor (Esc)");
-        header_row.append(&title_label);
-        let previous = flat_button("‹", "Select previous range");
-        let next = flat_button("›", "Select next range");
-        let add = flat_button(
-            "+",
+        let close_button = Icon::Close.button("Close", "Close trim editor (Esc)");
+        let add = Icon::Add.button(
+            "Add range",
             "Add a range in a free gap. Shorten a range first to make space.",
         );
-        let remove = flat_button("−", "Remove active range");
-        let invert = flat_button(
+        let remove = Icon::Remove.button("Remove range", "Remove active range");
+        let invert = Icon::Invert.button(
             "Invert Selection",
-            "Keep the gaps instead of the selected ranges",
+            "Invert Selection · Keep the gaps instead of the selected ranges",
         );
-        header_row.append(&previous);
+        header_row.append(&title_label);
         header_row.append(&range_label);
-        for button in [&next, &add, &remove, &invert] {
+        for button in [&add, &remove, &invert] {
             header_row.append(button);
         }
         header_row.append(&close_button);
@@ -223,8 +219,6 @@ impl TrimPanel {
             add,
             remove,
             invert,
-            previous,
-            next,
             capabilities: RefCell::new(None),
             selected_mode: Cell::new(TrimMode::AccurateCut),
             waveform: RefCell::new(None),
@@ -291,16 +285,10 @@ impl TrimPanelInner {
 
     fn install_signals(self: &Rc<Self>, close_button: &Button) {
         type Action = fn(&mut Selection);
-        let actions: [(&Button, Action); 5] = [
+        let actions: [(&Button, Action); 3] = [
             (&self.add, Selection::add),
             (&self.remove, Selection::remove),
             (&self.invert, Selection::invert),
-            (&self.previous, |s| s.active = s.active.saturating_sub(1)),
-            (&self.next, |s| {
-                if s.active + 1 < s.ranges.len() {
-                    s.active += 1
-                }
-            }),
         ];
         for (button, action) in actions {
             let weak = Rc::downgrade(self);
@@ -565,10 +553,6 @@ impl TrimPanelInner {
         self.add
             .set_sensitive(!exporting && selection.next_gap().is_some());
         self.remove.set_sensitive(!exporting && multi);
-        self.previous
-            .set_sensitive(!exporting && selection.active > 0);
-        self.next
-            .set_sensitive(!exporting && selection.active + 1 < count);
         self.invert.set_sensitive(
             !exporting && selection.current().is_some_and(|r| total < r.duration_ns()),
         );

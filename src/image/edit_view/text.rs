@@ -206,6 +206,7 @@ impl ImageEditorInner {
 impl TextEditor {
     fn new(inner: &Rc<ImageEditorInner>) -> Self {
         let popup = Popover::new();
+        crate::app::keep_popover_open(&popup);
         popup.add_css_class("edit-text-popup");
         popup.set_position(gtk::PositionType::Bottom);
         let body = gtk::Box::new(Orientation::Vertical, 8);

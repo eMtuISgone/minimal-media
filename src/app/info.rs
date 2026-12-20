@@ -192,9 +192,9 @@ impl AppController {
             cr.move_to(x - 10., 10.);
             cr.line_to(x, 0.75);
             cr.line_to(x + 10., 10.);
-            cr.set_source_rgb(27. / 255., 48. / 255., 58. / 255.);
+            cr.set_source_rgb(32. / 255., 31. / 255., 41. / 255.);
             let _ = cr.fill_preserve();
-            cr.set_source_rgb(65. / 255., 133. / 255., 146. / 255.);
+            cr.set_source_rgb(57. / 255., 54. / 255., 66. / 255.);
             cr.set_line_width(1.);
             let _ = cr.stroke();
         });
@@ -301,7 +301,7 @@ fn markup(rows: &[(&str, String)]) -> String {
         .iter()
         .map(|(key, value)| {
             format!(
-                r##"<span foreground="#a3c5cf">{}:</span> {}"##,
+                r##"<span foreground="#c4afff">{}:</span> {}"##,
                 glib::markup_escape_text(key),
                 glib::markup_escape_text(value)
             )

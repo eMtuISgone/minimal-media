@@ -89,7 +89,8 @@ src/atomic_output.rs                  shared temporary output, sync and no-overw
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController
-src/app/privacy.rs                    Shield action and EXIF confirmation (image-edit)
+src/app/icons.rs                      Shared editor, tracks and trim glyphs
+src/app/privacy.rs                    EXIF tag action and EXIF confirmation (image-edit)
 src/image/privacy/                    Bounded EXIF inspection, TIFF rewrite and lossless copy
 src/app/info.rs                       On-demand media information overlay and shortcut
 src/library.rs                        MediaKind, MediaItem, MediaLibrary: scan, natural sort, looping navigation, removal
@@ -214,7 +215,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     Encode and publish on a worker, marking only the captured revision saved.
     Insert the saved image into the active folder in natural order.
 
-- The right-hand shield reviews JPEG, PNG and WebP EXIF only on demand.
+- The right-hand tag reviews JPEG, PNG and WebP EXIF only on demand.
   Keep the source intact, require confirmation and publish a new copy without
   re-encoding. Explicitly disclose that other metadata can remain.
 

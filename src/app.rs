@@ -1,5 +1,7 @@
 //! GTK application shell, active media state and image/player integration.
 
+#[cfg(any(feature = "image-edit", feature = "playback"))]
+pub(crate) mod icons;
 mod info;
 #[cfg(feature = "image-edit")]
 mod privacy;
@@ -44,6 +46,75 @@ const FULLSCREEN_CHROME_HIDE_DELAY: Duration = Duration::from_millis(3000);
 const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
 #[cfg(feature = "playback")]
 const KEYBOARD_VOLUME_STEP: f64 = 0.05;
+
+/// Avoid a popup grab so compositor shortcuts such as slurp do not close it.
+/// Only presses on our own main surface count as outside clicks.
+#[cfg(any(feature = "image-edit", feature = "playback"))]
+pub(crate) fn keep_popover_open(popup: &gtk::Popover) {
+    popup.set_autohide(false);
+    use gtk::glib::Propagation::{Proceed, Stop};
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = popup.downgrade();
+    events.connect_event(move |controller, event| {
+        let Some(popup) = weak.upgrade() else {
+            return Proceed;
+        };
+        match event.event_type() {
+            gdk::EventType::KeyPress
+                if event
+                    .downcast_ref::<gdk::KeyEvent>()
+                    .is_some_and(|key| key.keyval() == gdk::Key::Escape) =>
+            {
+                // The text editor handles Escape itself to discard a draft.
+                if popup.ancestor(gtk::MenuButton::static_type()).is_some() {
+                    popup.popdown();
+                    return Stop;
+                }
+                return Proceed;
+            }
+            gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {}
+            _ => return Proceed,
+        }
+        let Some(window) = controller.widget().and_downcast::<gtk::Window>() else {
+            return Proceed;
+        };
+        if event.surface() != window.surface() {
+            return Proceed;
+        }
+        let Some((x, y)) = event.position() else {
+            return Proceed;
+        };
+        let picked = window.pick(x, y, gtk::PickFlags::DEFAULT);
+        if let Some(trigger) = popup.ancestor(gtk::MenuButton::static_type()) {
+            if picked
+                .as_ref()
+                .is_some_and(|w| *w == trigger || w.is_ancestor(&trigger))
+            {
+                return Proceed;
+            }
+        }
+        // Consume a canvas press before it can start a stroke or resume playback.
+        // Keep other toolbar actions available in one click.
+        popup.popdown();
+        if picked.is_some_and(|w| w.is::<Button>() || w.ancestor(Button::static_type()).is_some()) {
+            Proceed
+        } else {
+            Stop
+        }
+    });
+    let outside = events.clone();
+    popup.connect_map(move |p| {
+        if let Some(window) = p.root().and_downcast::<gtk::Window>() {
+            window.add_controller(outside.clone());
+        }
+    });
+    popup.connect_unmap(move |_| {
+        if let Some(window) = events.widget() {
+            window.remove_controller(&events);
+        }
+    });
+}
 
 /// Starts the GTK application.
 ///
@@ -1667,14 +1738,14 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             let _ = cr.stroke();
         }
         HeaderIcon::Info => {
-            cr.set_line_width(1.25);
-            cr.arc(w / 2.0, h / 2.0, 6.25, 0.0, std::f64::consts::TAU);
+            let (cx, cy) = (w * 0.5, h * 0.5);
+            cr.arc(cx, cy, w.min(h) * 0.41, 0., std::f64::consts::TAU);
             let _ = cr.stroke();
-            cr.arc(w / 2.0, 5.0, 0.9, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, h * 0.32, 1.1, 0., std::f64::consts::TAU);
             let _ = cr.fill();
-            cr.set_line_width(1.5);
-            cr.move_to(w / 2.0, 7.6);
-            cr.line_to(w / 2.0, 11.0);
+            cr.set_line_width(1.9);
+            cr.move_to(cx, h * 0.48);
+            cr.line_to(cx, h * 0.71);
             let _ = cr.stroke();
         }
         HeaderIcon::Previous => {
