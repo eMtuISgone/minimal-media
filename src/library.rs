@@ -811,16 +811,29 @@ mod tests {
 
     #[test]
     fn case_only_name_differences_have_deterministic_order() {
+        use std::ffi::OsStr;
+
+        let mut names = [OsStr::new("ab.png"), OsStr::new("AB.png")];
+        names.sort_unstable_by(|a, b| super::compare_names(a, b));
+        assert_eq!(names, [OsStr::new("AB.png"), OsStr::new("ab.png")]);
+    }
+
+    #[test]
+    fn directory_scan_respects_filesystem_case_sensitivity() {
         let directory = TestDirectory::new();
         directory.add_file("ab.png", b"");
-        directory.add_file("AB.png", b"");
+        // Case sensitivity can vary by directory even on the same OS.
+        let alias = directory.path().join("AB.png").try_exists().unwrap();
+        if !alias {
+            directory.add_file("AB.png", b"");
+        }
 
         let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
-
-        assert_eq!(
-            item_names(&library),
-            vec!["AB.png".to_owned(), "ab.png".to_owned()]
-        );
+        if alias {
+            assert_eq!(item_names(&library), ["ab.png"]);
+        } else {
+            assert_eq!(item_names(&library), ["AB.png", "ab.png"]);
+        }
     }
 
     #[test]
