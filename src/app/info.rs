@@ -52,6 +52,14 @@ impl AppController {
         self.content
             .connect_get_child_position(move |overlay, child| {
                 let controller = weak.upgrade()?;
+                let is_info_panel = controller
+                    .info_panel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|panel| child == panel.root.upcast_ref::<gtk::Widget>());
+                if !is_info_panel {
+                    return None;
+                }
                 let width = 320.min(overlay.width());
                 let height = child
                     .measure(gtk::Orientation::Vertical, width)

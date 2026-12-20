@@ -1,6 +1,9 @@
 //! Compact toolbar/rail widget builders and Cairo vector tool icons for
 //! [`ImageEditor`](super::ImageEditor).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::prelude::*;
 use gtk::{Button, DrawingArea, ToggleButton};
@@ -10,9 +13,38 @@ use super::DrawTool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TopBarIcon {
     RotateCw,
+    Privacy,
     Undo,
     Redo,
     Reset,
+    Fullscreen,
+    ExitFullscreen,
+}
+
+pub(super) fn top_bar_fullscreen_button(tooltip: &str) -> (Button, Rc<Cell<bool>>, DrawingArea) {
+    let button = Button::new();
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.add_css_class("toolbar-icon-btn");
+
+    let active = Rc::new(Cell::new(false));
+    let active_draw = Rc::clone(&active);
+    let icon = DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        let kind = if active_draw.get() {
+            TopBarIcon::ExitFullscreen
+        } else {
+            TopBarIcon::Fullscreen
+        };
+        draw_top_bar_icon(cr, kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    (button, active, icon)
 }
 
 pub(super) fn top_bar_icon_button(icon_kind: TopBarIcon, tooltip: &str) -> Button {
@@ -57,6 +89,19 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
             cr.move_to(tip_x, tip_y - wing);
             cr.line_to(tip_x, tip_y);
             cr.line_to(tip_x - wing, tip_y);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::Privacy => {
+            cr.set_line_width(1.35);
+            cr.move_to(8.0, 1.25);
+            cr.line_to(14.0, 3.5);
+            cr.curve_to(14.0, 9.0, 13.0, 12.0, 8.0, 14.75);
+            cr.curve_to(3.0, 12.0, 2.0, 9.0, 2.0, 3.5);
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.move_to(5.5, 7.5);
+            cr.line_to(7.25, 9.25);
+            cr.line_to(10.75, 5.75);
             let _ = cr.stroke();
         }
         TopBarIcon::Undo => {
@@ -129,6 +174,50 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
 
             cr.arc(cx, cy, w.min(h) * 0.075, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
+        }
+        TopBarIcon::Fullscreen => {
+            let o = 0.16;
+            let i = 0.40;
+            let f = 0.84;
+            let k = 0.60;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * o, h * o);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * f, h * o);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * f, h * f);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * o, h * f);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
+        }
+        TopBarIcon::ExitFullscreen => {
+            let o = 0.16;
+            let i = 0.38;
+            let f = 0.84;
+            let k = 0.62;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * i, h * i);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * k, h * i);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * k, h * k);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * i, h * k);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
         }
     }
 }
@@ -276,7 +365,11 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     }
 }
 
-pub(super) fn mode_toggle(label: &str, tooltip: &str, group: Option<&ToggleButton>) -> ToggleButton {
+pub(super) fn mode_toggle(
+    label: &str,
+    tooltip: &str,
+    group: Option<&ToggleButton>,
+) -> ToggleButton {
     let button = ToggleButton::with_label(label);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");

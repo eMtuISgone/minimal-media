@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{info, warn};
 
@@ -367,10 +367,7 @@ impl PlaybackSession {
                 .map_err(|error| format!("Could not seek playback: {error}"))?;
         } else {
             self.pipeline
-                .seek_simple(
-                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                    position,
-                )
+                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
                 .map_err(|error| format!("Could not seek playback: {error}"))?;
         }
         self.finished.set(false);
@@ -423,8 +420,7 @@ impl PlaybackSession {
 
     /// Sets the output volume in the `0.0..=1.0` linear range.
     pub fn set_volume(&self, volume: f64) {
-        self.pipeline
-            .set_property("volume", volume.clamp(0.0, 1.0));
+        self.pipeline.set_property("volume", volume.clamp(0.0, 1.0));
     }
 
     /// Sets whether audio output is muted.
@@ -679,13 +675,11 @@ fn validate_segment_bounds(start: gst::ClockTime, end: gst::ClockTime) -> Result
 
 /// Checks whether `path` has a supported external subtitle extension.
 pub fn is_subtitle_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| {
-            SUBTITLE_EXTENSIONS
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        SUBTITLE_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+    })
 }
 
 /// Looks for a sidecar subtitle in the same folder matching `media_path`'s

@@ -472,7 +472,10 @@ mod tests {
         let error = commit_temporary_export(&temp, &destination, false)
             .expect_err("must refuse unconfirmed overwrite");
         assert!(error.contains("already exists"));
-        assert_eq!(fs::read(&destination).expect("original intact"), b"original");
+        assert_eq!(
+            fs::read(&destination).expect("original intact"),
+            b"original"
+        );
 
         commit_temporary_export(&temp, &destination, true).expect("confirmed overwrite succeeds");
         assert_eq!(fs::read(&destination).expect("overwritten"), b"replacement");

@@ -113,6 +113,12 @@ impl SizeControl {
         self.button.popover().is_some_and(|p| p.is_visible())
     }
 
+    pub fn close(&self) {
+        if self.is_open() {
+            self.button.popdown();
+        }
+    }
+
     pub fn show(&self, visible: bool) {
         if !visible && self.is_open() {
             self.button.popdown();
@@ -194,7 +200,19 @@ fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) ->
         choices.append(&preset);
     }
     body.append(&choices);
-    let popup = Popover::builder().child(&body).build();
+    let popup = Popover::builder().child(&body).autohide(false).build();
+    let esc = gtk::EventControllerKey::new();
+    let weak_esc = popup.downgrade();
+    esc.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            if let Some(popup) = weak_esc.upgrade() {
+                popup.popdown();
+            }
+            return gtk::glib::Propagation::Stop;
+        }
+        gtk::glib::Propagation::Proceed
+    });
+    popup.add_controller(esc);
     popup.add_css_class("edit-size-popup");
     let weak = entry.downgrade();
     size.connect_value_changed(move |adj| {

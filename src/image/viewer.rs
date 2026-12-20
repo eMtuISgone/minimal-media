@@ -238,7 +238,10 @@ impl ImageViewer {
     /// fresh from disk (used when an edited image overwrites an existing file
     /// or when a file is moved to trash).
     pub fn invalidate_cache(&self, path: &Path) {
-        self.inner.cache.borrow_mut().retain(|entry| entry.path != path);
+        self.inner
+            .cache
+            .borrow_mut()
+            .retain(|entry| entry.path != path);
     }
 
     /// Copies the currently displayed image (including any active viewer
@@ -783,7 +786,10 @@ pub(crate) fn copy_surface_to_clipboard(surface: &mut ImageSurface) -> Result<()
     Ok(())
 }
 
-fn render_rotated_surface(source: &ImageSurface, rotation_deg: i32) -> Result<ImageSurface, String> {
+fn render_rotated_surface(
+    source: &ImageSurface,
+    rotation_deg: i32,
+) -> Result<ImageSurface, String> {
     let sw = source.width().max(1);
     let sh = source.height().max(1);
     let (dw, dh) = if rotation_deg % 180 == 90 {
@@ -793,8 +799,8 @@ fn render_rotated_surface(source: &ImageSurface, rotation_deg: i32) -> Result<Im
     };
     let dst = ImageSurface::create(Format::ARgb32, dw, dh)
         .map_err(|error| format!("Could not allocate rotated surface: {error}"))?;
-    let cr = Context::new(&dst)
-        .map_err(|error| format!("Could not create Cairo context: {error}"))?;
+    let cr =
+        Context::new(&dst).map_err(|error| format!("Could not create Cairo context: {error}"))?;
     cr.translate(f64::from(dw) / 2.0, f64::from(dh) / 2.0);
     cr.rotate(f64::from(rotation_deg).to_radians());
     cr.translate(-f64::from(sw) / 2.0, -f64::from(sh) / 2.0);
@@ -815,10 +821,7 @@ fn cairo_argb32_to_rgba_bytes(
     Ok((pixels, stride as usize))
 }
 
-fn decode_worker(
-    shared: Arc<(Mutex<WorkerQueue>, Condvar)>,
-    response_tx: Sender<DecodeResponse>,
-) {
+fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>, response_tx: Sender<DecodeResponse>) {
     let (lock, condvar) = &*shared;
     loop {
         let request = {
@@ -1111,8 +1114,7 @@ mod tests {
 
     #[test]
     fn converts_rgb_and_rgba_pixels_safely_for_cairo() {
-        let (rgb, stride) =
-            to_cairo_pixels(&[10, 20, 30], 1, 1, 3, 3, false).expect("convert rgb");
+        let (rgb, stride) = to_cairo_pixels(&[10, 20, 30], 1, 1, 3, 3, false).expect("convert rgb");
         assert_eq!(stride, 4);
         assert_eq!(rgb, vec![30, 20, 10, 255]);
 

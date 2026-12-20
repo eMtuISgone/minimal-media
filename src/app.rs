@@ -39,7 +39,7 @@ const PLAYBACK_SETTLE: Duration = Duration::from_millis(160);
 
 const APP_ID: &str = "app.minimalmedia.viewer";
 const WINDOW_TITLE: &str = "Minimal Media";
-const FULLSCREEN_CHROME_HIDE_DELAY: Duration = Duration::from_millis(2500);
+const FULLSCREEN_CHROME_HIDE_DELAY: Duration = Duration::from_millis(3000);
 #[cfg(feature = "playback")]
 const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
 #[cfg(feature = "playback")]
@@ -136,6 +136,10 @@ struct AppController {
     next_button: Button,
     toolbar: ToolbarButtons,
     fullscreen_hide_source: RefCell<Option<SourceId>>,
+    fullscreen_icon_active: Rc<Cell<bool>>,
+    fullscreen_icon_area: DrawingArea,
+    chrome_visible: Cell<bool>,
+    suppress_motion_until: Cell<Option<Instant>>,
     last_pointer_pos: Cell<Option<(f64, f64)>>,
     #[cfg(feature = "playback")]
     player: PlayerView,
@@ -156,38 +160,32 @@ impl AppController {
 
         let open_button = toolbar_icon_button(HeaderIcon::Open, "Open a media file (Ctrl+O)");
         let previous_button =
-            toolbar_icon_button(HeaderIcon::Previous, "Previous media (Alt+Left / Page Up)");
+            overlay_nav_button(HeaderIcon::Previous, "Previous media (Alt+Left / Page Up)");
+        previous_button.set_halign(gtk::Align::Start);
+        previous_button.set_valign(gtk::Align::Center);
+        previous_button.set_margin_start(12);
         let next_button =
-            toolbar_icon_button(HeaderIcon::Next, "Next media (Alt+Right / Page Down)");
+            overlay_nav_button(HeaderIcon::Next, "Next media (Alt+Right / Page Down)");
+        next_button.set_halign(gtk::Align::End);
+        next_button.set_valign(gtk::Align::Center);
+        next_button.set_margin_end(12);
         let zoom_out_button = toolbar_icon_button(HeaderIcon::ZoomOut, "Zoom out (−)");
         let zoom_in_button = toolbar_icon_button(HeaderIcon::ZoomIn, "Zoom in (+)");
-        let fit_button = toolbar_icon_button(HeaderIcon::Fit, "Fit image to the view (0)");
-        let rotate_button =
-            toolbar_icon_button(HeaderIcon::RotateCw, "Rotate image clockwise");
-        let fullscreen_button = toolbar_button("Fullscreen", "Toggle fullscreen");
+        let rotate_button = toolbar_icon_button(HeaderIcon::RotateCw, "Rotate image clockwise");
+        let (fullscreen_button, fullscreen_icon_active, fullscreen_icon_area) =
+            fullscreen_icon_button("Toggle fullscreen");
         let info_button = toolbar_icon_button(HeaderIcon::Info, "Media information (I)");
         info_button.set_sensitive(false);
-        let edit_button = toolbar_button("Edit", "Open a media file to edit");
+        let edit_button = toolbar_icon_button(HeaderIcon::Edit, "Open a media file to edit");
         edit_button.set_sensitive(false);
 
         header_bar.pack_start(&open_button);
-        header_bar.pack_start(&previous_button);
-        header_bar.pack_start(&next_button);
         header_bar.pack_start(&info_button);
 
-        // `pack_end` arranges children right-to-left, so packing `zoom_in`
-        // before `zoom_out` places the zoom buttons together on the left.
-        header_bar.pack_end(&edit_button);
+        // `pack_end` arranges children right-to-left.
         header_bar.pack_end(&fullscreen_button);
-        #[cfg(feature = "image-edit")]
-        let privacy_button = toolbar_icon_button(
-            HeaderIcon::Privacy,
-            "Review private EXIF data and save a cleaned copy (JPEG, PNG, WebP)",
-        );
-        #[cfg(feature = "image-edit")]
-        header_bar.pack_end(&privacy_button);
+        header_bar.pack_end(&edit_button);
         header_bar.pack_end(&rotate_button);
-        header_bar.pack_end(&fit_button);
         header_bar.pack_end(&zoom_in_button);
         header_bar.pack_end(&zoom_out_button);
 
@@ -231,15 +229,29 @@ impl AppController {
         content.append(&viewer.widget());
 
         let content = gtk::Overlay::builder().child(&content).build();
+        content.add_overlay(&previous_button);
+        content.add_overlay(&next_button);
+
+        let root = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        root.append(&header_bar);
+        root.append(&content);
+
+        let empty_titlebar = gtk::Box::new(Orientation::Horizontal, 0);
+        empty_titlebar.set_visible(false);
+
         let window = ApplicationWindow::builder()
             .application(application)
             .title(WINDOW_TITLE)
             .default_width(900)
             .default_height(600)
-            .child(&content)
+            .child(&root)
             .build();
         window.add_css_class("minimal-media");
-        window.set_titlebar(Some(&header_bar));
+        window.set_titlebar(Some(&empty_titlebar));
 
         let controller = Self {
             window,
@@ -263,16 +275,17 @@ impl AppController {
             toolbar: ToolbarButtons {
                 open: open_button,
                 info: info_button,
-                #[cfg(feature = "image-edit")]
-                privacy: privacy_button,
                 fullscreen: fullscreen_button,
-                fit: fit_button,
                 zoom_out: zoom_out_button,
                 zoom_in: zoom_in_button,
                 rotate: rotate_button,
                 edit: edit_button,
             },
             fullscreen_hide_source: RefCell::new(None),
+            fullscreen_icon_active,
+            fullscreen_icon_area,
+            chrome_visible: Cell::new(true),
+            suppress_motion_until: Cell::new(None),
             last_pointer_pos: Cell::new(None),
             #[cfg(feature = "playback")]
             player,
@@ -339,16 +352,6 @@ impl AppController {
             gtk::glib::Propagation::Proceed
         });
 
-        #[cfg(feature = "image-edit")]
-        {
-            let weak = Rc::downgrade(self);
-            self.toolbar.privacy.connect_clicked(move |_| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.review_privacy();
-                }
-            });
-        }
-
         // GDK reports the Back/Forward side buttons as 8/9 on Linux.
         self.bind_navigation(&self.previous_button, 8, Self::navigate_previous);
         self.bind_navigation(&self.next_button, 9, Self::navigate_next);
@@ -372,13 +375,6 @@ impl AppController {
         self.toolbar.fullscreen.connect_clicked(move |_| {
             if let Some(controller) = weak.upgrade() {
                 controller.toggle_fullscreen();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.toolbar.fit.connect_clicked(move |_| {
-            if let Some(controller) = weak.upgrade() {
-                controller.viewer.fit();
             }
         });
 
@@ -440,6 +436,13 @@ impl AppController {
             self.image_editor.set_on_fullscreen_requested(move || {
                 if let Some(controller) = weak.upgrade() {
                     controller.toggle_fullscreen();
+                }
+            });
+
+            let weak = Rc::downgrade(self);
+            self.image_editor.set_on_privacy_requested(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.review_privacy();
                 }
             });
         }
@@ -755,7 +758,9 @@ impl AppController {
 
         let alert = gtk::AlertDialog::builder()
             .message("Move to Trash?")
-            .detail(format!("\"{file_name}\" will be moved to the system trash."))
+            .detail(format!(
+                "\"{file_name}\" will be moved to the system trash."
+            ))
             .modal(true)
             .cancel_button(0)
             .default_button(0)
@@ -922,7 +927,8 @@ impl AppController {
     #[cfg(feature = "image-edit")]
     fn finish_close_image_editor(&self) {
         self.image_stack.set_visible_child_name("view");
-        self.header_bar.set_visible(!self.is_fullscreen());
+        let show = !self.is_fullscreen() || self.chrome_visible.get();
+        self.header_bar.set_visible(show);
         self.update_navigation_buttons();
     }
 
@@ -931,7 +937,8 @@ impl AppController {
         if self.is_image_editor_open() {
             self.image_editor.close_and_clear();
             self.image_stack.set_visible_child_name("view");
-            self.header_bar.set_visible(!self.is_fullscreen());
+            let show = !self.is_fullscreen() || self.chrome_visible.get();
+            self.header_bar.set_visible(show);
         }
     }
 
@@ -1020,10 +1027,7 @@ impl AppController {
     #[cfg(not(feature = "trim"))]
     fn set_trim_chrome_visible(&self, _visible: bool) {}
 
-    fn confirm_before_media_switch(
-        self: &Rc<Self>,
-        on_confirmed: impl Fn(&Rc<Self>) + 'static,
-    ) {
+    fn confirm_before_media_switch(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
         #[cfg(feature = "image-edit")]
         if self.image_editor.is_saving() {
             return;
@@ -1103,20 +1107,17 @@ impl AppController {
 
     fn on_fullscreen_changed(self: &Rc<Self>) {
         let fullscreen = self.is_fullscreen();
+        self.fullscreen_icon_active.set(fullscreen);
+        self.fullscreen_icon_area.queue_draw();
         self.set_editor_fullscreen_state(fullscreen);
         if fullscreen {
-            self.toolbar.fullscreen.set_label("Exit Fullscreen");
             self.toolbar
                 .fullscreen
                 .set_tooltip_text(Some("Exit fullscreen (Esc)"));
-            let showing_info = self.info_panel.borrow().is_some();
-            self.set_fullscreen_chrome_visible(showing_info);
-            if showing_info {
-                self.schedule_fullscreen_hide();
-            }
+            self.set_fullscreen_chrome_visible(true);
+            self.schedule_fullscreen_hide();
         } else {
             self.cancel_fullscreen_hide_timer();
-            self.toolbar.fullscreen.set_label("Fullscreen");
             self.toolbar
                 .fullscreen
                 .set_tooltip_text(Some("Toggle fullscreen"));
@@ -1125,6 +1126,14 @@ impl AppController {
     }
 
     fn on_pointer_motion(self: &Rc<Self>, x: f64, y: f64) {
+        if self
+            .suppress_motion_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            self.last_pointer_pos.set(Some((x, y)));
+            return;
+        }
         let moved = match self.last_pointer_pos.get() {
             Some((prev_x, prev_y)) => (x - prev_x).hypot(y - prev_y) > 2.0,
             None => true,
@@ -1140,10 +1149,18 @@ impl AppController {
     }
 
     fn set_fullscreen_chrome_visible(&self, visible: bool) {
+        self.chrome_visible.set(visible);
+        if visible {
+            self.suppress_motion_until.set(None);
+        } else {
+            self.suppress_motion_until
+                .set(Some(Instant::now() + Duration::from_millis(200)));
+        }
         let editing = self.is_image_editor_open();
         self.header_bar.set_visible(visible && !editing);
         self.set_trim_chrome_visible(visible);
         self.set_player_chrome_visible(visible);
+        self.update_navigation_buttons();
         if visible || editing || !self.is_fullscreen() {
             self.content.set_cursor(None);
         } else {
@@ -1429,9 +1446,7 @@ impl AppController {
 
     fn update_navigation_buttons(&self) {
         let library = self.library.borrow();
-        let can_previous = library
-            .as_ref()
-            .is_some_and(MediaLibrary::can_go_previous);
+        let can_previous = library.as_ref().is_some_and(MediaLibrary::can_go_previous);
         let can_next = library.as_ref().is_some_and(MediaLibrary::can_go_next);
         let current_kind = library
             .as_ref()
@@ -1442,23 +1457,28 @@ impl AppController {
 
         #[cfg(feature = "image-edit")]
         {
-            self.toolbar.privacy.set_visible(has_image);
-            self.toolbar.privacy.set_sensitive(
-                !editing
-                    && !self.cleaning.get()
-                    && library
-                        .as_ref()
-                        .and_then(MediaLibrary::current)
-                        .is_some_and(|item| crate::image::privacy::supported(&item.path)),
-            );
+            let can_clean = has_image
+                && !self.cleaning.get()
+                && library
+                    .as_ref()
+                    .and_then(MediaLibrary::current)
+                    .is_some_and(|item| crate::image::privacy::supported(&item.path));
+            self.image_editor.set_privacy_sensitive(can_clean);
         }
+        let show_nav = !editing && (!self.is_fullscreen() || self.chrome_visible.get());
         self.toolbar.info.set_sensitive(current_kind.is_some());
+        self.previous_button.set_visible(show_nav && can_previous);
         self.previous_button.set_sensitive(can_previous);
+        self.next_button.set_visible(show_nav && can_next);
         self.next_button.set_sensitive(can_next);
-        self.toolbar.fit.set_sensitive(has_image && !editing);
-        self.toolbar.zoom_out.set_sensitive(has_image && !editing);
-        self.toolbar.zoom_in.set_sensitive(has_image && !editing);
-        self.toolbar.rotate.set_sensitive(has_image && !editing);
+
+        let show_image_tools = has_image && !editing;
+        self.toolbar.zoom_out.set_visible(show_image_tools);
+        self.toolbar.zoom_out.set_sensitive(show_image_tools);
+        self.toolbar.zoom_in.set_visible(show_image_tools);
+        self.toolbar.zoom_in.set_sensitive(show_image_tools);
+        self.toolbar.rotate.set_visible(show_image_tools);
+        self.toolbar.rotate.set_sensitive(show_image_tools);
 
         let (can_edit, edit_tooltip) = match current_kind {
             Some(MediaKind::Image) => (
@@ -1543,10 +1563,7 @@ impl Drop for AppController {
 struct ToolbarButtons {
     open: Button,
     info: Button,
-    #[cfg(feature = "image-edit")]
-    privacy: Button,
     fullscreen: Button,
-    fit: Button,
     zoom_out: Button,
     zoom_in: Button,
     rotate: Button,
@@ -1559,20 +1576,57 @@ enum HeaderIcon {
     Previous,
     Next,
     Info,
-    #[cfg(feature = "image-edit")]
-    Privacy,
     ZoomOut,
     ZoomIn,
-    Fit,
     RotateCw,
+    Edit,
+    Fullscreen,
+    ExitFullscreen,
 }
 
-fn toolbar_button(label: &str, tooltip: &str) -> Button {
-    let button = Button::with_label(label);
+fn overlay_nav_button(icon_kind: HeaderIcon, tooltip: &str) -> Button {
+    let button = Button::new();
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
-    button.add_css_class("toolbar-text-btn");
+    button.add_css_class("nav-overlay-btn");
+
+    let icon = DrawingArea::builder()
+        .content_width(20)
+        .content_height(20)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        draw_header_icon(cr, icon_kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
     button
+}
+
+fn fullscreen_icon_button(tooltip: &str) -> (Button, Rc<Cell<bool>>, DrawingArea) {
+    let button = Button::new();
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.add_css_class("toolbar-icon-btn");
+
+    let active = Rc::new(Cell::new(false));
+    let active_draw = Rc::clone(&active);
+    let icon = DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(move |_area, cr, width, height| {
+        let kind = if active_draw.get() {
+            HeaderIcon::ExitFullscreen
+        } else {
+            HeaderIcon::Fullscreen
+        };
+        draw_header_icon(cr, kind, f64::from(width), f64::from(height));
+    });
+    button.set_child(Some(&icon));
+    (button, active, icon)
 }
 
 fn toolbar_icon_button(icon_kind: HeaderIcon, tooltip: &str) -> Button {
@@ -1612,20 +1666,6 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.close_path();
             let _ = cr.stroke();
         }
-        #[cfg(feature = "image-edit")]
-        HeaderIcon::Privacy => {
-            cr.set_line_width(1.35);
-            cr.move_to(8.0, 1.25);
-            cr.line_to(14.0, 3.5);
-            cr.curve_to(14.0, 9.0, 13.0, 12.0, 8.0, 14.75);
-            cr.curve_to(3.0, 12.0, 2.0, 9.0, 2.0, 3.5);
-            cr.close_path();
-            let _ = cr.stroke();
-            cr.move_to(5.5, 7.5);
-            cr.line_to(7.25, 9.25);
-            cr.line_to(10.75, 5.75);
-            let _ = cr.stroke();
-        }
         HeaderIcon::Info => {
             cr.set_line_width(1.25);
             cr.arc(w / 2.0, h / 2.0, 6.25, 0.0, std::f64::consts::TAU);
@@ -1661,12 +1701,26 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.line_to(w * 0.50, h * 0.78);
             let _ = cr.stroke();
         }
-        HeaderIcon::Fit => {
-            // Four corner brackets representing fit-to-view
-            let o = 0.18;
-            let i = 0.38;
-            let f = 0.82;
-            let k = 0.62;
+        HeaderIcon::Edit => {
+            // Minimal diagonal pencil icon
+            cr.set_line_width(1.45);
+            cr.move_to(w * 0.66, h * 0.18);
+            cr.line_to(w * 0.82, h * 0.34);
+            cr.line_to(w * 0.38, h * 0.78);
+            cr.line_to(w * 0.18, h * 0.82);
+            cr.line_to(w * 0.22, h * 0.62);
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.move_to(w * 0.56, h * 0.28);
+            cr.line_to(w * 0.72, h * 0.44);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::Fullscreen => {
+            // Four outward corner brackets
+            let o = 0.16;
+            let i = 0.40;
+            let f = 0.84;
+            let k = 0.60;
             cr.move_to(w * o, h * i);
             cr.line_to(w * o, h * o);
             cr.line_to(w * i, h * o);
@@ -1681,6 +1735,29 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
 
             cr.move_to(w * i, h * f);
             cr.line_to(w * o, h * f);
+            cr.line_to(w * o, h * k);
+            let _ = cr.stroke();
+        }
+        HeaderIcon::ExitFullscreen => {
+            // Four inward corner brackets
+            let o = 0.16;
+            let i = 0.38;
+            let f = 0.84;
+            let k = 0.62;
+            cr.move_to(w * o, h * i);
+            cr.line_to(w * i, h * i);
+            cr.line_to(w * i, h * o);
+
+            cr.move_to(w * k, h * o);
+            cr.line_to(w * k, h * i);
+            cr.line_to(w * f, h * i);
+
+            cr.move_to(w * f, h * k);
+            cr.line_to(w * k, h * k);
+            cr.line_to(w * k, h * f);
+
+            cr.move_to(w * i, h * f);
+            cr.line_to(w * i, h * k);
             cr.line_to(w * o, h * k);
             let _ = cr.stroke();
         }

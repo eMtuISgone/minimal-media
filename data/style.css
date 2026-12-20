@@ -167,18 +167,85 @@ window.minimal-media label.trim-status {
 }
 
 window.minimal-media .edit-toolbar {
-  min-height: 30px;
-  padding: 3px 8px;
-  border-bottom: 1px solid #30343d;
-  background-color: #1e2129;
+  min-height: 34px;
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: #1c2028;
   background-image: none;
 }
 
+window.minimal-media .edit-toolbar separator {
+  background-color: rgba(255, 255, 255, 0.1);
+  margin: 4px 4px;
+}
+
+window.minimal-media .edit-toolbar button.edit-save-btn {
+  background-color: #2b72c9;
+  background-image: none;
+  color: #f4f7fb;
+  border: 1px solid rgba(114, 184, 255, 0.45);
+  border-radius: 6px;
+  padding: 2px 12px;
+  font-weight: 600;
+}
+
+window.minimal-media .edit-toolbar button.edit-save-btn:hover {
+  background-color: #3680db;
+}
+
+window.minimal-media .edit-toolbar button.edit-save-btn:disabled {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.08);
+  color: rgba(232, 234, 240, 0.35);
+}
+
+window.minimal-media .edit-toolbar button.edit-done-btn {
+  color: #d6dce8;
+  border-radius: 6px;
+  padding: 2px 10px;
+}
+
+window.minimal-media .edit-toolbar button.edit-done-btn:hover,
+window.minimal-media .edit-toolbar button.toolbar-icon-btn:hover,
+window.minimal-media headerbar button.toolbar-icon-btn:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+}
+
+window.minimal-media .edit-mode-group {
+  background-color: #13161c;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+window.minimal-media .edit-mode-group button.toolbar-text-btn {
+  min-height: 22px;
+  padding: 2px 10px;
+  border-radius: 5px;
+  color: #aeb7c7;
+  font-weight: 500;
+}
+
+window.minimal-media .edit-mode-group button.toolbar-text-btn:hover {
+  color: #eef2f8;
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+window.minimal-media .edit-mode-group button.toolbar-text-btn:checked {
+  background-color: rgba(78, 168, 255, 0.22);
+  color: #f2f7ff;
+  border: 1px solid rgba(78, 168, 255, 0.52);
+}
+
 window.minimal-media .edit-draw-sidebar {
-  min-width: 82px;
-  padding: 12px 8px;
-  border-left: 1px solid #30343d;
-  background-color: #1a1d24;
+  min-width: 88px;
+  padding: 10px 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: #171a21;
+}
+
+window.minimal-media .edit-draw-sidebar separator {
+  background-color: rgba(255, 255, 255, 0.08);
 }
 
 window.minimal-media button.edit-icon-tool {
@@ -186,35 +253,41 @@ window.minimal-media button.edit-icon-tool {
   min-width: 32px;
   min-height: 32px;
   padding: 4px;
-  border-radius: 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+window.minimal-media button.edit-icon-tool:hover {
+  background-color: rgba(255, 255, 255, 0.08);
 }
 
 window.minimal-media .edit-pens button.edit-icon-tool {
-  min-width: 22px;
+  min-width: 26px;
   min-height: 26px;
-  padding: 2px;
+  padding: 3px;
 }
 
 window.minimal-media button.edit-icon-tool:checked {
-  background-color: alpha(#52adf9, 0.24);
-  border: 1px solid alpha(#52adf9, 0.65);
+  background-color: rgba(78, 168, 255, 0.20);
+  border: 1px solid rgba(78, 168, 255, 0.58);
 }
 
 window.minimal-media menubutton.edit-size > button {
-  min-height: 30px;
-  padding: 3px 5px;
-  color: #edf3fa;
-  background: #272e39;
-  border: 1px solid #404d60;
-  border-radius: 8px;
-  font-size: 0.9em;
+  min-height: 28px;
+  padding: 2px 6px;
+  color: #e6ecf5;
+  background: #202530;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 7px;
+  font-size: 0.86em;
   font-variant-numeric: tabular-nums;
 }
 
 window.minimal-media menubutton.edit-size > button:hover,
 window.minimal-media menubutton.edit-size > button:checked {
-  background: #303e52;
-  border-color: #69b8ff;
+  background: #283446;
+  border-color: rgba(78, 168, 255, 0.65);
 }
 
 .edit-size .size-icon {
@@ -381,4 +454,25 @@ window.minimal-media entry.edit-color-hex-entry {
 .media-info button {
   color: #edf3f7;
   padding: 0;
+}
+
+.nav-overlay-btn {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    border-radius: 9999px;
+    background-color: rgba(18, 20, 26, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    opacity: 0.62;
+    transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
+}
+
+.nav-overlay-btn:hover {
+    opacity: 1.0;
+    background-color: rgba(28, 32, 42, 0.85);
+    border-color: rgba(255, 255, 255, 0.2);
+}
+
+.nav-overlay-btn:active {
+    background-color: rgba(40, 46, 60, 0.95);
 }

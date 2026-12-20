@@ -549,7 +549,11 @@ mod tests {
         let mut surface = ImageSurface::create(Format::ARgb32, 16, 16).expect("create surface");
         {
             let cr = Context::new(&surface).expect("context");
-            cr.set_source_rgb(0x42 as f64 / 255.0, 0x99 as f64 / 255.0, 0xE1 as f64 / 255.0);
+            cr.set_source_rgb(
+                0x42 as f64 / 255.0,
+                0x99 as f64 / 255.0,
+                0xE1 as f64 / 255.0,
+            );
             cr.paint().expect("paint");
         }
 
@@ -563,23 +567,19 @@ mod tests {
     #[test]
     fn applies_drawing_ops_in_place_and_defers_geometry_ops() {
         let surface = ImageSurface::create(Format::ARgb32, 40, 40).expect("create surface");
-        assert!(
-            !apply_operation_in_place(&surface, &EditOp::Rotate90Cw).expect("rotate check")
-        );
-        assert!(
-            apply_operation_in_place(
-                &surface,
-                &EditOp::Rect {
-                    x: 4.0,
-                    y: 4.0,
-                    width: 16.0,
-                    height: 16.0,
-                    color: EditColor::RED,
-                    line_width: 2.0,
-                },
-            )
-            .expect("rect in place")
-        );
+        assert!(!apply_operation_in_place(&surface, &EditOp::Rotate90Cw).expect("rotate check"));
+        assert!(apply_operation_in_place(
+            &surface,
+            &EditOp::Rect {
+                x: 4.0,
+                y: 4.0,
+                width: 16.0,
+                height: 16.0,
+                color: EditColor::RED,
+                line_width: 2.0,
+            },
+        )
+        .expect("rect in place"));
     }
 
     #[test]

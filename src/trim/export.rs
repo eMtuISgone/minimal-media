@@ -16,8 +16,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -486,9 +486,9 @@ fn run_export_pipeline(
                 .property("uri", uri.as_str())
                 .build()
                 .map_err(|error| format!("Could not create uridecodebin: {error}"))?;
-            pipeline
-                .add(&uridecodebin)
-                .map_err(|error| format!("Could not add uridecodebin to export pipeline: {error}"))?;
+            pipeline.add(&uridecodebin).map_err(|error| {
+                format!("Could not add uridecodebin to export pipeline: {error}")
+            })?;
             uridecodebin
         }
         TrimMode::FastCut => {
@@ -526,9 +526,8 @@ fn run_export_pipeline(
     }
 
     for stage in stages {
-        let factory = resolve_factory(stage).ok_or_else(|| {
-            format!("Missing GStreamer plugin element: {}.", stage.join(" or "))
-        })?;
+        let factory = resolve_factory(stage)
+            .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
         let element = gst::ElementFactory::make(factory)
             .build()
             .map_err(|error| format!("Could not create {factory}: {error}"))?;
@@ -590,10 +589,11 @@ fn run_export_pipeline(
         }
 
         let blocked_flag = Arc::clone(&pad_blocked_for_cb);
-        let probe_id = src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
-            blocked_flag.store(true, Ordering::Release);
-            gst::PadProbeReturn::Ok
-        });
+        let probe_id =
+            src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
+                blocked_flag.store(true, Ordering::Release);
+                gst::PadProbeReturn::Ok
+            });
 
         if let Some(probe_id) = probe_id {
             if let Ok(mut slot) = pending_for_cb.lock() {
@@ -706,10 +706,8 @@ fn run_export_pipeline(
                             gst::ClockTime::from_nseconds(request.range.end_ns()),
                         );
                         if !pad.send_event(seek_event) {
-                            return Err(
-                                "Could not seek source audio to the selected trim range."
-                                    .to_string(),
-                            );
+                            return Err("Could not seek source audio to the selected trim range."
+                                .to_string());
                         }
                     }
 
@@ -917,8 +915,8 @@ mod tests {
         ModeSpec,
     };
     use crate::trim::{TrimMode, TrimRange};
-    use gstreamer as gst;
     use gst::prelude::*;
+    use gstreamer as gst;
     use gtk::gio::prelude::FileExt;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1227,14 +1225,8 @@ mod tests {
         let source = dir.path().join("tagged.flac");
 
         // Build a valid 1x1 PNG in memory via GdkPixbuf (works headless).
-        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(
-            gtk::gdk_pixbuf::Colorspace::Rgb,
-            false,
-            8,
-            1,
-            1,
-        )
-        .expect("create 1x1 pixbuf");
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 1, 1)
+            .expect("create 1x1 pixbuf");
         let cover_png = pixbuf
             .save_to_bufferv("png", &[])
             .expect("encode 1x1 cover png");
@@ -1328,8 +1320,8 @@ mod tests {
         )
         .expect("flac trim export succeeds");
 
-        let (out_tags, out_duration) = inspect_audio_file_tags_and_duration(&destination)
-            .expect("inspect exported flac");
+        let (out_tags, out_duration) =
+            inspect_audio_file_tags_and_duration(&destination).expect("inspect exported flac");
         assert_eq!(
             out_tags
                 .get::<gst::tags::Title>()

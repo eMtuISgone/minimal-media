@@ -2,7 +2,7 @@
 use super::AppController;
 use crate::image::privacy;
 use crate::library::MediaLibrary;
-use gtk::{gio, glib, prelude::*, AlertDialog};
+use gtk::{gio, glib, AlertDialog};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -26,7 +26,7 @@ impl AppController {
             return;
         }
         self.close_info();
-        self.toolbar.privacy.set_sensitive(false);
+        self.image_editor.set_privacy_sensitive(false);
         let controller = Rc::clone(self);
         glib::MainContext::default().spawn_local(async move {
             let result = controller.clean_copy(source).await;

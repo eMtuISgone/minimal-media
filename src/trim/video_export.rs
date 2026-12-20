@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gstreamer as gst;
 use gst::prelude::*;
+use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{debug, info};
 
@@ -466,8 +466,8 @@ fn connect_av_discovery(
         };
 
         if caps_name.starts_with("video/") && !video_seen_cb.swap(true, Ordering::AcqRel) {
-            if let Some(probe_id) =
-                src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
+            if let Some(probe_id) = src_pad
+                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
                     gst::PadProbeReturn::Ok
                 })
             {
@@ -479,8 +479,8 @@ fn connect_av_discovery(
                 }
             }
         } else if caps_name.starts_with("audio/") && !audio_seen_cb.swap(true, Ordering::AcqRel) {
-            if let Some(probe_id) =
-                src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
+            if let Some(probe_id) = src_pad
+                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
                     gst::PadProbeReturn::Ok
                 })
             {
@@ -523,9 +523,8 @@ fn attach_stream_branch(
         elements.push(super::join::stage(ranges, audio)?);
     }
     for stage in stages {
-        let factory = resolve_factory(stage).ok_or_else(|| {
-            format!("Missing GStreamer plugin element: {}.", stage.join(" or "))
-        })?;
+        let factory = resolve_factory(stage)
+            .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
         let element = gst::ElementFactory::make(factory)
             .build()
             .map_err(|error| format!("Could not create {factory}: {error}"))?;
@@ -561,8 +560,8 @@ fn attach_stream_branch(
 mod tests {
     use super::{export_video_sync, lookup_video_entry, probe_video_export_capabilities};
     use crate::trim::{ExportRequest, TrimMode, TrimRange};
-    use gstreamer as gst;
     use gst::prelude::*;
+    use gstreamer as gst;
     use gtk::gio::prelude::FileExt;
     use std::fs;
     use std::path::{Path, PathBuf};

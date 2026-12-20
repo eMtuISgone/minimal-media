@@ -190,9 +190,7 @@ impl MediaLibrary {
         }
 
         let next_index = match self.current_index {
-            Some(current) if current == removed_index => {
-                removed_index.min(self.items.len() - 1)
-            }
+            Some(current) if current == removed_index => removed_index.min(self.items.len() - 1),
             Some(current) if current > removed_index => current - 1,
             Some(current) => current.min(self.items.len() - 1),
             None => return None,
@@ -420,10 +418,8 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             let id = NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "minimal-media-test-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("minimal-media-test-{}-{id}", std::process::id()));
             fs::create_dir_all(&path).expect("create test directory");
             Self(path)
         }

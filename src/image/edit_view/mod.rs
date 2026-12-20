@@ -37,7 +37,10 @@ use super::edit_render::{
 };
 use color_picker::ColorPicker;
 use size_control::{SizeControl, SizeKind};
-use widgets::{flat_button, icon_tool_toggle, mode_toggle, top_bar_icon_button, TopBarIcon};
+use widgets::{
+    flat_button, icon_tool_toggle, mode_toggle, top_bar_fullscreen_button, top_bar_icon_button,
+    TopBarIcon,
+};
 
 type SavedCallback = Box<dyn Fn(&Path)>;
 type ClosedCallback = Box<dyn Fn()>;
@@ -122,7 +125,10 @@ pub(super) struct ImageEditorInner {
     undo_button: Button,
     redo_button: Button,
     reset_button: Button,
+    privacy_button: Button,
     fullscreen_button: Button,
+    fullscreen_icon_active: Rc<Cell<bool>>,
+    fullscreen_icon_area: DrawingArea,
     save_button: Button,
     saving: Cell<bool>,
     color_grid: Grid,
@@ -152,6 +158,7 @@ pub(super) struct ImageEditorInner {
     pub(super) on_saved: RefCell<Option<SavedCallback>>,
     pub(super) on_closed: RefCell<Option<ClosedCallback>>,
     on_fullscreen: RefCell<Option<FullscreenCallback>>,
+    on_privacy: RefCell<Option<FullscreenCallback>>,
 }
 
 /// Interactive non-destructive image editor widget.
@@ -184,9 +191,17 @@ impl ImageEditor {
         );
         pan_btn.set_active(true);
         let crop_btn = mode_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
-        let draw_btn = mode_toggle("Draw", "Toggle drawing & annotation sidebar", Some(&pan_btn));
+        let draw_btn = mode_toggle(
+            "Draw",
+            "Toggle drawing & annotation sidebar",
+            Some(&pan_btn),
+        );
 
         let rotate_btn = top_bar_icon_button(TopBarIcon::RotateCw, "Rotate 90° clockwise");
+        let privacy_button = top_bar_icon_button(
+            TopBarIcon::Privacy,
+            "Review private EXIF data and save a cleaned copy (JPEG, PNG, WebP)",
+        );
         let undo_button = top_bar_icon_button(TopBarIcon::Undo, "Undo last edit (Ctrl+Z)");
         let redo_button = top_bar_icon_button(TopBarIcon::Redo, "Redo edit (Ctrl+Shift+Z)");
         let reset_button = top_bar_icon_button(TopBarIcon::Reset, "Discard all edits");
@@ -194,26 +209,35 @@ impl ImageEditor {
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
 
-        let fullscreen_button = flat_button("Fullscreen", "Toggle fullscreen");
+        let (fullscreen_button, fullscreen_icon_active, fullscreen_icon_area) =
+            top_bar_fullscreen_button("Toggle fullscreen");
         let save_button = Button::with_label("Save…");
         save_button.add_css_class("toolbar-text-btn");
+        save_button.add_css_class("edit-save-btn");
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
+        done_button.add_css_class("edit-done-btn");
 
-        // Left: session actions; Right: history, rotate, and mode toggles (next to Draw rail).
+        let mode_group = gtk::Box::new(Orientation::Horizontal, 2);
+        mode_group.add_css_class("edit-mode-group");
+        mode_group.append(&pan_btn);
+        mode_group.append(&crop_btn);
+        mode_group.append(&draw_btn);
+
+        // Left: session actions; Right: history, tools, mode switcher, and fullscreen.
         top_bar.append(&done_button);
         top_bar.append(&save_button);
-        top_bar.append(&fullscreen_button);
         top_bar.append(&spacer);
         top_bar.append(&undo_button);
         top_bar.append(&redo_button);
         top_bar.append(&reset_button);
         top_bar.append(&Separator::new(Orientation::Vertical));
         top_bar.append(&rotate_btn);
+        top_bar.append(&privacy_button);
         top_bar.append(&Separator::new(Orientation::Vertical));
-        top_bar.append(&pan_btn);
-        top_bar.append(&crop_btn);
-        top_bar.append(&draw_btn);
+        top_bar.append(&mode_group);
+        top_bar.append(&Separator::new(Orientation::Vertical));
+        top_bar.append(&fullscreen_button);
 
         // Workspace: Canvas overlay on left + collapsible compact Draw rail on right.
         let workspace = gtk::Box::builder()
@@ -285,8 +309,7 @@ impl ImageEditor {
 
         let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw, blur or pixelate");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
-        let ellipse_btn =
-            icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
+        let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
         let arrow_btn = icon_tool_toggle(
             DrawTool::Arrow,
             "Draw an arrow, then drag it or its endpoints",
@@ -414,7 +437,10 @@ impl ImageEditor {
             undo_button,
             redo_button,
             reset_button,
+            privacy_button,
             fullscreen_button,
+            fullscreen_icon_active,
+            fullscreen_icon_area,
             save_button,
             saving: Cell::new(false),
             color_grid,
@@ -444,6 +470,7 @@ impl ImageEditor {
             on_saved: RefCell::new(None),
             on_closed: RefCell::new(None),
             on_fullscreen: RefCell::new(None),
+            on_privacy: RefCell::new(None),
         });
 
         let weak = Rc::downgrade(&inner);
@@ -484,14 +511,22 @@ impl ImageEditor {
         *self.inner.on_fullscreen.borrow_mut() = Some(Box::new(callback));
     }
 
+    pub fn set_on_privacy_requested(&self, callback: impl Fn() + 'static) {
+        *self.inner.on_privacy.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn set_privacy_sensitive(&self, sensitive: bool) {
+        self.inner.privacy_button.set_sensitive(sensitive);
+    }
+
     pub fn set_fullscreen_active(&self, active: bool) {
+        self.inner.fullscreen_icon_active.set(active);
+        self.inner.fullscreen_icon_area.queue_draw();
         if active {
-            self.inner.fullscreen_button.set_label("Exit Fullscreen");
             self.inner
                 .fullscreen_button
                 .set_tooltip_text(Some("Exit fullscreen (Esc)"));
         } else {
-            self.inner.fullscreen_button.set_label("Fullscreen");
             self.inner
                 .fullscreen_button
                 .set_tooltip_text(Some("Toggle fullscreen"));
@@ -680,6 +715,15 @@ impl ImageEditorInner {
         });
 
         let weak = Rc::downgrade(self);
+        self.privacy_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                if let Some(callback) = inner.on_privacy.borrow().as_ref() {
+                    callback();
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
         self.fullscreen_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 if let Some(callback) = inner.on_fullscreen.borrow().as_ref() {
@@ -702,13 +746,43 @@ impl ImageEditorInner {
             }
         });
 
+        let dismiss_popups = gtk::GestureClick::new();
+        dismiss_popups.set_button(0);
+        dismiss_popups.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        self.area
-            .set_draw_func(move |_area, cr, width, height| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.draw(cr, width, height);
+        dismiss_popups.connect_pressed(move |_gesture, _, x, y| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let picked = inner.root.pick(x, y, gtk::PickFlags::DEFAULT);
+            let controls: [&SizeControl; 8] = [
+                &inner.brushes.pen_width,
+                &inner.brushes.width,
+                &inner.brushes.blur_strength,
+                &inner.brushes.pixel_strength,
+                &inner.eraser_width,
+                &inner.eraser_opacity,
+                &inner.stroke_width,
+                &inner.font_size,
+            ];
+            for control in controls {
+                let on_trigger = picked.as_ref().is_some_and(|w| {
+                    w == control.button.upcast_ref::<gtk::Widget>()
+                        || w.is_ancestor(&control.button)
+                });
+                if !on_trigger {
+                    control.close();
                 }
-            });
+            }
+        });
+        self.root.add_controller(dismiss_popups);
+
+        let weak = Rc::downgrade(self);
+        self.area.set_draw_func(move |_area, cr, width, height| {
+            if let Some(inner) = weak.upgrade() {
+                inner.draw(cr, width, height);
+            }
+        });
 
         self.install_canvas_controllers();
     }

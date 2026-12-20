@@ -11,9 +11,8 @@ use gtk::gio;
 use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
-    Button, CheckButton, EventControllerLegacy, EventControllerScroll,
-    EventControllerScrollFlags, FileFilter, Label, MenuButton, Orientation, Popover,
-    PropagationPhase, Scale, Separator,
+    Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
+    FileFilter, Label, MenuButton, Orientation, Popover, PropagationPhase, Scale, Separator,
 };
 use tracing::{info, warn};
 
@@ -446,7 +445,8 @@ impl PlayerViewInner {
         self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
         self.play_pause_button.set_sensitive(true);
-        self.tracks_button.set_visible(item.kind == MediaKind::Video);
+        self.tracks_button
+            .set_visible(item.kind == MediaKind::Video);
         self.reset_seek_bar();
 
         let is_audio = item.kind == MediaKind::Audio;
@@ -491,8 +491,7 @@ impl PlayerViewInner {
             }
             Err(error) => {
                 warn!(path = %item.path.display(), %error, "Could not start media playback");
-                self.picture
-                    .set_paintable(None::<&gtk::gdk::Paintable>);
+                self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
                 self.status.set_text(&error);
                 self.play_pause_button.set_sensitive(false);
                 self.tracks_button.set_visible(false);
@@ -553,11 +552,7 @@ impl PlayerViewInner {
         }
 
         if should_resume {
-            let resume_result = self
-                .session
-                .borrow()
-                .as_ref()
-                .map(PlaybackSession::resume);
+            let resume_result = self.session.borrow().as_ref().map(PlaybackSession::resume);
             match resume_result {
                 Some(Ok(())) => {
                     self.desired_playing.set(true);
@@ -660,8 +655,7 @@ impl PlayerViewInner {
         self.desired_playing.set(false);
         self.stop_progress_timer();
         let was_active = self.session.borrow_mut().take().is_some();
-        self.picture
-            .set_paintable(None::<&gtk::gdk::Paintable>);
+        self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
         self.audio_card.set_visible(false);
         self.audio_title.set_text("");
         self.audio_duration_label.set_text("");
@@ -981,11 +975,7 @@ impl PlayerViewInner {
         self.apply_progress(duration, duration);
     }
 
-    fn apply_progress(
-        &self,
-        position: Option<gst::ClockTime>,
-        duration: Option<gst::ClockTime>,
-    ) {
+    fn apply_progress(&self, position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) {
         match duration {
             Some(duration) if duration > gst::ClockTime::ZERO => {
                 let duration_secs = duration.nseconds() as f64 / 1_000_000_000.0;
@@ -996,10 +986,8 @@ impl PlayerViewInner {
                     self.seek_scale.set_range(0.0, duration_secs);
                     self.seek_scale_duration.set(Some(duration));
                     if self.audio_card.is_visible() {
-                        self.audio_duration_label.set_text(&format!(
-                            "Duration: {}",
-                            format_seconds(duration.seconds())
-                        ));
+                        self.audio_duration_label
+                            .set_text(&format!("Duration: {}", format_seconds(duration.seconds())));
                     }
                 }
                 self.seek_scale.set_value(position_secs);
@@ -1169,11 +1157,7 @@ fn ui_volume_to_linear(volume: f64) -> f64 {
     clamped * clamped * clamped
 }
 
-fn compute_relative_seek_seconds(
-    current_secs: f64,
-    duration_secs: f64,
-    delta_seconds: f64,
-) -> f64 {
+fn compute_relative_seek_seconds(current_secs: f64, duration_secs: f64, delta_seconds: f64) -> f64 {
     let max_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
         duration_secs
     } else {
@@ -1198,10 +1182,7 @@ fn format_seconds(total_seconds: u64) -> String {
     format!("{minutes}:{seconds:02}")
 }
 
-fn format_progress(
-    position: Option<gst::ClockTime>,
-    duration: Option<gst::ClockTime>,
-) -> String {
+fn format_progress(position: Option<gst::ClockTime>, duration: Option<gst::ClockTime>) -> String {
     match duration {
         Some(duration) if duration > gst::ClockTime::ZERO => {
             let duration_secs = duration.seconds();
