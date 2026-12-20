@@ -63,6 +63,11 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-gtk4
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-webp-pixbuf-loader
+            mingw-w64-ucrt-x86_64-libheif
+            mingw-w64-ucrt-x86_64-libavif
+            mingw-w64-ucrt-x86_64-libjxl
             mingw-w64-ucrt-x86_64-gstreamer
             mingw-w64-ucrt-x86_64-gst-plugins-base
             mingw-w64-ucrt-x86_64-gst-plugins-good
@@ -76,3 +81,34 @@ jobs:
         run: cargo build --locked --bin mm
       - name: Test Windows application
         run: cargo test --locked
+      - name: Compile portable binaries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        run: |
+          cargo build --release --locked --bin mm
+          rustc --edition 2021 -C opt-level=s -C strip=symbols scripts/windows/launcher.rs -o target/launcher.exe
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/packages.txt
+          echo "UCRT_ROOT=$(cygpath -w /ucrt64)" >> "$GITHUB_ENV"
+      - name: Collect runtime and fonts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        shell: pwsh
+        run: python scripts/windows/package.py
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        with:
+          name: windows-portable
+          path: dist/Minimal-Media-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  portable-test:
+    needs: windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - name: Open an image on a fresh Windows runner
+        run: python scripts/windows/smoke.py

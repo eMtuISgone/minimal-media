@@ -1,0 +1,70 @@
+"""Exercise the extracted ZIP on a fresh Windows runner with no MSYS2 setup."""
+import ctypes as c
+from ctypes import wintypes as w
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+import zipfile
+
+base = Path(os.environ["RUNNER_TEMP"]) / "Taşınabilir test"
+with zipfile.ZipFile("Minimal-Media-Windows-x64.zip") as archive:
+    archive.extractall(base)
+root = base / "Minimal Media"
+image = base / "şehir fotoğrafı #1.png"
+shutil.copyfile("data/screenshots/ss1.png", image)
+os.chdir(base)
+os.environ["PATH"] = os.pathsep.join([str(Path(os.environ["WINDIR"]) / "System32"), os.environ["WINDIR"]])
+user = c.WinDLL("user32")
+callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+user.EnumWindows.argtypes = [callback, w.LPARAM]
+user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+user.IsWindowVisible.argtypes = [w.HWND]
+user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+windows = []
+
+
+@callback
+def find_window(hwnd, _):
+    title = c.create_unicode_buffer(512)
+    user.GetWindowTextW(hwnd, title, len(title))
+    if user.IsWindowVisible(hwnd) and image.name in title.value:
+        windows.append(hwnd)
+    return True
+
+
+with open("app.log", "wb") as log:
+    subprocess.run([root / "Minimal Media.exe", image], stdout=log, stderr=log, check=True, timeout=30)
+    for _ in range(60):
+        time.sleep(0.5)
+        user.EnumWindows(find_window, 0)
+        if windows:
+            user.PostMessageW(windows[0], 0x0010, 0, 0)  # WM_CLOSE
+            break
+time.sleep(1)
+output = Path("app.log").read_text(encoding="utf8", errors="replace")
+print(output)
+if not windows:
+    raise RuntimeError("The application did not show the image window")
+if "Fira Sans available" not in output or "Failed to register portable font" in output:
+    raise RuntimeError("Portable font registration failed")
+
+# Load only bundled libraries and plugins, from the relocated folder.
+os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
+os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"] = str(root / "lib/gstreamer-1.0")
+os.environ["GST_PLUGIN_SCANNER_1_0"] = str(root / "libexec/gstreamer-1.0/gst-plugin-scanner.exe")
+os.environ["GST_REGISTRY_1_0"] = str(base / "registry.bin")
+os.environ["GDK_PIXBUF_MODULE_FILE"] = str(root / "lib/gdk-pixbuf-2.0/2.10.0/loaders.cache")
+with os.add_dll_directory(str(root / "bin")):
+    pixbuf = c.CDLL(str(root / "bin/libgdk_pixbuf-2.0-0.dll"))
+    pixbuf.gdk_pixbuf_new_from_file.restype = c.c_void_p
+    if not pixbuf.gdk_pixbuf_new_from_file(bytes(str(image), "utf8"), None):
+        raise RuntimeError("Bundled PNG decoder failed")
+    gst = c.CDLL(str(root / "bin/libgstreamer-1.0-0.dll"))
+    gst.gst_init(None, None)
+    gst.gst_element_factory_find.restype = c.c_void_p
+    for element in "gtk4paintablesink playbin uridecodebin appsink wasapi2sink avdec_h264 avenc_aac x264enc mp4mux matroskamux lamemp3enc wavenc flacenc vorbisenc".split():
+        if not gst.gst_element_factory_find(element.encode()):
+            raise RuntimeError(f"Missing GStreamer element {element}")
+        print("Found", element)

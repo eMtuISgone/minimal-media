@@ -5,6 +5,8 @@ pub(crate) mod icons;
 mod info;
 #[cfg(feature = "image-edit")]
 mod privacy;
+#[cfg(all(windows, feature = "image-edit"))]
+mod windows_fonts;
 
 use std::cell::{Cell, RefCell};
 #[cfg(any(feature = "trim", feature = "image-edit"))]
@@ -178,7 +180,11 @@ pub fn run() -> gtk::glib::ExitCode {
         .build();
     let controller_slot: Rc<RefCell<Option<Rc<AppController>>>> = Rc::new(RefCell::new(None));
 
-    application.connect_startup(|_| load_application_css());
+    application.connect_startup(|_| {
+        #[cfg(all(windows, feature = "image-edit"))]
+        windows_fonts::load();
+        load_application_css();
+    });
 
     let activate_slot = Rc::clone(&controller_slot);
     application.connect_activate(move |app| {
