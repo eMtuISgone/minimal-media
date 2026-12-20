@@ -55,16 +55,26 @@
 
 ---
 
+## Downloads
+
+Get the [latest release](https://github.com/eMtuISgone/minimal-media/releases/latest).
+Verify downloads with the SHA-256 hashes in `SHA256SUMS.txt`.
+
+- **Linux x86-64 AppImage** includes Fira Sans. Run `chmod +x MinimalMedia-*.AppImage`
+  on the downloaded file and open it.
+- **Linux x86-64 tar.gz** uses system fonts, GTK4 and GStreamer (see the
+  prerequisites below). Extract it and run `./target/release/mm` from its folder.
+- **Windows x64 ZIP** includes the runtime and Fira Sans.
+
 ## Windows x86-64 (experimental)
 
-### Portable test build
+### Portable build
 
-Extract **Minimal-Media-Windows-x64.zip** in full and open **Minimal Media.exe**
+Extract the **Windows x64 ZIP** in full and open **Minimal Media.exe**
 from the extracted folder. You can also drop a file onto the launcher.
 Keep all subfolders together. GTK, GStreamer, image loaders and Fira Sans
 are included. The fonts load privately for this app. Use a local NTFS
-folder for exports. These unsigned test builds are produced on the
-`windows` branch and checked on a separate Windows runner.
+folder for exports. The unsigned build is checked on a separate Windows runner.
 
 ### Building from source
 

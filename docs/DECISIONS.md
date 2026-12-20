@@ -321,3 +321,11 @@ GStreamer runtime for its child process. Load Fira Sans privately through
 Pango so testing needs no system font installation. Keep the archive as a
 temporary CI artifact and test it on a separate Windows runner without the
 build environment before sharing it.
+
+## Versioned desktop releases
+
+A version tag matching Cargo.toml builds the Linux AppImage and lightweight
+tar.gz and runs CI including the Windows portable archive test. Publish all
+three packages together with SHA-256 checksums. AppImage uses a private
+Fontconfig configuration to include the same verified Fira Sans files as
+Windows. The lightweight Linux archive uses system fonts.

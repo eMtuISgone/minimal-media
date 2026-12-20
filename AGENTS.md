@@ -83,6 +83,8 @@ Notes:
   GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
   Pushes to windows also produce a portable test ZIP using scripts/windows/
   and verify it on a separate runner. Keep bundled fonts private to the app.
+  Release tags run CI and package Linux and Windows before publishing.
+  Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
 ## 4. Code map
 

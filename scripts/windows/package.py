@@ -8,7 +8,7 @@ import subprocess
 import urllib.request
 import zipfile
 
-PREFIX = Path(os.environ["UCRT_ROOT"])
+PREFIX = Path(os.environ.get("UCRT_ROOT", ""))
 OUT = Path("dist/Minimal Media")
 PIXBUF = Path("lib/gdk-pixbuf-2.0/2.10.0")
 # File playback, subtitles, audio devices and the encoders used by trim.
@@ -61,8 +61,7 @@ def dependencies():
                 raise RuntimeError(f"Missing imported DLL {name}")
 
 
-def fonts():
-    folder = OUT / "share/fonts/minimal-media"
+def fonts(folder):
     folder.mkdir(parents=True)
     for name, digest in FONTS.items():
         url = "https://raw.githubusercontent.com/google/fonts/main/ofl/firasans/" + name
@@ -74,12 +73,14 @@ def fonts():
 
 
 def main():
+    if not os.environ.get("UCRT_ROOT"):
+        raise RuntimeError("Set UCRT_ROOT to the UCRT64 prefix")
     (OUT / "bin").mkdir(parents=True)
     shutil.copy2("target/release/mm.exe", OUT / "bin")
     shutil.copy2("target/launcher.exe", OUT / "Minimal Media.exe")
     shutil.copy2("LICENSE", OUT)
     shutil.copy2("scripts/windows/README.txt", OUT)
-    fonts()
+    fonts(OUT / "share/fonts/minimal-media")
     for name in PLUGINS:
         copy(f"lib/gstreamer-1.0/libgst{name}.dll")
     copy("libexec/gstreamer-1.0/gst-plugin-scanner.exe")

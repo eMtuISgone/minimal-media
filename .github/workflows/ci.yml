@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, windows]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -82,18 +83,18 @@ jobs:
       - name: Test Windows application
         run: cargo test --locked
       - name: Compile portable binaries
-        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
         run: |
           cargo build --release --locked --bin mm
           rustc --edition 2021 -C opt-level=s -C strip=symbols scripts/windows/launcher.rs -o target/launcher.exe
           pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/packages.txt
           echo "UCRT_ROOT=$(cygpath -w /ucrt64)" >> "$GITHUB_ENV"
       - name: Collect runtime and fonts
-        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
         shell: pwsh
         run: python scripts/windows/package.py
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
         with:
           name: windows-portable
           path: dist/Minimal-Media-Windows-x64.zip
@@ -103,7 +104,7 @@ jobs:
 
   portable-test:
     needs: windows
-    if: github.event_name == 'push' && github.ref == 'refs/heads/windows'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
