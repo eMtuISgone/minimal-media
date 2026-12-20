@@ -305,3 +305,11 @@ Keep the Text tool active between placements. Commit a nonempty draft when
 another position is chosen. Draw the empty frame and caret on the canvas
 only. Preserve separate pen and shape widths, both initially 10 px, and
 start the eraser at 96 px.
+
+## Initial Windows x86-64 support
+
+Use MSYS2 UCRT64 to keep Rust, GTK4 and GStreamer on the same ABI. Check
+gtk4paintablesink before building. Use the Windows GUI subsystem for release
+builds and keep a debug console for diagnostics. Prefer ordinary drive and
+UNC paths for GIO only when resolving them returns the same canonical path.
+Keep the existing race-safe hard-link publication on Windows.
