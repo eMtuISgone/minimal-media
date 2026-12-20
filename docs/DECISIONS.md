@@ -262,15 +262,3 @@ Request a clipboard texture asynchronously on Ctrl+V. Use premultiplied
 ARGB and the same retained size limit, task cancellation and placement as
 file insertion. The full clipboard texture and conversion surface can exist
 temporarily. Leave text-field shortcuts to GTK.
-
-## Editor layout and experimental Windows builds
-
-Keep the three editor modes centered and reserve the left group for session
-and history actions. Pair related tools in the right rail and scroll it
-vertically when necessary. The application CSS shares dark surface colors
-and a single blue accent across editor controls and popovers.
-
-Use MSYS2 UCRT64 for Windows x86-64 builds, including Rust, GTK and the
-GStreamer GTK4 sink from gst-plugins-rs. Keep the existing Cargo dependencies
-and the safe hard-link publication fallback. Windows builds require the
-MSYS2 runtime packages. A standalone installer is outside this build path.

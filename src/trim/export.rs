@@ -1147,11 +1147,8 @@ mod tests {
         let len = u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap()) as usize;
         assert_eq!(len, 16000);
         let pcm = bytes[idx + 4..idx + 4 + len]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes);
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]));
         assert!(pcm.eq((1000..5000).chain(11000..15000)));
     }
 

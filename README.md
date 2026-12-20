@@ -1,7 +1,7 @@
 <div align="center">
   <img src="data/icons/app.minimalmedia.viewer.svg" alt="Minimal Media Icon" width="96" height="96" />
   <h1>Minimal Media (<code>mm</code>)</h1>
-  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux, with experimental Windows builds.</p>
+  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux.</p>
 </div>
 
 ## Screenshots
@@ -26,7 +26,6 @@
   - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
   - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
   - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
-  - Choose Pan, Crop or Draw in the middle of the editor toolbar. In Draw, scroll the right panel if the window is short.
   - In Draw, select a pen or shape for stroke width (1–48 px), or Text for font size (10–160 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
   - Choose **Draw → Text** and click the image to type at that point. Click the font name and type any part of a family name. Click a result or press Enter for the first match, then continue typing in the same draft. Adjust size and toggle bold or italic. Use Shift+Enter for a new line. Enter, Apply or clicking outside accepts nonempty text. Esc or Cancel discards the draft. Click existing text with the Text tool or double-click it in Pan or idle Draw to edit it during the session.
   - **Draw → Freehand** offers a round pen, a highlighter (40% opacity) and a dashed pen. All three create editable strokes and start at 10 px. A circular outline follows the pointer and shows the brush diameter at the current zoom. Shapes keep a separate width.
@@ -52,25 +51,7 @@
 
 ---
 
-## Windows (experimental, x86-64)
-
-Install [MSYS2](https://www.msys2.org/) and open its **UCRT64** terminal.
-Update with `pacman -Syu` and reopen UCRT64 if prompted. From the repository root run
-
-```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,adwaita-icon-theme,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-plugins-rs,gst-libav}
-gst-inspect-1.0 gtk4paintablesink
-cargo build --release --locked
-./target/release/mm.exe
-```
-
-Launch from UCRT64 so GTK and GStreamer can find their DLLs, themes and
-plugins. The executable alone is not portable. Use a local NTFS folder for
-exports because publishing a new file requires hard links. Before release,
-test opening a file with spaces and Unicode in its name, drawing and saving
-a copy, cancelling an overwrite, video playback with sound and trim export.
-
-## 1. Linux prerequisites
+## 1. Prerequisites
 
 On **Arch / CachyOS**, install Rust, GTK4, build tools, and GStreamer plugins:
 

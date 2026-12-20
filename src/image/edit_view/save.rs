@@ -169,7 +169,7 @@ impl ImageEditorInner {
             let result = match snapshot {
                 Ok(pixels) => gio::spawn_blocking(move || {
                     encode(pixels, format, &destination, allow_overwrite)?;
-                    Ok(crate::library::canonical_media_path(&destination).unwrap_or(destination))
+                    Ok(destination.canonicalize().unwrap_or(destination))
                 })
                 .await
                 .unwrap_or_else(|_| Err("Image save worker failed.".into())),
