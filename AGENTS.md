@@ -6,7 +6,7 @@ start of every task. These instructions override defaults.
 
 ## 1. What this project is
 
-Minimal Media is a completed, lightweight personal Linux media viewer and
+Minimal Media is a completed, lightweight personal media viewer and
 editor written in Rust:
 
 - GUI: GTK4 through `gtk4` (gtk-rs).
@@ -18,7 +18,7 @@ editor written in Rust:
 - Binary name: `mm`. Library crate: `minimal_media`. App id:
   `app.minimalmedia.viewer`.
 
-Target environment (one person, one machine — do not over-generalise):
+Primary environment (Windows x86-64 support is experimental via MSYS2 UCRT64):
 
 - OS: CachyOS (Arch-based). Compositor: Sway. Display: native Wayland
   (`xdg_shell`, not Xwayland). Shell: Fish.
@@ -79,7 +79,12 @@ Notes:
 - Tests that require GStreamer must return early when GStreamer or the needed
   plugin factory is unavailable.
 - `.github/workflows/ci.yml` runs this verification chain on push and pull
-  request (with `cargo fmt --check` informational).
+  request (with `cargo fmt --check` informational). Windows CI checks the
+  GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
+  Pushes to windows also produce a portable test ZIP using scripts/windows/
+  and verify it on a separate runner. Keep bundled fonts private to the app.
+  Release tags run CI and package Linux and Windows before publishing.
+  Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
 ## 4. Code map
 

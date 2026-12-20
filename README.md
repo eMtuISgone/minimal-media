@@ -1,7 +1,7 @@
 <div align="center">
   <img src="data/icons/app.minimalmedia.viewer.svg" alt="Minimal Media Icon" width="96" height="96" />
   <h1>Minimal Media (<code>mm</code>)</h1>
-  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux.</p>
+  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux with experimental Windows support.</p>
 </div>
 
 ## Screenshots
@@ -55,7 +55,47 @@
 
 ---
 
-## 1. Prerequisites
+## Downloads
+
+Get the [latest release](https://github.com/eMtuISgone/minimal-media/releases/latest).
+Verify downloads with the SHA-256 hashes in `SHA256SUMS.txt`.
+
+- **Linux x86-64 AppImage** includes Fira Sans. Run `chmod +x MinimalMedia-*.AppImage`
+  on the downloaded file and open it.
+- **Linux x86-64 tar.gz** uses system fonts, GTK4 and GStreamer (see the
+  prerequisites below). Extract it and run `./target/release/mm` from its folder.
+- **Windows x64 ZIP** includes the runtime and Fira Sans.
+
+## Windows x86-64 (experimental)
+
+### Portable build
+
+Extract the **Windows x64 ZIP** in full and open **Minimal Media.exe**
+from the extracted folder. You can also drop a file onto the launcher.
+Keep all subfolders together. GTK, GStreamer, image loaders and Fira Sans
+are included. The fonts load privately for this app. Use a local NTFS
+folder for exports. The unsigned build is checked on a separate Windows runner.
+
+### Building from source
+
+Use the **UCRT64** terminal from [MSYS2](https://www.msys2.org/).
+Update with `pacman -Syu` and restart UCRT64 if prompted. In the repository root run
+
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,adwaita-icon-theme,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-plugins-rs,gst-libav,librsvg,webp-pixbuf-loader,libheif,libavif,libjxl}
+gst-inspect-1.0 gtk4paintablesink
+cargo test --locked
+cargo build --release --locked --bin mm
+./target/release/mm.exe
+```
+
+Run from UCRT64 so the program can find the GTK and GStreamer DLLs and plugins.
+The release executable hides its console. Use `cargo run --locked` for diagnostics.
+Use an NTFS directory for saves and exports. Publishing a new file requires
+hard links to avoid replacing a file created concurrently.
+For a portable copy, use the Windows CI artifact instead of copying the build output alone.
+
+## 1. Linux prerequisites
 
 On **Arch / CachyOS**, install Rust, GTK4, build tools, and GStreamer plugins:
 

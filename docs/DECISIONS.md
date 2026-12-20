@@ -305,3 +305,27 @@ Keep the Text tool active between placements. Commit a nonempty draft when
 another position is chosen. Draw the empty frame and caret on the canvas
 only. Preserve separate pen and shape widths, both initially 10 px, and
 start the eraser at 96 px.
+
+## Initial Windows x86-64 support
+
+Use MSYS2 UCRT64 to keep Rust, GTK4 and GStreamer on the same ABI. Check
+gtk4paintablesink before building. Use the Windows GUI subsystem for release
+builds and keep a debug console for diagnostics. Prefer ordinary drive and
+UNC paths for GIO only when resolving them returns the same canonical path.
+Keep the existing race-safe hard-link publication on Windows.
+
+## Portable Windows test archive
+
+Windows builds ship a native launcher that configures the bundled GTK and
+GStreamer runtime for its child process. Load Fira Sans privately through
+Pango so testing needs no system font installation. Keep the archive as a
+temporary CI artifact and test it on a separate Windows runner without the
+build environment before sharing it.
+
+## Versioned desktop releases
+
+A version tag matching Cargo.toml builds the Linux AppImage and lightweight
+tar.gz and runs CI including the Windows portable archive test. Publish all
+three packages together with SHA-256 checksums. AppImage uses a private
+Fontconfig configuration to include the same verified Fira Sans files as
+Windows. The lightweight Linux archive uses system fonts.

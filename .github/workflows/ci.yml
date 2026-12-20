@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, windows]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -42,3 +43,73 @@ jobs:
 
       - name: Image-only build (no GStreamer)
         run: cargo check --no-default-features
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-webp-pixbuf-loader
+            mingw-w64-ucrt-x86_64-libheif
+            mingw-w64-ucrt-x86_64-libavif
+            mingw-w64-ucrt-x86_64-libjxl
+            mingw-w64-ucrt-x86_64-gstreamer
+            mingw-w64-ucrt-x86_64-gst-plugins-base
+            mingw-w64-ucrt-x86_64-gst-plugins-good
+            mingw-w64-ucrt-x86_64-gst-plugins-bad
+            mingw-w64-ucrt-x86_64-gst-plugins-ugly
+            mingw-w64-ucrt-x86_64-gst-plugins-rs
+            mingw-w64-ucrt-x86_64-gst-libav
+      - name: Check video output
+        run: gst-inspect-1.0 gtk4paintablesink
+      - name: Build Windows application
+        run: cargo build --locked --bin mm
+      - name: Test Windows application
+        run: cargo test --locked
+      - name: Compile portable binaries
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
+        run: |
+          cargo build --release --locked --bin mm
+          rustc --edition 2021 -C opt-level=s -C strip=symbols scripts/windows/launcher.rs -o target/launcher.exe
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/packages.txt
+          echo "UCRT_ROOT=$(cygpath -w /ucrt64)" >> "$GITHUB_ENV"
+      - name: Collect runtime and fonts
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
+        shell: pwsh
+        run: python scripts/windows/package.py
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
+        with:
+          name: windows-portable
+          path: dist/Minimal-Media-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  portable-test:
+    needs: windows
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - name: Open an image on a fresh Windows runner
+        run: python -X utf8 scripts/windows/smoke.py

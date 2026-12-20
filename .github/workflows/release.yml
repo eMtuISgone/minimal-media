@@ -2,18 +2,32 @@ name: Release
 
 on:
   push:
+    branches: [windows]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/windows/package.py'
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   build-linux-x86_64:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Read version and check release tag
+        run: |
+          VERSION="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$VERSION" = "$GITHUB_REF_NAME"; fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Install GTK4, GStreamer, and AppImage build dependencies
         run: |
@@ -23,7 +37,7 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav librsvg2-bin
+            gstreamer1.0-libav librsvg2-bin fontconfig
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,11 +51,11 @@ jobs:
           cargo build --release --manifest-path /tmp/gst-plugins-rs/Cargo.toml -p gst-plugin-gtk4
 
       - name: Build portable release binary
-        run: cargo build --release
+        run: cargo build --release --locked --bin mm
 
       - name: Package lightweight tar.gz archive
         run: |
-          PKG_DIR="minimal-media-${GITHUB_REF_NAME}-linux-x86_64"
+          PKG_DIR="minimal-media-${VERSION}-linux-x86_64"
           mkdir -p "$PKG_DIR/target/release" "$PKG_DIR/data/icons" "$PKG_DIR/scripts"
           cp target/release/mm "$PKG_DIR/target/release/"
           cp data/app.minimalmedia.viewer.desktop "$PKG_DIR/data/"
@@ -88,16 +102,74 @@ jobs:
           mkdir -p AppDir/apprun-hooks
           printf '%s\n' 'export GST_PLUGIN_SYSTEM_PATH_1_0="$APPDIR/usr/lib/gstreamer-1.0"' 'export GST_PLUGIN_SCANNER_1_0="$APPDIR/usr/libexec/gstreamer-1.0/gst-plugin-scanner"' > AppDir/apprun-hooks/gstreamer-hook.sh
 
-          OUTPUT="MinimalMedia-${GITHUB_REF_NAME}-x86_64.AppImage" \
+          python3 -c 'from pathlib import Path; from scripts.windows.package import fonts; fonts(Path("AppDir/usr/share/fonts/minimal-media"))'
+          cat > AppDir/usr/share/fonts/fonts.conf <<'EOF'
+          <fontconfig>
+            <dir prefix="relative">minimal-media</dir>
+            <include>/etc/fonts/fonts.conf</include>
+          </fontconfig>
+          EOF
+          echo 'export FONTCONFIG_FILE="$APPDIR/usr/share/fonts/fonts.conf"' > AppDir/apprun-hooks/fonts.sh
+          (export APPDIR="$PWD/AppDir"
+           source AppDir/apprun-hooks/fonts.sh
+           fc-match -f '%{file}\n' 'Fira Sans' | grep -F '/minimal-media/FiraSans-Regular.ttf')
+
+          OUTPUT="MinimalMedia-${VERSION}-x86_64.AppImage" \
             ./linuxdeploy --appdir AppDir --output appimage
 
-          sha256sum MinimalMedia-*.AppImage minimal-media-*.tar.gz > SHA256SUMS.txt
+          env -u APPIMAGE_EXTRACT_AND_RUN ./MinimalMedia-*.AppImage --appimage-extract > /dev/null
+          test -s squashfs-root/usr/share/fonts/minimal-media/FiraSans-Regular.ttf
+          test -s "minimal-media-${VERSION}-linux-x86_64.tar.gz"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            MinimalMedia-*.AppImage
+            minimal-media-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build-linux-x86_64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - name: Verify archives and generate checksums
+        run: |
+          unzip -tq Minimal-Media-Windows-x64.zip
+          mv Minimal-Media-Windows-x64.zip "MinimalMedia-${GITHUB_REF_NAME}-Windows-x64.zip"
+          sha256sum MinimalMedia-*.AppImage minimal-media-*.tar.gz MinimalMedia-*.zip > SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          name: Minimal Media ${{ github.ref_name }}
+          body: |
+            ## Downloads
+            - **Windows x64** — Extract the full ZIP and run **Minimal Media.exe**. Includes GTK, GStreamer and Fira Sans. The portable build is unsigned.
+            - **Linux x86_64** — Make the AppImage executable and run it. Fira Sans is included.
+            - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
+
+            ## What's new in 1.0.0
+            - Windows support and a redesigned toolbar with direct access to drawing tools.
+            - Edit text, move arrows, paste images, highlight, blur, pixelate and erase.
+            - Review EXIF data and save a separate copy with private fields removed.
+            - Keep multiple trim ranges, invert a selection and preview the combined result.
+            - Faster folder navigation, smaller JPEG previews and background image saving.
+
+            **SHA256SUMS.txt** contains checksums for all three packages.
           files: |
             MinimalMedia-*.AppImage
             minimal-media-*.tar.gz
+            MinimalMedia-*.zip
             SHA256SUMS.txt

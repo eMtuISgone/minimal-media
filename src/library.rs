@@ -9,6 +9,25 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+// Keep paths passed to GIO and the library in the same form. On Windows,
+// canonicalize returns verbatim paths even for ordinary local files.
+pub(crate) fn canonical_media_path(path: &Path) -> io::Result<PathBuf> {
+    let resolved = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(raw) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        let candidate = match raw.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(raw),
+        };
+        // Preserve verbatim paths when Win32 normalization changes the target.
+        if candidate.is_absolute() && fs::canonicalize(&candidate).as_ref().ok() == Some(&resolved)
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(resolved)
+}
+
 /// The media category inferred from a file's extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -52,7 +71,7 @@ impl MediaLibrary {
         // Resolve a symlink before scanning so a file opened through a link
         // selects its real directory entry. The viewer then navigates the
         // directory that contains the actual target file.
-        let canonical_path = fs::canonicalize(file_path)?;
+        let canonical_path = canonical_media_path(file_path)?;
         if !fs::metadata(&canonical_path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -570,6 +589,19 @@ mod tests {
         assert_eq!(library.items()[4].kind, MediaKind::Audio);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_windows_paths_round_trip_through_gio() {
+        use gtk::gio::prelude::*;
+        let dir = TestDirectory::new();
+        let file = dir.add_file("şehir fotoğrafı #1.png", b"");
+        let library = MediaLibrary::from_file(&file).unwrap();
+        let path = super::canonical_media_path(&file).unwrap();
+        assert_eq!(library.current().unwrap().path, path);
+        let uri = gtk::gio::File::for_path(&path).uri();
+        assert_eq!(gtk::gio::File::for_uri(&uri).path().unwrap(), file);
+    }
+
     #[test]
     fn from_file_selects_it_and_does_not_recurse() {
         let directory = TestDirectory::new();
@@ -657,7 +689,7 @@ mod tests {
         let dir = TestDirectory::new();
         let selected = dir.add_file("pic10.jpg", b"");
         let mut library = MediaLibrary::from_file(&selected).unwrap();
-        let saved = dir.add_file("pic2.jpg", b"").canonicalize().unwrap();
+        let saved = super::canonical_media_path(&dir.add_file("pic2.jpg", b"")).unwrap();
         library.include_saved_image(&saved);
         library.include_saved_image(&saved);
         library.include_saved_image(&TestDirectory::new().add_file("other.jpg", b""));
@@ -779,16 +811,29 @@ mod tests {
 
     #[test]
     fn case_only_name_differences_have_deterministic_order() {
+        use std::ffi::OsStr;
+
+        let mut names = [OsStr::new("ab.png"), OsStr::new("AB.png")];
+        names.sort_unstable_by(|a, b| super::compare_names(a, b));
+        assert_eq!(names, [OsStr::new("AB.png"), OsStr::new("ab.png")]);
+    }
+
+    #[test]
+    fn directory_scan_respects_filesystem_case_sensitivity() {
         let directory = TestDirectory::new();
         directory.add_file("ab.png", b"");
-        directory.add_file("AB.png", b"");
+        // Case sensitivity can vary by directory even on the same OS.
+        let alias = directory.path().join("AB.png").try_exists().unwrap();
+        if !alias {
+            directory.add_file("AB.png", b"");
+        }
 
         let library = MediaLibrary::scan_directory(directory.path()).expect("scan directory");
-
-        assert_eq!(
-            item_names(&library),
-            vec!["AB.png".to_owned(), "ab.png".to_owned()]
-        );
+        if alias {
+            assert_eq!(item_names(&library), ["ab.png"]);
+        } else {
+            assert_eq!(item_names(&library), ["AB.png", "ab.png"]);
+        }
     }
 
     #[test]
