@@ -10,7 +10,7 @@ use gtk::{
     GestureDrag,
 };
 
-use super::{DrawTool, ImageEditorInner, LiveDraft, TopMode};
+use super::{DrawTool, ImageEditorInner, LiveDraft};
 use crate::image::edit_model::{
     CanvasPoint, CropRect, EditOp, EffectStroke, EraseStroke, InsertedImage,
 };
@@ -82,7 +82,7 @@ impl ImageEditorInner {
             if let Some(inner) = weak.upgrade() {
                 if n_press == 2 && inner.is_idle() {
                     inner.open_text(x, y, false);
-                } else if inner.top_mode.get() == TopMode::Draw {
+                } else {
                     match inner.draw_tool.get() {
                         Some(DrawTool::Text) => inner.open_text(x, y, true),
                         Some(DrawTool::Eyedropper) => inner.pick_color_at_widget(x, y),
@@ -156,11 +156,11 @@ impl ImageEditorInner {
     }
 
     pub(super) fn is_erasing(&self) -> bool {
-        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Eraser)
+        self.draw_tool.get() == Some(DrawTool::Eraser)
     }
 
     pub(super) fn is_freehand(&self) -> bool {
-        self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Freehand)
+        self.draw_tool.get() == Some(DrawTool::Freehand)
     }
 
     fn start_eraser(&self, x: f64, y: f64) {
@@ -193,11 +193,10 @@ impl ImageEditorInner {
     }
 
     fn is_click_only_draw_tool(&self) -> bool {
-        self.top_mode.get() == TopMode::Draw
-            && matches!(
-                self.draw_tool.get(),
-                Some(DrawTool::Text | DrawTool::Eyedropper)
-            )
+        matches!(
+            self.draw_tool.get(),
+            Some(DrawTool::Text | DrawTool::Eyedropper)
+        )
     }
 
     fn begin_drag(&self, start_x: f64, start_y: f64, resize: bool) {
@@ -216,9 +215,8 @@ impl ImageEditorInner {
             return;
         }
 
-        match self.top_mode.get() {
-            TopMode::Pan => {}
-            TopMode::Crop => {
+        match self.draw_tool.get() {
+            Some(DrawTool::Crop) => {
                 self.pending_crop.set(None);
                 if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                     *self.draft.borrow_mut() = Some(LiveDraft::Crop { start: pt, end: pt });
@@ -226,39 +224,37 @@ impl ImageEditorInner {
                     self.area.queue_draw();
                 }
             }
-            TopMode::Draw => match self.draw_tool.get() {
-                None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
-                Some(DrawTool::Eraser) => self.start_eraser(start_x, start_y),
-                Some(DrawTool::Freehand) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        let draft = if self.brushes.uses_effect() {
-                            LiveDraft::Effect(self.brushes.start_effect(pt))
-                        } else {
-                            LiveDraft::Freehand { points: vec![pt] }
-                        };
-                        self.draft.replace(Some(draft));
-                        self.area.queue_draw();
-                    }
+            None | Some(DrawTool::Text | DrawTool::Eyedropper) => {}
+            Some(DrawTool::Eraser) => self.start_eraser(start_x, start_y),
+            Some(DrawTool::Freehand) => {
+                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                    let draft = if self.brushes.uses_effect() {
+                        LiveDraft::Effect(self.brushes.start_effect(pt))
+                    } else {
+                        LiveDraft::Freehand { points: vec![pt] }
+                    };
+                    self.draft.replace(Some(draft));
+                    self.area.queue_draw();
                 }
-                Some(DrawTool::Rect) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        *self.draft.borrow_mut() = Some(LiveDraft::Rect { start: pt, end: pt });
-                        self.area.queue_draw();
-                    }
+            }
+            Some(DrawTool::Rect) => {
+                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                    *self.draft.borrow_mut() = Some(LiveDraft::Rect { start: pt, end: pt });
+                    self.area.queue_draw();
                 }
-                Some(DrawTool::Ellipse) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        *self.draft.borrow_mut() = Some(LiveDraft::Ellipse { start: pt, end: pt });
-                        self.area.queue_draw();
-                    }
+            }
+            Some(DrawTool::Ellipse) => {
+                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                    *self.draft.borrow_mut() = Some(LiveDraft::Ellipse { start: pt, end: pt });
+                    self.area.queue_draw();
                 }
-                Some(DrawTool::Arrow) => {
-                    if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
-                        *self.draft.borrow_mut() = Some(LiveDraft::Arrow { start: pt, end: pt });
-                        self.area.queue_draw();
-                    }
+            }
+            Some(DrawTool::Arrow) => {
+                if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
+                    *self.draft.borrow_mut() = Some(LiveDraft::Arrow { start: pt, end: pt });
+                    self.area.queue_draw();
                 }
-            },
+            }
         }
     }
 
@@ -654,7 +650,7 @@ fn draw_crop_overlay(cr: &Context, rect: CropRect, canvas_w: f64, canvas_h: f64,
     let _ = cr.fill();
 
     // Crisp selection border scaled to ~2 screen pixels regardless of zoom.
-    cr.set_source_rgb(0.32, 0.78, 0.98);
+    cr.set_source_rgb(0.75, 0.63, 1.0);
     cr.set_line_width((2.0 / zoom.max(0.05)).max(1.0));
     cr.rectangle(rx, ry, rw, rh);
     let _ = cr.stroke();

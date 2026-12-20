@@ -1,16 +1,8 @@
 //! Interactive Cairo/GdkPixbuf image annotation and transform editor.
 //!
-//! Compact single-header layout:
-//! - Top bar: `Done / Save… / Fullscreen` on the left; `Undo / Redo / Reset` +
-//!   `Rotate` + `Pan / Crop / Draw` on the right.
-//! - Right vertical Draw rail (shown only while `Draw` is active): custom Cairo
-//!   vector icon tools (`Freehand`, `Rect`, `Ellipse`, `Arrow`, `Text`,
-//!   `Eyedropper`, `Eraser`), 2×3 quick color palette, 2D HSV custom color picker
-//!   popover, and contextual stroke and text size controls. Starts with no draw tool
-//!   selected (objects and canvas are draggable) and clicking an active tool returns
-//!   to that unfocused state without closing the Draw rail.
-//! - Floating bottom overlays over the canvas for Crop confirmation, dimensions and
-//!   status feedback. Text opens at the clicked canvas location.
+//! The header exposes every tool directly. No active tool means pan or select.
+//! Tool-specific controls appear below it. Crop confirmation and dimensions
+//! stay over the canvas, and the text editor opens at the clicked position.
 
 mod brushes;
 mod canvas;
@@ -28,7 +20,7 @@ use std::rc::Rc;
 
 use gtk::cairo::ImageSurface;
 use gtk::prelude::*;
-use gtk::{Button, DrawingArea, Grid, Label, Orientation, Overlay, Separator, ToggleButton};
+use gtk::{Button, DrawingArea, Label, Orientation, Overlay, Separator, ToggleButton};
 use tracing::warn;
 
 use super::edit_model::{CanvasPoint, CropRect, EditColor, EditDocument, EditOp};
@@ -38,8 +30,7 @@ use super::edit_render::{
 use color_picker::ColorPicker;
 use size_control::{SizeControl, SizeKind};
 use widgets::{
-    flat_button, icon_tool_toggle, mode_toggle, top_bar_fullscreen_button, top_bar_icon_button,
-    TopBarIcon,
+    flat_button, icon_tool_toggle, top_bar_fullscreen_button, top_bar_icon_button, TopBarIcon,
 };
 
 type SavedCallback = Box<dyn Fn(&Path)>;
@@ -47,14 +38,8 @@ type ClosedCallback = Box<dyn Fn()>;
 type FullscreenCallback = Box<dyn Fn()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TopMode {
-    Pan,
-    Crop,
-    Draw,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrawTool {
+    Crop,
     Freehand,
     Eraser,
     Rect,
@@ -112,8 +97,8 @@ impl Default for ViewTransform {
 pub(super) struct ImageEditorInner {
     pub(super) root: gtk::Box,
     pub(super) area: DrawingArea,
-    pan_button: ToggleButton,
-    draw_sidebar: gtk::ScrolledWindow,
+    controls: gtk::Box,
+    quick_colors: gtk::Box,
     insert_task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     selection: RefCell<Option<selection::Selection>>,
     crop_pill: gtk::Box,
@@ -131,7 +116,6 @@ pub(super) struct ImageEditorInner {
     fullscreen_icon_area: DrawingArea,
     save_button: Button,
     saving: Cell<bool>,
-    color_grid: Grid,
     brushes: brushes::Brushes,
     eraser_width: SizeControl,
     eraser_opacity: SizeControl,
@@ -143,7 +127,6 @@ pub(super) struct ImageEditorInner {
     syncing_draw_tools: Cell<bool>,
     color_buttons: Vec<(Button, EditColor)>,
     color_picker: ColorPicker,
-    pub(super) top_mode: Cell<TopMode>,
     pub(super) draw_tool: Cell<Option<DrawTool>>,
     pub(super) previous_draw_tool: Cell<Option<DrawTool>>,
     pub(super) color: Cell<EditColor>,
@@ -180,19 +163,6 @@ impl ImageEditor {
         let top_bar = gtk::CenterBox::new();
         top_bar.add_css_class("edit-toolbar");
 
-        let pan_btn = mode_toggle(
-            "Pan",
-            "Drag objects to move, drag handles or right-drag to resize, drag empty space to pan",
-            None,
-        );
-        pan_btn.set_active(true);
-        let crop_btn = mode_toggle("Crop", "Drag to select crop area", Some(&pan_btn));
-        let draw_btn = mode_toggle(
-            "Draw",
-            "Toggle drawing & annotation sidebar",
-            Some(&pan_btn),
-        );
-
         let rotate_btn = top_bar_icon_button(TopBarIcon::RotateCw, "Rotate 90° clockwise");
         let privacy_button = top_bar_icon_button(
             TopBarIcon::Privacy,
@@ -210,12 +180,6 @@ impl ImageEditor {
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
 
-        let mode_group = gtk::Box::new(Orientation::Horizontal, 2);
-        mode_group.add_css_class("edit-mode-group");
-        mode_group.append(&pan_btn);
-        mode_group.append(&crop_btn);
-        mode_group.append(&draw_btn);
-
         let session = gtk::Box::new(Orientation::Horizontal, 3);
         session.append(&done_button);
         session.append(&save_button);
@@ -231,15 +195,7 @@ impl ImageEditor {
         actions.append(&fullscreen_button);
 
         top_bar.set_start_widget(Some(&session));
-        top_bar.set_center_widget(Some(&mode_group));
         top_bar.set_end_widget(Some(&actions));
-
-        // Workspace: Canvas overlay on left + collapsible compact Draw rail on right.
-        let workspace = gtk::Box::builder()
-            .orientation(Orientation::Horizontal)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
 
         let area = DrawingArea::new();
         area.set_hexpand(true);
@@ -286,25 +242,11 @@ impl ImageEditor {
         info_pill.append(&status_label);
         canvas_overlay.add_overlay(&info_pill);
 
-        // Right vertical Draw sidebar (hidden unless Draw mode is active).
-        // Tool buttons are intentionally ungrouped so clicking an active tool
-        // returns to an unfocused (Pan-like) state while keeping Draw open.
-        let controls = gtk::Box::new(Orientation::Vertical, 8);
-        let draw_sidebar = gtk::ScrolledWindow::builder()
-            .child(&controls)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .vexpand(true)
-            .build();
-        draw_sidebar.add_css_class("edit-draw-sidebar");
-        draw_sidebar.set_visible(false);
-
-        let tools_grid = Grid::builder()
-            .row_spacing(4)
-            .column_spacing(4)
-            .halign(gtk::Align::Center)
-            .build();
-
+        // Independent toggles allow a second click to return to panning.
+        let tools = gtk::Box::new(Orientation::Horizontal, 1);
+        tools.add_css_class("edit-tools");
+        top_bar.set_center_widget(Some(&tools));
+        let crop_btn = icon_tool_toggle(DrawTool::Crop, "Crop · Drag to select an area");
         let freehand_btn = icon_tool_toggle(DrawTool::Freehand, "Freehand draw, blur or pixelate");
         let rect_btn = icon_tool_toggle(DrawTool::Rect, "Rectangle (click again to unselect)");
         let ellipse_btn = icon_tool_toggle(DrawTool::Ellipse, "Ellipse (click again to unselect)");
@@ -312,10 +254,7 @@ impl ImageEditor {
             DrawTool::Arrow,
             "Draw an arrow, then drag it or its endpoints",
         );
-        let text_btn = icon_tool_toggle(
-            DrawTool::Text,
-            "Click to add or edit text. Double-click text in Pan to edit.",
-        );
+        let text_btn = icon_tool_toggle(DrawTool::Text, "Text · Click to type or edit text");
         let eyedropper_btn = icon_tool_toggle(
             DrawTool::Eyedropper,
             "Eyedropper: click canvas to sample color",
@@ -328,16 +267,20 @@ impl ImageEditor {
         insert_button.add_css_class("flat");
         insert_button.add_css_class("edit-icon-tool");
 
-        tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
-        tools_grid.attach(&eraser_btn, 1, 0, 1, 1);
-        tools_grid.attach(&rect_btn, 0, 1, 1, 1);
-        tools_grid.attach(&ellipse_btn, 1, 1, 1, 1);
-        tools_grid.attach(&arrow_btn, 0, 2, 1, 1);
-        tools_grid.attach(&text_btn, 1, 2, 1, 1);
-        tools_grid.attach(&eyedropper_btn, 0, 3, 1, 1);
-        tools_grid.attach(&insert_button, 1, 3, 1, 1);
+        tools.append(&crop_btn);
+        tools.append(&Separator::new(Orientation::Vertical));
+        tools.append(&freehand_btn);
+        tools.append(&eraser_btn);
+        tools.append(&rect_btn);
+        tools.append(&ellipse_btn);
+        tools.append(&arrow_btn);
+        tools.append(&text_btn);
+        tools.append(&insert_button);
+        tools.append(&Separator::new(Orientation::Vertical));
+        tools.append(&eyedropper_btn);
 
         let draw_tool_buttons = vec![
+            (crop_btn, DrawTool::Crop),
             (freehand_btn, DrawTool::Freehand),
             (eraser_btn, DrawTool::Eraser),
             (rect_btn, DrawTool::Rect),
@@ -347,11 +290,8 @@ impl ImageEditor {
             (eyedropper_btn, DrawTool::Eyedropper),
         ];
 
-        let color_grid = Grid::builder()
-            .row_spacing(6)
-            .column_spacing(6)
-            .halign(gtk::Align::Center)
-            .build();
+        let swatches = gtk::Box::new(Orientation::Horizontal, 6);
+        swatches.set_halign(gtk::Align::Center);
         let palette: [(&str, &str, EditColor); 6] = [
             ("edit-swatch-red", "Red", EditColor::RED),
             ("edit-swatch-amber", "Amber", EditColor::AMBER),
@@ -360,22 +300,25 @@ impl ImageEditor {
             ("edit-swatch-white", "White", EditColor::WHITE),
             ("edit-swatch-black", "Black", EditColor::BLACK),
         ];
-        let mut color_buttons = Vec::with_capacity(palette.len());
-        for (index, (css_class, tooltip, color)) in palette.into_iter().enumerate() {
-            let swatch = Button::new();
-            swatch.set_tooltip_text(Some(tooltip));
-            swatch.add_css_class("edit-swatch");
-            swatch.add_css_class(css_class);
-            if index == 0 {
-                swatch.add_css_class("is-selected");
+        // Keep preset colors one click away while drawing and available in
+        // the picker when recoloring a selected object without an active tool.
+        let quick_colors = gtk::Box::new(Orientation::Horizontal, 5);
+        quick_colors.append(&Separator::new(Orientation::Vertical));
+        let mut color_buttons = Vec::with_capacity(palette.len() * 2);
+        for row in [&swatches, &quick_colors] {
+            for (css_class, tooltip, color) in palette {
+                let swatch = Button::new();
+                swatch.set_tooltip_text(Some(tooltip));
+                swatch.add_css_class("edit-swatch");
+                swatch.add_css_class(css_class);
+                swatch.set_valign(gtk::Align::Center);
+                row.append(&swatch);
+                color_buttons.push((swatch, color));
             }
-            let col = (index % 2) as i32;
-            let row = (index / 2) as i32;
-            color_grid.attach(&swatch, col, row, 1, 1);
-            color_buttons.push((swatch, color));
         }
 
-        let color_picker = ColorPicker::new(EditColor::RED);
+        let color_picker = ColorPicker::new(EditColor::RED, &swatches);
+        tools.append(color_picker.widget());
 
         let eraser_width = SizeControl::new(SizeKind::Eraser);
         let eraser_opacity = SizeControl::new(SizeKind::Opacity);
@@ -396,8 +339,10 @@ impl ImageEditor {
         let stroke_width = SizeControl::new(SizeKind::Stroke);
         let font_size = SizeControl::new(SizeKind::Font);
 
-        controls.append(&tools_grid);
-        controls.append(&Separator::new(Orientation::Horizontal));
+        let controls = gtk::Box::new(Orientation::Horizontal, 6);
+        controls.add_css_class("edit-options");
+        controls.set_halign(gtk::Align::Center);
+        controls.set_visible(false);
         controls.append(&brushes.pens);
         controls.append(&brushes.modes);
         controls.append(&brushes.width.button);
@@ -409,21 +354,31 @@ impl ImageEditor {
         controls.append(&brushes.pen_width.button);
         controls.append(&stroke_width.button);
         controls.append(&font_size.button);
-        controls.append(&color_grid);
-        controls.append(color_picker.widget());
 
-        workspace.append(&canvas_overlay);
-        workspace.append(&draw_sidebar);
+        controls.append(&quick_colors);
 
-        root.append(&top_bar);
-        root.append(&workspace);
+        // Let narrow tiled windows shrink without clipping either end of the bar.
+        let header = gtk::ScrolledWindow::builder()
+            .child(&top_bar)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .build();
+        area.connect_resize(move |_, width, _| {
+            if width < 820 {
+                top_bar.add_css_class("compact");
+            } else {
+                top_bar.remove_css_class("compact");
+            }
+        });
+        root.append(&header);
+        root.append(&controls);
+        root.append(&canvas_overlay);
 
-        let pan_button = pan_btn.clone();
         let inner = Rc::new(ImageEditorInner {
             root,
             area,
-            pan_button,
-            draw_sidebar,
+            controls,
+            quick_colors,
             insert_task: RefCell::new(None),
             selection: RefCell::new(None),
             crop_pill,
@@ -441,7 +396,6 @@ impl ImageEditor {
             fullscreen_icon_area,
             save_button,
             saving: Cell::new(false),
-            color_grid,
             brushes,
             eraser_width,
             eraser_opacity,
@@ -453,7 +407,6 @@ impl ImageEditor {
             syncing_draw_tools: Cell::new(false),
             color_buttons,
             color_picker,
-            top_mode: Cell::new(TopMode::Pan),
             draw_tool: Cell::new(None),
             previous_draw_tool: Cell::new(None),
             color: Cell::new(EditColor::RED),
@@ -477,15 +430,8 @@ impl ImageEditor {
                 editor.choose_image();
             }
         });
-        inner.install_signals(
-            &pan_btn,
-            &crop_btn,
-            &draw_btn,
-            &rotate_btn,
-            &apply_crop_btn,
-            &cancel_crop_btn,
-            &done_button,
-        );
+        inner.sync_swatch_highlight(EditColor::RED);
+        inner.install_signals(&rotate_btn, &apply_crop_btn, &cancel_crop_btn, &done_button);
         Self { inner }
     }
 
@@ -600,12 +546,8 @@ impl Default for ImageEditor {
 }
 
 impl ImageEditorInner {
-    #[allow(clippy::too_many_arguments)]
     fn install_signals(
         self: &Rc<Self>,
-        pan_btn: &ToggleButton,
-        crop_btn: &ToggleButton,
-        draw_btn: &ToggleButton,
         rotate_btn: &Button,
         apply_crop_btn: &Button,
         cancel_crop_btn: &Button,
@@ -620,21 +562,6 @@ impl ImageEditorInner {
                 }
             });
         }
-        for (btn, mode) in [
-            (pan_btn, TopMode::Pan),
-            (crop_btn, TopMode::Crop),
-            (draw_btn, TopMode::Draw),
-        ] {
-            let weak = Rc::downgrade(self);
-            btn.connect_toggled(move |button| {
-                if button.is_active() {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.select_top_mode(mode);
-                    }
-                }
-            });
-        }
-
         for (btn, tool) in &self.draw_tool_buttons {
             let weak = Rc::downgrade(self);
             let target_tool = *tool;
@@ -651,7 +578,7 @@ impl ImageEditorInner {
             btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     inner.set_active_color(chosen_color);
-                    inner.recolor_selected();
+                    inner.color_picker.close();
                 }
             });
         }
@@ -786,20 +713,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        self.top_mode.get() == TopMode::Pan
-            || (self.top_mode.get() == TopMode::Draw && self.draw_tool.get().is_none())
-    }
-
-    fn reset_top_mode_to_pan(&self) {
-        self.color_picker.close();
-        self.brushes.show(false);
-        self.stroke_width.show(false);
-        self.font_size.show(false);
-        self.top_mode.set(TopMode::Pan);
-        if !self.pan_button.is_active() {
-            self.pan_button.set_active(true);
-        }
-        self.draw_sidebar.set_visible(false);
+        self.draw_tool.get().is_none()
     }
 
     fn reset_view_preserving_pointer(&self) {
@@ -812,10 +726,9 @@ impl ImageEditorInner {
 
     pub(super) fn set_draw_tool_selection(&self, selected: Option<DrawTool>) {
         self.clear_selection();
-        self.sync_draw_tool(selected);
-    }
-
-    fn sync_draw_tool(&self, selected: Option<DrawTool>) {
+        if self.pending_crop.take().is_some() {
+            self.status_label.set_text("");
+        }
         self.syncing_draw_tools.set(true);
         for (btn, tool) in &self.draw_tool_buttons {
             let should_be_active = selected == Some(*tool);
@@ -843,7 +756,7 @@ impl ImageEditorInner {
         self.drag_origin_widget.set(None);
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
-        self.reset_top_mode_to_pan();
+        self.color_picker.close();
         self.cancel_insert();
         self.dismiss_text();
         *self.view.borrow_mut() = ViewTransform::default();
@@ -874,7 +787,7 @@ impl ImageEditorInner {
         self.drag_origin_widget.set(None);
         self.previous_draw_tool.set(None);
         self.set_draw_tool_selection(None);
-        self.reset_top_mode_to_pan();
+        self.color_picker.close();
         self.cancel_insert();
         self.dismiss_text();
         self.status_label.set_text("");
@@ -882,41 +795,21 @@ impl ImageEditorInner {
         self.crop_pill.set_visible(false);
     }
 
-    fn select_top_mode(&self, mode: TopMode) {
-        self.top_mode.set(mode);
-        // Keep a Pan selection available to the palette, even if Draw
-        // previously had an active tool.
-        if mode == TopMode::Draw && self.selection.borrow().is_some() {
-            self.sync_draw_tool(None);
-        }
-        if !self.is_idle() {
-            self.clear_selection();
-        }
-        *self.draft.borrow_mut() = None;
-        if mode != TopMode::Crop {
-            self.pending_crop.set(None);
-        }
-        if mode != TopMode::Draw {
-            self.color_picker.close();
-        }
-        self.draw_sidebar.set_visible(mode == TopMode::Draw);
-        self.refresh_controls();
-        self.area.queue_draw();
-    }
-
     fn on_draw_tool_toggled(&self, tool: DrawTool, active: bool) {
         if self.syncing_draw_tools.get() {
             return;
         }
-        if self.draw_tool.get() == Some(DrawTool::Eraser) || tool == DrawTool::Eraser {
+        if matches!(
+            self.draw_tool.get(),
+            Some(DrawTool::Eraser | DrawTool::Eyedropper)
+        ) || tool == DrawTool::Eraser
+        {
             self.status_label.set_text("");
         }
         if active {
             if tool == DrawTool::Eyedropper {
-                let current = self.draw_tool.get();
-                if current != Some(DrawTool::Eyedropper) {
-                    self.previous_draw_tool.set(current);
-                }
+                self.previous_draw_tool
+                    .set(self.draw_tool.get().filter(|tool| *tool != DrawTool::Crop));
                 self.status_label.set_text("Click image to pick color");
             }
             self.set_draw_tool_selection(Some(tool));
@@ -1011,6 +904,7 @@ impl ImageEditorInner {
             None => (false, false, false),
         };
         if reset_view {
+            self.status_label.set_text("");
             self.reset_view_preserving_pointer();
         }
         if modified {
@@ -1104,28 +998,30 @@ impl ImageEditorInner {
             !self.saving.get() && dims.is_some() && self.rendered_surface.borrow().is_some(),
         );
 
-        let has_crop = self.top_mode.get() == TopMode::Crop && self.pending_crop.get().is_some();
+        let has_crop = self.pending_crop.get().is_some();
         self.crop_pill.set_visible(has_crop);
 
         let erasing = self.is_erasing();
         let freehand = self.is_freehand();
         let effects = freehand && self.brushes.uses_effect();
         self.brushes.show(freehand);
+        self.quick_colors.set_visible(!erasing && !effects);
         self.eraser_shapes.set_visible(erasing);
         self.eraser_width.show(erasing);
         self.eraser_opacity.show(erasing);
-        self.color_grid.set_visible(!erasing && !effects);
-        self.color_picker.widget().set_visible(!erasing && !effects);
-        let show_font_size =
-            self.top_mode.get() == TopMode::Draw && self.draw_tool.get() == Some(DrawTool::Text);
-        self.font_size.show(show_font_size);
-        self.stroke_width.show(
-            self.top_mode.get() == TopMode::Draw
-                && matches!(
-                    self.draw_tool.get(),
-                    Some(DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
-                ),
-        );
+        let tool = self.draw_tool.get();
+        self.controls.set_visible(!matches!(
+            tool,
+            None | Some(DrawTool::Crop | DrawTool::Eyedropper)
+        ));
+        self.color_picker
+            .widget()
+            .set_sensitive(!erasing && !effects && tool != Some(DrawTool::Crop));
+        self.font_size.show(tool == Some(DrawTool::Text));
+        self.stroke_width.show(matches!(
+            tool,
+            Some(DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
+        ));
 
         if let Some((w, h)) = dims {
             self.dimensions_label.set_text(&format!("{w} × {h}"));
@@ -1138,6 +1034,7 @@ impl ImageEditorInner {
 
     fn apply_pending_crop(&self) {
         if let Some(rect) = self.pending_crop.take() {
+            self.set_draw_tool_selection(None);
             self.push_op(EditOp::Crop(rect));
             self.status_label
                 .set_text(&format!("Cropped {} × {}", rect.width, rect.height));
@@ -1145,7 +1042,7 @@ impl ImageEditorInner {
     }
 
     fn clear_pending_crop(&self) {
-        self.pending_crop.set(None);
+        self.set_draw_tool_selection(None);
         *self.draft.borrow_mut() = None;
         self.refresh_controls();
         self.area.queue_draw();

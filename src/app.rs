@@ -1591,8 +1591,8 @@ fn overlay_nav_button(icon_kind: HeaderIcon, tooltip: &str) -> Button {
     button.add_css_class("nav-overlay-btn");
 
     let icon = DrawingArea::builder()
-        .content_width(20)
-        .content_height(20)
+        .content_width(24)
+        .content_height(24)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -1612,8 +1612,8 @@ fn fullscreen_icon_button(tooltip: &str) -> (Button, Rc<Cell<bool>>, DrawingArea
     let active = Rc::new(Cell::new(false));
     let active_draw = Rc::clone(&active);
     let icon = DrawingArea::builder()
-        .content_width(16)
-        .content_height(16)
+        .content_width(20)
+        .content_height(20)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -1636,8 +1636,8 @@ fn toolbar_icon_button(icon_kind: HeaderIcon, tooltip: &str) -> Button {
     button.add_css_class("toolbar-icon-btn");
 
     let icon = DrawingArea::builder()
-        .content_width(16)
-        .content_height(16)
+        .content_width(20)
+        .content_height(20)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();

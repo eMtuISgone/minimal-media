@@ -1,5 +1,5 @@
 //! Import a bounded, shared image into the current document.
-use super::{ImageEditorInner, TopMode};
+use super::ImageEditorInner;
 use crate::image::edit_model::{CanvasPoint, EditOp, InsertedImage};
 use crate::image::edit_render::oriented_surface;
 use gtk::{
@@ -158,9 +158,6 @@ impl ImageEditorInner {
         let scale = (w / iw * 0.5).min(h / ih * 0.5).min(1.);
         let start = CanvasPoint::new((w - iw * scale) / 2., (h - ih * scale) / 2.);
         let end = CanvasPoint::new(w - start.x, h - start.y);
-        if self.top_mode.get() == TopMode::Crop {
-            self.reset_top_mode_to_pan();
-        }
         self.set_draw_tool_selection(None);
         self.push_op(EditOp::Image {
             image: InsertedImage(surface),

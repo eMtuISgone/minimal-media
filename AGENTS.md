@@ -102,7 +102,7 @@ src/image/edit_model/object.rs        Compact annotation geometry and style for 
 src/image/edit_render.rs              Cairo/PangoCairo renderer (incremental in-place drawing), eyedropper sampler
 src/image/edit_render/eraser.rs        Restore original pixels through round or square strokes
 src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
-src/image/edit_view/mod.rs            ImageEditor widget, top bar, Draw rail, undo/redo/reset lifecycle
+src/image/edit_view/mod.rs            ImageEditor widget, top bar, tool options, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
 src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
@@ -185,22 +185,17 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   - Read clipboard images on Ctrl+V only. File and clipboard insertion share
     cancellation and placement. Retain at most 2048 pixels per edge. Keep one
     shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
-  - Compact single top bar (hides the main `HeaderBar` while editing):
-    `Done | Save… | Fullscreen` on the left; `Undo | Redo | Reset | Rotate |
-    Pan | Crop | Draw` on the right.
-  - Collapsible right `Draw` rail: Cairo vector icons (`Freehand`, `Rect`,
-    `Ellipse`, `Arrow`, `Text`, `Eyedropper`, `Eraser``), 2×3 quick palette, 2D HSV + HEX
-    `ColorPicker` popover and contextual size controls. Stroke
-    width and font size use separate adjustments. Build each popover on first
-    use. No size control while panning or sampling a color. Tool toggles are
-    ungrouped so Draw opens unfocused (pan-ready) and clicking an active tool
-    unselects it.
-  - In Pan and idle Draw, left-drag moves a session annotation or pans on
+  - The editor replaces the viewer header. Group Done, Save and history on
+    the left, tools and color in the center, and rotate, privacy and fullscreen
+    on the right. Keep Crop and drawing toggles independent. Clicking the
+    active tool again returns to pan. Use one optional row for brush styles,
+    size, quick colors or eraser settings. Keep the HSV and HEX picker and
+    presets accessible for recoloring while idle. Build size popovers lazily.
+  - With no tool selected, left-drag moves a session annotation or pans on
     empty space. Left-drag on a visible handle resizes the selection.
     Right-drag resizes from the nearest corner or arrow endpoint.
-    Opening Draw preserves the selection for recoloring. Keep selection
-    handles out of exported pixels. Store one inverse per drag and reuse the
-    rendered surface for object changes. Esc clears selection first.
+    Keep selection handles out of exported pixels. Store one inverse per drag
+    and reuse the rendered surface for object changes. Esc clears selection first.
   - Arrow returns to idle with the new arrow selected. Use the same arrowhead
     geometry for painting and hit testing. The insert icon has no dropdown.
   - Preserve round, highlighter and dashed pen styles during object edits.
@@ -271,7 +266,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 ### App shell (`src/app.rs`)
 
 - `NON_UNIQUE | HANDLES_OPEN`: each launch is its own process/window.
-- Compact `#1e2129` header bar with Cairo vector icons (`Open`, `Previous`,
+- Compact `#201f29` header bar with Cairo vector icons (`Open`, `Previous`,
   `Next`, `Zoom Out`, `Zoom In`, `Fit`, `Rotate`), ellipsized `filename (i/n)`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.

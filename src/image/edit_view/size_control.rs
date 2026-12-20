@@ -42,7 +42,7 @@ impl SizeControl {
         };
         let adjustment = Adjustment::new(initial.into(), min.into(), max.into(), 1.0, 5.0, 0.0);
         let button = MenuButton::builder()
-            .direction(gtk::ArrowType::Left)
+            .direction(gtk::ArrowType::Down)
             .tooltip_text(format!(
                 "{title} · Click to adjust or scroll for 1 {unit} steps"
             ))
@@ -52,7 +52,11 @@ impl SizeControl {
         let face = gtk::Box::new(Orientation::Horizontal, 6);
         face.set_halign(gtk::Align::Center);
         match kind {
-            SizeKind::Opacity | SizeKind::Strength => {}
+            SizeKind::Opacity => face.append(&Label::new(Some("Opacity"))),
+            SizeKind::Strength => {
+                button.add_css_class("effect-strength");
+                face.append(&Label::new(Some("Strength")));
+            }
             SizeKind::Pen | SizeKind::Stroke | SizeKind::Eraser | SizeKind::BrushWidth => {
                 let icon = gtk::DrawingArea::builder()
                     .content_width(18)
@@ -60,7 +64,7 @@ impl SizeControl {
                     .build();
                 let size = adjustment.clone();
                 icon.set_draw_func(move |_, cr, w, h| {
-                    cr.set_source_rgb(0.48, 0.78, 1.0);
+                    cr.set_source_rgb(0.75, 0.63, 1.0);
                     cr.arc(
                         w as f64 / 2.0,
                         h as f64 / 2.0,

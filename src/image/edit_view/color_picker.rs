@@ -41,12 +41,12 @@ pub(super) struct ColorPicker {
 }
 
 impl ColorPicker {
-    pub(super) fn new(initial: EditColor) -> Self {
+    pub(super) fn new(initial: EditColor, swatches: &gtk::Box) -> Self {
         let (h, s, v) = initial.to_hsv();
 
         let trigger_swatch = DrawingArea::builder()
-            .content_width(44)
-            .content_height(18)
+            .content_width(20)
+            .content_height(20)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .build();
@@ -74,6 +74,7 @@ impl ColorPicker {
         hex_entry.set_max_length(7);
         hex_entry.set_placeholder_text(Some("#RRGGBB"));
 
+        container.append(swatches);
         container.append(&sv_area);
         container.append(&hue_area);
         container.append(&hex_entry);
@@ -81,9 +82,9 @@ impl ColorPicker {
         let popover = Popover::builder().child(&container).build();
         popover.add_css_class("edit-color-popup");
         let trigger = MenuButton::builder()
-            .tooltip_text("Custom color")
+            .tooltip_text("Color · Swatches, spectrum and HEX")
             .popover(&popover)
-            .direction(gtk::ArrowType::Left)
+            .direction(gtk::ArrowType::Down)
             .build();
         trigger.add_css_class("edit-color-trigger");
         trigger.set_child(Some(&trigger_swatch));
@@ -384,12 +385,16 @@ fn draw_hue_bar(cr: &Context, w: f64, h: f64, hue: f64) {
 
 fn draw_color_fill(cr: &Context, color: EditColor, w: f64, h: f64) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
-    cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.fill();
-
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
-    cr.set_line_width(1.0);
-    cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+    cr.arc(
+        w / 2.,
+        h / 2.,
+        w.min(h) / 2. - 1.,
+        0.,
+        std::f64::consts::TAU,
+    );
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1., 1., 1., 0.5);
+    cr.set_line_width(1.);
     let _ = cr.stroke();
 }
 

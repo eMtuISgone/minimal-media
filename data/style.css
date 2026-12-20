@@ -1,15 +1,15 @@
 /* Minimal Media owns its dark surfaces; no desktop portal preference. */
-@define-color mm_panel #1c2026;
-@define-color mm_field #13161b;
-@define-color mm_line #353b44;
-@define-color mm_text #e6e9ee;
-@define-color mm_muted #adb6c4;
-@define-color mm_hover #303640;
-@define-color mm_selected #28445b;
-@define-color mm_accent #91cbfa;
+@define-color mm_panel #201f29;
+@define-color mm_field #16151d;
+@define-color mm_line #393642;
+@define-color mm_text #edeaf4;
+@define-color mm_muted #bbb6c9;
+@define-color mm_hover #34313f;
+@define-color mm_selected #403456;
+@define-color mm_accent #b69bff;
 
 window.minimal-media {
-  background-color: #15171c;
+  background-color: #16151c;
   color: @mm_text;
 }
 
@@ -50,7 +50,7 @@ window.minimal-media headerbar button,
 window.minimal-media .edit-toolbar button {
   margin-top: 0;
   margin-bottom: 0;
-  min-height: 24px;
+  min-height: 28px;
   min-width: 24px;
 }
 
@@ -68,8 +68,8 @@ window.minimal-media headerbar windowcontrols > button {
 
 window.minimal-media headerbar button.toolbar-icon-btn,
 window.minimal-media .edit-toolbar button.toolbar-icon-btn {
-  min-width: 26px;
-  min-height: 24px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 2px 4px;
   border-radius: 5px;
 }
@@ -81,14 +81,14 @@ window.minimal-media button.edit-icon-tool:disabled {
 
 window.minimal-media headerbar button.toolbar-text-btn,
 window.minimal-media .edit-toolbar button.toolbar-text-btn {
-  min-height: 24px;
+  min-height: 28px;
   padding: 2px 8px;
-  font-size: 0.9em;
+  font-size: 0.94em;
   border-radius: 5px;
 }
 
 window.minimal-media .image-canvas {
-  background-color: #0e1014;
+  background-color: #101015;
 }
 
 window.minimal-media label.viewer-status {
@@ -167,12 +167,12 @@ window.minimal-media label.trim-range-label {
 
 window.minimal-media label.trim-mode-note {
   color: @mm_muted;
-  font-size: 0.9em;
+  font-size: 0.94em;
 }
 
 window.minimal-media label.trim-status {
   color: #c7cedc;
-  font-size: 0.9em;
+  font-size: 0.94em;
 }
 
 window.minimal-media .edit-toolbar {
@@ -182,14 +182,14 @@ window.minimal-media .edit-toolbar {
 }
 
 window.minimal-media .edit-toolbar separator,
-window.minimal-media .edit-draw-sidebar separator {
+window.minimal-media .edit-options separator {
   background: @mm_line;
   margin: 4px;
 }
 
 window.minimal-media .edit-toolbar button,
 window.minimal-media headerbar button.toolbar-icon-btn,
-window.minimal-media .edit-draw-sidebar button.edit-icon-tool,
+window.minimal-media .edit-options button.edit-icon-tool,
 window.minimal-media .edit-floating-pill button {
   background: transparent;
   border: none;
@@ -200,7 +200,7 @@ window.minimal-media .edit-floating-pill button {
   color: @mm_text;
 }
 
-window.minimal-media .edit-toolbar button:hover,
+window.minimal-media .edit-toolbar button:not(.edit-swatch):hover,
 window.minimal-media headerbar button.toolbar-icon-btn:hover,
 window.minimal-media button.edit-icon-tool.flat:hover,
 window.minimal-media .edit-floating-pill button:hover {
@@ -210,14 +210,14 @@ window.minimal-media .edit-floating-pill button:hover {
 window.minimal-media .edit-toolbar button.edit-save-btn,
 window.minimal-media .edit-floating-pill button.suggested-action {
   background: @mm_accent;
-  color: #101920;
+  color: #1b1429;
   font-weight: 600;
   padding: 2px 12px;
 }
 
 window.minimal-media .edit-toolbar button.edit-save-btn:hover,
 window.minimal-media .edit-floating-pill button.suggested-action:hover {
-  background: #b6defe;
+  background: #cbb8ff;
 }
 
 window.minimal-media .edit-toolbar button.edit-save-btn:disabled {
@@ -225,44 +225,70 @@ window.minimal-media .edit-toolbar button.edit-save-btn:disabled {
   color: @mm_muted;
 }
 
-window.minimal-media .edit-mode-group {
-  margin: 0 8px;
+window.minimal-media .edit-tools {
+  margin: 0 12px;
 }
 
-window.minimal-media .edit-mode-group button.toolbar-text-btn {
-  min-width: 40px;
-  padding: 2px 8px;
-  color: @mm_muted;
+window.minimal-media menubutton.edit-color-trigger:disabled {
+  opacity: 0.35;
 }
 
-window.minimal-media .edit-mode-group button.toolbar-text-btn:checked,
-window.minimal-media .edit-draw-sidebar button.edit-icon-tool:checked {
+window.minimal-media .edit-toolbar.compact {
+  padding: 4px;
+}
+
+window.minimal-media .edit-toolbar.compact button:not(.edit-swatch) {
+  min-width: 25px;
+  padding: 2px;
+}
+
+window.minimal-media .edit-toolbar.compact button.toolbar-text-btn {
+  padding: 2px 5px;
+}
+
+window.minimal-media .edit-toolbar.compact separator {
+  margin: 5px 1px;
+}
+
+window.minimal-media .edit-options {
+  padding: 4px 8px;
+}
+
+window.minimal-media .edit-tools button.edit-icon-tool,
+window.minimal-media .edit-options button.edit-icon-tool {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 2px 3px;
+  border-radius: 4px;
+}
+
+window.minimal-media .edit-tools button.edit-icon-tool:checked,
+window.minimal-media .edit-options button.edit-icon-tool:checked {
   background: @mm_selected;
   color: @mm_accent;
   box-shadow: inset 0 -2px @mm_accent;
 }
 
-window.minimal-media .edit-draw-sidebar {
-  min-width: 96px;
-  padding: 10px;
-  border-left: 1px solid @mm_line;
-  background: @mm_panel;
+window.minimal-media .playback-controls button,
+window.minimal-media .trim-panel button.flat {
+  min-height: 30px;
+  min-width: 30px;
+  font-size: 1.05em;
 }
 
-window.minimal-media button.edit-icon-tool {
-  min-width: 38px;
-  min-height: 32px;
-  padding: 3px;
+window.minimal-media scale highlight,
+window.minimal-media progressbar progress {
+  background: @mm_accent;
+  border-color: @mm_accent;
 }
 
-window.minimal-media .edit-pens button.edit-icon-tool {
-  min-width: 24px;
-  min-height: 24px;
-  padding: 2px;
+window.minimal-media button:focus-visible {
+  outline-color: @mm_accent;
 }
 
-window.minimal-media menubutton.edit-size > button,
-window.minimal-media menubutton.edit-color-trigger > button {
+window.minimal-media menubutton.edit-size > button {
+  min-width: 68px;
+  margin: 1px 0;
   min-height: 26px;
   padding: 2px 4px;
   color: @mm_text;
@@ -270,8 +296,13 @@ window.minimal-media menubutton.edit-color-trigger > button {
   border: 1px solid @mm_line;
   border-radius: 5px;
   box-shadow: none;
-  font-size: 0.9em;
+  font-size: 0.94em;
   font-variant-numeric: tabular-nums;
+}
+
+/* Match the quick palette width so switching effects keeps the pens in place. */
+window.minimal-media menubutton.effect-strength {
+  min-width: 195px;
 }
 
 window.minimal-media menubutton.edit-size > button:hover,
@@ -318,8 +349,8 @@ popover.edit-text-popup spinbutton,
 popover.edit-text-popup button,
 popover.edit-size-popup entry,
 popover.edit-size-popup button {
-  min-width: 26px;
-  min-height: 24px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 2px 6px;
   color: @mm_text;
   background: @mm_hover;
@@ -341,7 +372,7 @@ popover.edit-size-popup entry:focus-within {
 
 popover.edit-size-popup scale trough {
   min-height: 5px;
-  background: #465268;
+  background: #4e485e;
 }
 
 popover.edit-size-popup scale highlight {
@@ -357,7 +388,7 @@ window.minimal-media .edit-floating-pill {
 
 window.minimal-media .edit-info-pill {
   padding: 4px 10px;
-  background-color: alpha(#181b22, 0.82);
+  background-color: alpha(#1d1b25, 0.82);
   border: 1px solid alpha(@mm_line, 0.75);
   border-radius: 8px;
 }
@@ -373,8 +404,13 @@ window.minimal-media label.edit-status-label {
   font-size: 0.85em;
 }
 
+window.minimal-media .edit-options button.edit-swatch {
+  min-width: 20px;
+  min-height: 20px;
+}
+
 window.minimal-media button.edit-swatch {
-  margin: 0 7px;
+  margin: 0 1px;
   box-shadow: none;
   min-width: 24px;
   min-height: 24px;
@@ -382,6 +418,10 @@ window.minimal-media button.edit-swatch {
   border-radius: 50%;
   border: 2px solid @mm_panel;
   background-image: none;
+}
+
+window.minimal-media button.edit-swatch:hover {
+  border-color: @mm_muted;
 }
 
 window.minimal-media button.edit-swatch.is-selected {
@@ -435,7 +475,7 @@ window.minimal-media entry.edit-color-hex-entry {
 }
 
 .media-info label selection {
-  background-color: #2364b2;
+  background-color: #634799;
   color: white;
 }
 
@@ -445,8 +485,8 @@ window.minimal-media entry.edit-color-hex-entry {
 }
 
 .nav-overlay-btn {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 46px;
+    min-height: 46px;
     padding: 0;
     border-radius: 9999px;
     background-color: rgba(18, 20, 26, 0.48);

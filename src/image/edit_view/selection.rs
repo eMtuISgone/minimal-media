@@ -534,14 +534,14 @@ impl ImageEditorInner {
         cr.set_source_rgba(0., 0., 0., 0.7);
         cr.set_line_width(2.5 / zoom);
         let _ = cr.stroke_preserve();
-        cr.set_source_rgb(0.4, 0.8, 1.);
+        cr.set_source_rgb(0.75, 0.63, 1.);
         cr.set_line_width(1.4 / zoom);
         let _ = cr.stroke();
         for pt in handles(op, bounds) {
             cr.arc(pt.x, pt.y, 4.5 / zoom, 0., std::f64::consts::TAU);
             cr.set_source_rgb(1., 1., 1.);
             let _ = cr.fill_preserve();
-            cr.set_source_rgb(0.1, 0.4, 0.8);
+            cr.set_source_rgb(0.45, 0.31, 0.68);
             let _ = cr.stroke();
         }
         cr.restore().ok();

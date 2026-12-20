@@ -30,8 +30,8 @@ pub(super) fn top_bar_fullscreen_button(tooltip: &str) -> (Button, Rc<Cell<bool>
     let active = Rc::new(Cell::new(false));
     let active_draw = Rc::clone(&active);
     let icon = DrawingArea::builder()
-        .content_width(16)
-        .content_height(16)
+        .content_width(20)
+        .content_height(20)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -54,8 +54,8 @@ pub(super) fn top_bar_icon_button(icon_kind: TopBarIcon, tooltip: &str) -> Butto
     button.add_css_class("toolbar-icon-btn");
 
     let icon = DrawingArea::builder()
-        .content_width(16)
-        .content_height(16)
+        .content_width(20)
+        .content_height(20)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -225,12 +225,13 @@ fn draw_top_bar_icon(cr: &Context, kind: TopBarIcon, w: f64, h: f64) {
 pub(super) fn insert_button() -> Button {
     let button = Button::new();
     let icon = DrawingArea::builder()
-        .content_width(18)
-        .content_height(18)
+        .content_width(22)
+        .content_height(22)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
-    icon.set_draw_func(|_, cr, _, _| {
+    icon.set_draw_func(|_, cr, w, h| {
+        cr.scale(f64::from(w) / 18., f64::from(h) / 18.);
         cr.set_source_rgb(0.91, 0.92, 0.95);
         cr.set_line_width(1.5);
         cr.set_line_join(LineJoin::Round);
@@ -255,8 +256,8 @@ pub(super) fn icon_tool_toggle(tool: DrawTool, tooltip: &str) -> ToggleButton {
     button.add_css_class("edit-icon-tool");
 
     let icon = DrawingArea::builder()
-        .content_width(18)
-        .content_height(18)
+        .content_width(22)
+        .content_height(22)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
@@ -274,7 +275,17 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
     cr.set_line_join(LineJoin::Round);
 
     match tool {
+        DrawTool::Crop => {
+            cr.move_to(5., 2.);
+            cr.line_to(5., 17.);
+            cr.line_to(20., 17.);
+            cr.move_to(2., 5.);
+            cr.line_to(17., 5.);
+            cr.line_to(17., 20.);
+            let _ = cr.stroke();
+        }
         DrawTool::Eraser => {
+            cr.scale(w / 18., h / 18.);
             cr.move_to(2., 11.);
             cr.line_to(11., 2.);
             cr.line_to(16., 7.);
@@ -288,9 +299,20 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
             let _ = cr.stroke();
         }
         DrawTool::Freehand => {
-            // Smooth S-curve pen stroke
-            cr.move_to(w * 0.16, h * 0.74);
-            cr.curve_to(w * 0.34, h * 0.22, w * 0.56, h * 0.82, w * 0.84, h * 0.26);
+            // A sharpened pencil with a separate cap and a trailing ink line.
+            cr.move_to(7., 15.);
+            cr.line_to(8., 10.8);
+            cr.line_to(16.5, 2.3);
+            cr.curve_to(17.9, 0.9, 21.1, 4.1, 19.7, 5.5);
+            cr.line_to(11.2, 14.);
+            cr.close_path();
+            cr.move_to(14.5, 4.3);
+            cr.line_to(17.7, 7.5);
+            let _ = cr.stroke();
+            cr.set_source_rgb(0.77, 0.66, 1.);
+            cr.move_to(4., 15.);
+            cr.curve_to(-2., 19., 5., 20., 10., 18.5);
+            cr.curve_to(14., 17.4, 17., 17.3, 20., 19.);
             let _ = cr.stroke();
         }
         DrawTool::Rect => {
@@ -363,21 +385,6 @@ fn draw_tool_icon(cr: &Context, tool: DrawTool, w: f64, h: f64) {
             let _ = cr.stroke();
         }
     }
-}
-
-pub(super) fn mode_toggle(
-    label: &str,
-    tooltip: &str,
-    group: Option<&ToggleButton>,
-) -> ToggleButton {
-    let button = ToggleButton::with_label(label);
-    button.set_tooltip_text(Some(tooltip));
-    button.add_css_class("flat");
-    button.add_css_class("toolbar-text-btn");
-    if let Some(group) = group {
-        button.set_group(Some(group));
-    }
-    button
 }
 
 pub(super) fn flat_button(label: &str, tooltip: &str) -> Button {

@@ -1028,7 +1028,7 @@ impl TrimPanelInner {
                     let count = peaks.len() as f64;
                     let bar_w = (inner_w / count).max(1.0);
 
-                    cr.set_source_rgb(0.42, 0.67, 0.94);
+                    cr.set_source_rgb(0.70, 0.58, 0.91);
                     for (index, peak) in peaks.iter().enumerate() {
                         let x = TIMELINE_PADDING_X + (index as f64 / count) * inner_w;
                         let top = center_y
@@ -1055,9 +1055,9 @@ impl TrimPanelInner {
             cr.rectangle(left, 0., x - left, h);
             let _ = cr.fill();
             cr.set_source_rgba(
-                0.35,
-                0.72,
-                0.98,
+                0.71,
+                0.57,
+                0.99,
                 if i == selection.active { 0.32 } else { 0.16 },
             );
             cr.rectangle(x, 0., end - x, h);

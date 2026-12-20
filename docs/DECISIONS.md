@@ -262,3 +262,13 @@ Request a clipboard texture asynchronously on Ctrl+V. Use premultiplied
 ARGB and the same retained size limit, task cancellation and placement as
 file insertion. The full clipboard texture and conversion surface can exist
 temporarily. Leave text-field shortcuts to GTK.
+
+## Direct editor tools
+
+Expose Crop and the annotation tools in the header. A single optional tool
+selection controls input. An empty selection allows dragging objects or
+panning the canvas. Keep the color picker available for recoloring objects.
+Show only the active tool’s settings below the header. Reduce spacing in
+narrow windows and allow horizontal scrolling at smaller widths. Use a
+lavender underline for the active tool and keep drawing colors independent
+of the application accent.
