@@ -79,10 +79,11 @@ impl ColorPicker {
         container.append(&hex_entry);
 
         let popover = Popover::builder().child(&container).build();
+        popover.add_css_class("edit-color-popup");
         let trigger = MenuButton::builder()
             .tooltip_text("Custom color")
             .popover(&popover)
-            .halign(gtk::Align::Center)
+            .direction(gtk::ArrowType::Left)
             .build();
         trigger.add_css_class("edit-color-trigger");
         trigger.set_child(Some(&trigger_swatch));

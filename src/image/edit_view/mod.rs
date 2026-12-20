@@ -113,7 +113,7 @@ pub(super) struct ImageEditorInner {
     pub(super) root: gtk::Box,
     pub(super) area: DrawingArea,
     pan_button: ToggleButton,
-    draw_sidebar: gtk::Box,
+    draw_sidebar: gtk::ScrolledWindow,
     insert_task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     selection: RefCell<Option<selection::Selection>>,
     crop_pill: gtk::Box,
@@ -177,11 +177,7 @@ impl ImageEditor {
         root.add_css_class("image-editor");
 
         // Single clean top bar replacing the main HeaderBar while editing.
-        let top_bar = gtk::Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(4)
-            .hexpand(true)
-            .build();
+        let top_bar = gtk::CenterBox::new();
         top_bar.add_css_class("edit-toolbar");
 
         let pan_btn = mode_toggle(
@@ -206,9 +202,6 @@ impl ImageEditor {
         let redo_button = top_bar_icon_button(TopBarIcon::Redo, "Redo edit (Ctrl+Shift+Z)");
         let reset_button = top_bar_icon_button(TopBarIcon::Reset, "Discard all edits");
 
-        let spacer = gtk::Box::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-
         let (fullscreen_button, fullscreen_icon_active, fullscreen_icon_area) =
             top_bar_fullscreen_button("Toggle fullscreen");
         let save_button = Button::with_label("Save…");
@@ -216,7 +209,6 @@ impl ImageEditor {
         save_button.add_css_class("edit-save-btn");
         save_button.set_tooltip_text(Some("Save edited image (Ctrl+S)"));
         let done_button = flat_button("Done", "Close image editor (Esc)");
-        done_button.add_css_class("edit-done-btn");
 
         let mode_group = gtk::Box::new(Orientation::Horizontal, 2);
         mode_group.add_css_class("edit-mode-group");
@@ -224,20 +216,23 @@ impl ImageEditor {
         mode_group.append(&crop_btn);
         mode_group.append(&draw_btn);
 
-        // Left: session actions; Right: history, tools, mode switcher, and fullscreen.
-        top_bar.append(&done_button);
-        top_bar.append(&save_button);
-        top_bar.append(&spacer);
-        top_bar.append(&undo_button);
-        top_bar.append(&redo_button);
-        top_bar.append(&reset_button);
-        top_bar.append(&Separator::new(Orientation::Vertical));
-        top_bar.append(&rotate_btn);
-        top_bar.append(&privacy_button);
-        top_bar.append(&Separator::new(Orientation::Vertical));
-        top_bar.append(&mode_group);
-        top_bar.append(&Separator::new(Orientation::Vertical));
-        top_bar.append(&fullscreen_button);
+        let session = gtk::Box::new(Orientation::Horizontal, 3);
+        session.append(&done_button);
+        session.append(&save_button);
+        session.append(&Separator::new(Orientation::Vertical));
+        session.append(&undo_button);
+        session.append(&redo_button);
+        session.append(&reset_button);
+
+        let actions = gtk::Box::new(Orientation::Horizontal, 3);
+        actions.append(&rotate_btn);
+        actions.append(&privacy_button);
+        actions.append(&Separator::new(Orientation::Vertical));
+        actions.append(&fullscreen_button);
+
+        top_bar.set_start_widget(Some(&session));
+        top_bar.set_center_widget(Some(&mode_group));
+        top_bar.set_end_widget(Some(&actions));
 
         // Workspace: Canvas overlay on left + collapsible compact Draw rail on right.
         let workspace = gtk::Box::builder()
@@ -267,6 +262,7 @@ impl ImageEditor {
         crop_pill.add_css_class("edit-floating-pill");
         crop_pill.set_visible(false);
         let apply_crop_btn = Button::with_label("Apply Crop");
+        apply_crop_btn.add_css_class("suggested-action");
         let cancel_crop_btn = flat_button("Cancel", "Clear crop selection");
         crop_pill.append(&apply_crop_btn);
         crop_pill.append(&cancel_crop_btn);
@@ -293,17 +289,19 @@ impl ImageEditor {
         // Right vertical Draw sidebar (hidden unless Draw mode is active).
         // Tool buttons are intentionally ungrouped so clicking an active tool
         // returns to an unfocused (Pan-like) state while keeping Draw open.
-        let draw_sidebar = gtk::Box::builder()
-            .orientation(Orientation::Vertical)
-            .spacing(10)
+        let controls = gtk::Box::new(Orientation::Vertical, 8);
+        let draw_sidebar = gtk::ScrolledWindow::builder()
+            .child(&controls)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
             .vexpand(true)
             .build();
         draw_sidebar.add_css_class("edit-draw-sidebar");
         draw_sidebar.set_visible(false);
 
         let tools_grid = Grid::builder()
-            .row_spacing(6)
-            .column_spacing(6)
+            .row_spacing(4)
+            .column_spacing(4)
             .halign(gtk::Align::Center)
             .build();
 
@@ -323,20 +321,20 @@ impl ImageEditor {
             "Eyedropper: click canvas to sample color",
         );
 
-        tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
-        tools_grid.attach(&rect_btn, 1, 0, 1, 1);
-        tools_grid.attach(&ellipse_btn, 0, 1, 1, 1);
-        tools_grid.attach(&arrow_btn, 1, 1, 1, 1);
-        tools_grid.attach(&text_btn, 0, 2, 1, 1);
-        tools_grid.attach(&eyedropper_btn, 1, 2, 1, 1);
-
         let eraser_btn =
             icon_tool_toggle(DrawTool::Eraser, "Erase edits to reveal the original image");
-        tools_grid.attach(&eraser_btn, 0, 3, 1, 1);
         let insert_button = widgets::insert_button();
         insert_button.set_tooltip_text(Some("Insert image · Drag corners or right-drag to resize"));
         insert_button.add_css_class("flat");
         insert_button.add_css_class("edit-icon-tool");
+
+        tools_grid.attach(&freehand_btn, 0, 0, 1, 1);
+        tools_grid.attach(&eraser_btn, 1, 0, 1, 1);
+        tools_grid.attach(&rect_btn, 0, 1, 1, 1);
+        tools_grid.attach(&ellipse_btn, 1, 1, 1, 1);
+        tools_grid.attach(&arrow_btn, 0, 2, 1, 1);
+        tools_grid.attach(&text_btn, 1, 2, 1, 1);
+        tools_grid.attach(&eyedropper_btn, 0, 3, 1, 1);
         tools_grid.attach(&insert_button, 1, 3, 1, 1);
 
         let draw_tool_buttons = vec![
@@ -398,21 +396,21 @@ impl ImageEditor {
         let stroke_width = SizeControl::new(SizeKind::Stroke);
         let font_size = SizeControl::new(SizeKind::Font);
 
-        draw_sidebar.append(&tools_grid);
-        draw_sidebar.append(&Separator::new(Orientation::Horizontal));
-        draw_sidebar.append(&brushes.pens);
-        draw_sidebar.append(&brushes.modes);
-        draw_sidebar.append(&brushes.width.button);
-        draw_sidebar.append(&brushes.blur_strength.button);
-        draw_sidebar.append(&brushes.pixel_strength.button);
-        draw_sidebar.append(&eraser_shapes);
-        draw_sidebar.append(&eraser_width.button);
-        draw_sidebar.append(&eraser_opacity.button);
-        draw_sidebar.append(&color_grid);
-        draw_sidebar.append(color_picker.widget());
-        draw_sidebar.append(&brushes.pen_width.button);
-        draw_sidebar.append(&stroke_width.button);
-        draw_sidebar.append(&font_size.button);
+        controls.append(&tools_grid);
+        controls.append(&Separator::new(Orientation::Horizontal));
+        controls.append(&brushes.pens);
+        controls.append(&brushes.modes);
+        controls.append(&brushes.width.button);
+        controls.append(&brushes.blur_strength.button);
+        controls.append(&brushes.pixel_strength.button);
+        controls.append(&eraser_shapes);
+        controls.append(&eraser_width.button);
+        controls.append(&eraser_opacity.button);
+        controls.append(&brushes.pen_width.button);
+        controls.append(&stroke_width.button);
+        controls.append(&font_size.button);
+        controls.append(&color_grid);
+        controls.append(color_picker.widget());
 
         workspace.append(&canvas_overlay);
         workspace.append(&draw_sidebar);
@@ -1131,7 +1129,7 @@ impl ImageEditorInner {
 
         if let Some((w, h)) = dims {
             self.dimensions_label.set_text(&format!("{w} × {h}"));
-            self.info_pill.set_visible(true);
+            self.info_pill.set_visible(!has_crop);
         } else {
             self.dimensions_label.set_text("");
             self.info_pill.set_visible(false);
