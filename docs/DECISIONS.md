@@ -283,3 +283,13 @@ Color, size, text and Tracks popovers do not take an automatic dismissal
 grab. While mapped, listen for outside presses on the main window and
 Escape. Keep text draft cancellation and font search handling local to the
 text editor. A compositor screenshot shortcut must leave the panel open.
+
+## Window focus and live text editing
+
+On Sway with focus following the pointer, a GTK popup may disappear even
+with autohide disabled. Place color, size and Tracks in the main overlay.
+Attach dismissal controls only while the panel is mapped. Keep the text
+editor in a reusable sidebar with live canvas placement and resizing.
+Use the same annotation geometry for draft and committed text. Record
+one change per accepted draft. Keep Arrow active until explicitly toggled
+off or another tool is chosen. Prefer installed serif families for UI labels.

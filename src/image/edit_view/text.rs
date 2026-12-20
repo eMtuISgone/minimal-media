@@ -1,9 +1,14 @@
-//! A transient editor anchored at the clicked image point.
+//! One reusable sidebar and a live canvas draft per editing session.
 use super::ImageEditorInner;
-use crate::image::edit_model::{CanvasPoint, EditColor, EditOp, TextStyle};
+use super::{selection::Drag, DrawTool};
+use crate::image::edit_model::{CanvasPoint, EditOp, TextStyle};
+use gtk::cairo::{Context, Matrix};
 use gtk::prelude::*;
-use gtk::{gdk, glib, pango, Button, Orientation, Popover, TextView, ToggleButton};
-use std::{cell::Cell, rc::Rc};
+use gtk::{gdk, glib, pango, Button, Orientation, TextView, ToggleButton};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Label, gtk::Box) {
     let mut names: Vec<_> = view
@@ -16,7 +21,7 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Lab
     names.sort_unstable();
     names.dedup();
     let labels: Vec<_> = names.iter().map(String::as_str).collect();
-    // Keep the popover geometry stable when a long family name is selected.
+    // Keep the panel width stable when a long family name is selected.
     // Replacing the button child loses the width constraint on the old label.
     let family = gtk::Label::builder()
         .label("Sans")
@@ -66,7 +71,7 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Lab
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
     list.set_single_click_activate(true);
     let scroll = gtk::ScrolledWindow::builder()
-        .min_content_width(240)
+        .min_content_width(200)
         .min_content_height(132)
         .child(&list)
         .build();
@@ -111,105 +116,219 @@ fn family_picker(view: &TextView, pages: &gtk::Stack) -> (ToggleButton, gtk::Lab
     (fonts, family, column)
 }
 
+#[derive(Clone, Copy)]
 struct Target {
     index: Option<usize>,
-    position: CanvasPoint,
-    color: EditColor,
+    frame: Matrix,
+    position: Option<CanvasPoint>,
 }
 
 pub(super) struct TextEditor {
-    pub(super) popup: Popover,
+    panel: gtk::ScrolledWindow,
     input: TextView,
     fonts: ToggleButton,
     family: gtk::Label,
     px: gtk::SpinButton,
     bold: ToggleButton,
     italic: ToggleButton,
-    target: Rc<Cell<Option<Target>>>,
+    target: Cell<Option<Target>>,
+    drag: RefCell<Option<Drag>>,
 }
 
 impl ImageEditorInner {
     pub(super) fn text_open(&self) -> bool {
-        self.text_editor.get().is_some_and(|e| e.popup.is_visible())
+        self.text_editor
+            .get()
+            .is_some_and(|e| e.target.get().is_some())
     }
 
     pub(super) fn dismiss_text(&self) {
         if let Some(editor) = self.text_editor.get() {
             editor.target.take();
-            editor.popup.popdown();
+            editor.drag.take();
+            editor.panel.set_visible(false);
+            editor.input.buffer().set_text("");
         }
     }
 
-    pub(super) fn open_text(self: &Rc<Self>, x: f64, y: f64, allow_new: bool) {
-        if self.text_open() {
-            return;
+    pub(super) fn edit_text_at(self: &Rc<Self>, x: f64, y: f64) {
+        if let Some(hit) = self
+            .widget_to_canvas_point(x, y)
+            .and_then(|p| self.text_at(p))
+        {
+            self.start_text(Some(hit));
         }
-        let Some(point) = self.widget_to_canvas_point(x, y) else {
-            return;
-        };
-        let Some((w, h)) = self
-            .document
-            .borrow()
-            .as_ref()
-            .map(|doc| doc.current_dimensions())
-        else {
-            return;
-        };
-        if point.x < 0. || point.y < 0. || point.x >= f64::from(w) || point.y >= f64::from(h) {
-            return;
-        }
-        let (index, position, color, style, size, initial) = match self.text_at(point) {
-            Some((
-                i,
-                EditOp::Text {
-                    position,
-                    color,
-                    style,
-                    font_size,
-                    text,
-                },
-            )) => (Some(i), position, color, style, font_size, text),
-            _ if allow_new => (
-                None,
-                point,
-                self.color.get(),
-                self.text_style.borrow().clone(),
-                self.font_size.value(),
-                String::new(),
-            ),
-            _ => return,
-        };
-        self.clear_selection();
+    }
+
+    pub(super) fn start_text(self: &Rc<Self>, hit: Option<(usize, Matrix, EditOp)>) {
+        self.set_draw_tool_selection(Some(DrawTool::Text));
+        self.refresh_controls();
         let editor = self.text_editor.get_or_init(|| TextEditor::new(self));
-        editor.target.set(Some(Target {
+        let mut target = Target {
+            index: None,
+            frame: Matrix::identity(),
+            position: None,
+        };
+        let (style, initial) = if let Some((
             index,
-            position,
-            color,
-        }));
-        editor.popup.set_parent(&self.area);
-        editor
-            .popup
-            .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            frame,
+            EditOp::Text {
+                position,
+                color,
+                style,
+                font_size,
+                text,
+            },
+        )) = hit
+        {
+            target = Target {
+                index: Some(index),
+                frame,
+                position: Some(position),
+            };
+            self.set_active_color(color);
+            editor.px.set_value(font_size);
+            (style, text)
+        } else {
+            (self.text_style.borrow().clone(), String::new())
+        };
+        editor.target.set(Some(target));
         editor.fonts.set_active(false);
         editor.family.set_label(&style.family);
-        editor.px.set_value(size);
         editor.bold.set_active(style.bold);
         editor.italic.set_active(style.italic);
         let buffer = editor.input.buffer();
         buffer.set_text(&initial);
         buffer.place_cursor(&buffer.end_iter());
-        editor.popup.popup();
+        editor.panel.set_visible(true);
         editor.input.grab_focus();
+        self.area.queue_draw();
+    }
+
+    pub(super) fn text_preview(&self) -> Option<(Option<usize>, Matrix, EditOp)> {
+        let editor = self.text_editor.get()?;
+        let target = editor.target.get()?;
+        let buffer = editor.input.buffer();
+        let (start, end) = buffer.bounds();
+        let text = buffer.text(&start, &end, false).to_string();
+        if text.trim().is_empty() {
+            return None;
+        }
+        let style = TextStyle {
+            family: editor.family.label().to_string(),
+            bold: editor.bold.is_active(),
+            italic: editor.italic.is_active(),
+        };
+        let font_size = editor.px.value();
+        let position = match target.position {
+            Some(p) => p,
+            None => {
+                let (w, h) = self.document.borrow().as_ref()?.current_dimensions();
+                let cr = Context::new(self.original_surface.borrow().as_ref()?).ok()?;
+                let layout = crate::image::edit_render::text_layout(&cr, &text, font_size, &style);
+                let (tw, th) = layout.pixel_size();
+                CanvasPoint::new(
+                    ((w as f64 - tw as f64) / 2.).max(0.),
+                    ((h as f64 - th as f64) / 2.).max(0.)
+                        + layout.baseline() as f64 / pango::SCALE as f64,
+                )
+            }
+        };
+        Some((
+            target.index,
+            target.frame,
+            EditOp::Text {
+                position,
+                text,
+                color: self.color.get(),
+                style,
+                font_size,
+            },
+        ))
+    }
+
+    pub(super) fn begin_text_drag(self: &Rc<Self>, point: CanvasPoint, zoom: f64) {
+        let Some(editor) = self.text_editor.get() else {
+            return;
+        };
+        editor.drag.take();
+        if let Some((_, frame, op)) = self.text_preview() {
+            if let Some(cr) = self
+                .original_surface
+                .borrow()
+                .as_ref()
+                .and_then(|s| Context::new(s).ok())
+            {
+                editor.drag.replace(Drag::text(op, frame, point, zoom, &cr));
+            }
+        } else if let Some(hit) = self.text_at(point) {
+            self.start_text(Some(hit));
+        } else if let Some(mut target) = editor.target.get().filter(|t| t.index.is_none()) {
+            if self.document.borrow().as_ref().is_some_and(|doc| {
+                let (w, h) = doc.current_dimensions();
+                point.x >= 0. && point.y >= 0. && point.x < w as f64 && point.y < h as f64
+            }) {
+                target.position = Some(point);
+                editor.target.set(Some(target));
+            }
+        }
+        editor.input.grab_focus();
+    }
+
+    pub(super) fn move_text(&self, x: f64, y: f64) {
+        let Some(editor) = self.text_editor.get() else {
+            return;
+        };
+        let Some(mut target) = editor.target.get() else {
+            return;
+        };
+        if let (Some(drag), Some(p)) = (
+            editor.drag.borrow_mut().as_mut(),
+            self.widget_to_canvas_point(x, y),
+        ) {
+            let (position, size) = drag.update_text(target.frame, p);
+            target.position = Some(position);
+            editor.target.set(Some(target));
+            editor.px.set_value(size);
+            self.area.queue_draw();
+        }
+    }
+
+    pub(super) fn finish_text(&self, apply: bool) {
+        if !self.text_open() {
+            return;
+        }
+        let draft = if apply { self.text_preview() } else { None };
+        self.dismiss_text();
+        self.set_draw_tool_selection(None);
+        if let Some((index, _, op)) = draft {
+            if let EditOp::Text { style, .. } = &op {
+                self.text_style.replace(style.clone());
+            }
+            if let Some(i) = index {
+                let changed = self
+                    .document
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|doc| doc.replace_text(i, op));
+                if changed {
+                    self.repaint_objects();
+                }
+            } else {
+                self.push_op(op);
+                if let Some(doc) = self.document.borrow().as_ref() {
+                    self.select_new_object(doc.ops().len() - 1);
+                }
+            }
+        }
+        self.refresh_controls();
+        self.area.queue_draw();
     }
 }
 
 impl TextEditor {
     fn new(inner: &Rc<ImageEditorInner>) -> Self {
-        let popup = Popover::new();
-        crate::app::keep_popover_open(&popup);
-        popup.add_css_class("edit-text-popup");
-        popup.set_position(gtk::PositionType::Bottom);
-        let body = gtk::Box::new(Orientation::Vertical, 8);
+        let body = gtk::Box::new(Orientation::Vertical, 12);
         let row = gtk::Box::new(Orientation::Horizontal, 5);
         let input = TextView::builder()
             .accepts_tab(false)
@@ -220,11 +339,13 @@ impl TextEditor {
             .build();
         let buffer = input.buffer();
         let pages = gtk::Stack::new();
-        let write = gtk::Box::new(Orientation::Vertical, 8);
+        let write = gtk::Box::new(Orientation::Vertical, 12);
         let (fonts, family, results) = family_picker(&input, &pages);
         let px = gtk::SpinButton::with_range(10., 160., 1.);
         px.set_tooltip_text(Some("Font size in pixels"));
         px.set_digits(1);
+        px.set_hexpand(true);
+        px.set_value(28.);
         let bold = ToggleButton::builder()
             .icon_name("format-text-bold-symbolic")
             .build();
@@ -233,11 +354,18 @@ impl TextEditor {
             .icon_name("format-text-italic-symbolic")
             .build();
         italic.set_tooltip_text(Some("Italic"));
-        row.append(&fonts);
+
+        let title = gtk::Label::builder().label("Text").xalign(0.).build();
+        title.add_css_class("heading");
+        body.append(&title);
+        body.append(&fonts);
         row.append(&px);
         row.append(&bold);
         row.append(&italic);
-        body.append(&row);
+        write.append(&row);
+        let scale = gtk::Scale::new(Orientation::Horizontal, Some(&px.adjustment()));
+        scale.set_round_digits(0);
+        write.append(&scale);
         pages.add_named(&write, Some("write"));
         pages.add_named(&results, Some("fonts"));
         body.append(&pages);
@@ -264,126 +392,90 @@ impl TextEditor {
             b.apply_tag(&tag, &start, &end);
         });
         let scroll = gtk::ScrolledWindow::builder()
-            .min_content_width(320)
-            .min_content_height(90)
+            .min_content_width(200)
+            .min_content_height(112)
             .has_frame(true)
             .child(&input)
             .build();
-        scroll.set_vexpand(true);
-        write.append(&scroll);
+        input.set_wrap_mode(gtk::WrapMode::WordChar);
+        write.prepend(&scroll);
         let footer = gtk::Box::new(Orientation::Horizontal, 6);
-        let hint = gtk::Label::new(Some("Shift+Enter for a new line"));
-        hint.add_css_class("dim-label");
-        hint.set_hexpand(true);
-        hint.set_halign(gtk::Align::Start);
+
         let cancel = Button::with_label("Cancel");
         let apply = Button::with_label("Apply");
         apply.add_css_class("suggested-action");
-        footer.append(&hint);
-        footer.append(&cancel);
-        footer.append(&apply);
+        footer.set_homogeneous(true);
+        for (button, accept) in [(&cancel, false), (&apply, true)] {
+            footer.append(button);
+            let weak = Rc::downgrade(inner);
+            button.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.finish_text(accept)
+                }
+            });
+        }
         write.append(&footer);
-        popup.set_child(Some(&body));
-
-        let target = Rc::new(Cell::new(None));
-        let dismiss = target.clone();
-        let weak = popup.downgrade();
-        cancel.connect_clicked(move |_| {
-            dismiss.take();
-            if let Some(p) = weak.upgrade() {
-                p.popdown();
-            }
-        });
-        let weak = popup.downgrade();
-        apply.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade() {
-                p.popdown();
-            }
-        });
+        let hint = gtk::Label::new(Some("Drag text to move it.\nDrag corners to resize."));
+        hint.add_css_class("dim-label");
+        write.append(&hint);
+        let panel = gtk::ScrolledWindow::builder()
+            .child(&body)
+            .visible(false)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(false)
+            .min_content_width(268)
+            .build();
+        body.add_css_class("edit-text-popup");
+        panel.add_css_class("text-sidebar");
+        body.set_valign(gtk::Align::Start);
+        inner.workspace.prepend(&panel);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = popup.downgrade();
-        let dismiss = target.clone();
-        let field = input.downgrade();
-        let picker = fonts.downgrade();
+        let weak = Rc::downgrade(inner);
         keys.connect_key_pressed(move |_, key, _, mods| {
-            if let Some(button) = picker.upgrade().filter(|b| b.is_active()) {
-                if key == gdk::Key::Escape {
-                    button.set_active(false);
-                    return glib::Propagation::Stop;
-                }
+            let Some(inner) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
-            }
+            };
+            let Some(e) = inner.text_editor.get().filter(|_| inner.text_open()) else {
+                return glib::Propagation::Proceed;
+            };
             if key == gdk::Key::Escape {
-                dismiss.take();
-            } else if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-                || mods.contains(gdk::ModifierType::SHIFT_MASK)
-                || !field.upgrade().is_some_and(|v| v.has_focus())
+                if e.fonts.is_active() {
+                    e.fonts.set_active(false)
+                } else {
+                    inner.finish_text(false)
+                }
+            } else if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                && !mods.contains(gdk::ModifierType::SHIFT_MASK)
+                && e.input.has_focus()
             {
+                inner.finish_text(true);
+            } else {
                 return glib::Propagation::Proceed;
-            }
-            if let Some(p) = weak.upgrade() {
-                p.popdown();
             }
             glib::Propagation::Stop
         });
-        popup.add_controller(keys);
-        let weak = Rc::downgrade(inner);
-        popup.connect_closed(move |p| {
-            if let Some(inner) = weak.upgrade() {
-                if let Some(editor) = inner.text_editor.get() {
-                    if let Some(target) = editor.target.take() {
-                        editor.commit(&inner, target);
-                    }
-                }
-            }
-            buffer.set_text("");
-            p.unparent();
-        });
+        inner.root.add_controller(keys);
+        let area = inner.area.clone();
+        buffer.connect_changed(move |_| area.queue_draw());
+        let area = inner.area.clone();
+        family.connect_label_notify(move |_| area.queue_draw());
+        for button in [&bold, &italic] {
+            let area = inner.area.clone();
+            button.connect_toggled(move |_| area.queue_draw());
+        }
+        let area = inner.area.clone();
+        px.connect_value_changed(move |_| area.queue_draw());
         Self {
-            popup,
+            panel,
             input,
             fonts,
             family,
             px,
             bold,
             italic,
-            target,
-        }
-    }
-
-    fn commit(&self, inner: &ImageEditorInner, target: Target) {
-        let buffer = self.input.buffer();
-        let (start, end) = buffer.bounds();
-        let text = buffer.text(&start, &end, false).to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        let style = TextStyle {
-            family: self.family.label().to_string(),
-            bold: self.bold.is_active(),
-            italic: self.italic.is_active(),
-        };
-        let op = EditOp::Text {
-            position: target.position,
-            text,
-            color: target.color,
-            style: style.clone(),
-            font_size: self.px.value(),
-        };
-        if let Some(i) = target.index {
-            let changed = inner
-                .document
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|doc| doc.replace_text(i, op));
-            if changed {
-                inner.repaint_objects();
-            }
-        } else {
-            inner.text_style.replace(style);
-            inner.font_size.set_value(self.px.value());
-            inner.push_op(op);
+            target: Cell::new(None),
+            drag: RefCell::default(),
         }
     }
 }

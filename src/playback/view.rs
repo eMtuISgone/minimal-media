@@ -12,7 +12,7 @@ use gtk::glib::SourceId;
 use gtk::prelude::*;
 use gtk::{
     Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
-    FileFilter, Label, MenuButton, Orientation, Popover, PropagationPhase, Scale, Separator,
+    FileFilter, Label, Orientation, PropagationPhase, Scale, Separator, ToggleButton,
 };
 use tracing::{info, warn};
 
@@ -38,8 +38,8 @@ struct PlayerViewInner {
     play_pause_button: Button,
     seek_scale: Scale,
     time_label: Label,
-    tracks_button: MenuButton,
-    tracks_popover: Popover,
+    tracks_button: ToggleButton,
+
     tracks_box: gtk::Box,
     mute_button: Button,
     volume_scale: Scale,
@@ -148,19 +148,21 @@ impl PlayerView {
             .max_content_height(320)
             .child(&tracks_box)
             .build();
-        let tracks_popover = Popover::builder().child(&tracks_scroll).build();
-        tracks_popover.add_css_class("tracks-popup");
-        crate::app::keep_popover_open(&tracks_popover);
-        let tracks_button = MenuButton::builder()
+        tracks_scroll.add_css_class("tracks-popup");
+        let tracks_button = ToggleButton::builder()
             .tooltip_text("Tracks · Audio and subtitles")
-            .direction(gtk::ArrowType::Up)
-            .popover(&tracks_popover)
             .build();
+        crate::app::attach_panel(&tracks_button, true, move |_| {
+            tracks_scroll.clone().upcast()
+        });
         tracks_button.add_css_class("tracks-button");
         tracks_button.update_property(&[gtk::accessible::Property::Label("Tracks")]);
         tracks_button.set_child(Some(&crate::app::icons::Icon::Tracks.widget()));
 
-        let mute_button = control_button("Mute", "Mute or unmute audio (M)");
+        let mute_button = Button::from_icon_name("audio-volume-high-symbolic");
+        mute_button.add_css_class("flat");
+        mute_button.set_tooltip_text(Some("Mute (M)"));
+        mute_button.update_property(&[gtk::accessible::Property::Label("Mute")]);
 
         let volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
         volume_scale.set_width_request(96);
@@ -189,7 +191,7 @@ impl PlayerView {
             seek_scale,
             time_label,
             tracks_button,
-            tracks_popover: tracks_popover.clone(),
+
             tracks_box,
             mute_button,
             volume_scale,
@@ -224,7 +226,7 @@ impl PlayerView {
             let Some(inner) = weak_scroll.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
             };
-            if inner.tracks_popover.is_visible() {
+            if inner.tracks_button.is_active() {
                 return gtk::glib::Propagation::Proceed;
             }
             if dy < 0.0 {
@@ -290,7 +292,10 @@ impl PlayerView {
             });
 
         let weak = Rc::downgrade(&inner);
-        tracks_popover.connect_show(move |_| {
+        inner.tracks_button.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
+            }
             if let Some(inner) = weak.upgrade() {
                 inner.rebuild_tracks_popover();
             }
@@ -339,7 +344,7 @@ impl PlayerView {
     }
 
     pub fn is_popover_open(&self) -> bool {
-        self.inner.tracks_popover.is_visible()
+        self.inner.tracks_button.is_active()
     }
 
     pub fn set_chrome_visible(&self, visible: bool) {
@@ -830,7 +835,7 @@ impl PlayerViewInner {
         let weak_open = Rc::downgrade(self);
         open_sub_button.connect_clicked(move |_| {
             if let Some(inner) = weak_open.upgrade() {
-                inner.tracks_popover.popdown();
+                inner.tracks_button.set_active(false);
                 inner.open_subtitle_dialog();
             }
         });
@@ -893,7 +898,7 @@ impl PlayerViewInner {
                     .unwrap_or_else(|| "subtitle".to_string());
                 self.status
                     .set_text(&format!("Subtitle loaded: {file_name}"));
-                self.tracks_popover.popdown();
+                self.tracks_button.set_active(false);
                 if self.desired_playing.get() {
                     self.start_progress_timer();
                 }
@@ -1118,8 +1123,16 @@ impl PlayerViewInner {
 
     fn set_muted(&self, muted: bool) {
         self.muted.set(muted);
+        let label = if muted { "Unmute" } else { "Mute" };
+        self.mute_button.set_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
         self.mute_button
-            .set_label(if muted { "Unmute" } else { "Mute" });
+            .set_tooltip_text(Some(&format!("{label} (M)")));
+        self.mute_button
+            .update_property(&[gtk::accessible::Property::Label(label)]);
         if muted {
             self.mute_button.add_css_class("is-muted");
         } else {

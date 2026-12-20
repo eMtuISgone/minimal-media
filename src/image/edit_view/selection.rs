@@ -119,7 +119,7 @@ pub(super) fn frames(original: &ImageSurface, ops: &[EditOp]) -> Vec<Matrix> {
     frames
 }
 
-struct Drag {
+pub(super) struct Drag {
     origin: Point,
     handle: Option<usize>,
     base: ObjectState,
@@ -158,6 +158,37 @@ fn nearest_handle(op: &EditOp, bounds: Bounds, pos: Point) -> Option<(usize, f64
 }
 
 impl Drag {
+    pub(super) fn text(
+        op: EditOp,
+        frame: Matrix,
+        point: Point,
+        zoom: f64,
+        cr: &Context,
+    ) -> Option<Self> {
+        let origin = local(frame, point);
+        let base = op.state()?;
+        let bounds = Bounds::of(&op, base, cr);
+        let handle = nearest_handle(&op, bounds, origin)
+            .filter(|(_, d)| *d <= 9. / zoom)
+            .map(|(i, _)| i);
+        if handle.is_none() && !bounds.contains(origin, 5. / zoom) {
+            return None;
+        }
+        Some(Self {
+            origin,
+            base,
+            bounds,
+            handle,
+            preview: op,
+        })
+    }
+
+    pub(super) fn update_text(&mut self, frame: Matrix, point: Point) -> (Point, f64) {
+        self.update(local(frame, point));
+        let next = self.preview.state().unwrap_or(self.base);
+        (next.a, next.size)
+    }
+
     fn update(&mut self, p: Point) {
         let (dx, dy) = (p.x - self.origin.x, p.y - self.origin.y);
         let mut next = self.base;
@@ -253,7 +284,7 @@ impl ImageEditorInner {
         had
     }
 
-    pub(super) fn text_at(&self, point: Point) -> Option<(usize, EditOp)> {
+    pub(super) fn text_at(&self, point: Point) -> Option<(usize, Matrix, EditOp)> {
         let original = self.original_surface.borrow();
         let original = original.as_ref()?;
         let document = self.document.borrow();
@@ -269,7 +300,7 @@ impl ImageEditorInner {
             if matches!(op, EditOp::Text { .. })
                 && Bounds::of(op, op.state()?, &cr).contains(local(matrices[i], point), 0.)
             {
-                return Some((i, op.clone()));
+                return Some((i, matrices[i], op.clone()));
             }
         }
         None
@@ -484,20 +515,24 @@ impl ImageEditorInner {
         Ok(())
     }
 
-    pub(super) fn paint_preview(&self, cr: &Context, w: i32, h: i32) -> bool {
+    pub(super) fn paint_preview(
+        &self,
+        cr: &Context,
+        w: i32,
+        h: i32,
+        draft: Option<(usize, &EditOp)>,
+    ) -> bool {
         let selected = self.selection.borrow();
-        let Some(sel) = selected.as_ref() else {
-            return false;
-        };
-        let Some(drag) = sel.drag.as_ref() else {
+        let Some(preview) = draft.or_else(|| {
+            let sel = selected.as_ref()?;
+            Some((sel.index, &sel.drag.as_ref()?.preview))
+        }) else {
             return false;
         };
         cr.save().ok();
         cr.rectangle(0., 0., w.into(), h.into());
         cr.clip();
-        let ok = self
-            .paint_scene(cr, Some((sel.index, &drag.preview)))
-            .is_ok();
+        let ok = self.paint_scene(cr, Some(preview)).is_ok();
         cr.restore().ok();
         ok
     }
@@ -516,9 +551,13 @@ impl ImageEditorInner {
         else {
             return;
         };
+        Self::outline(cr, zoom, op, sel.frame);
+    }
+
+    pub(super) fn outline(cr: &Context, zoom: f64, op: &EditOp, frame: Matrix) {
         let Some(state) = op.state() else { return };
         cr.save().ok();
-        cr.transform(sel.frame);
+        cr.transform(frame);
         let bounds = Bounds::of(op, state, cr);
         if bounds.a == bounds.b {
             cr.arc(
@@ -560,6 +599,41 @@ mod tests {
             color: EditColor::RED,
             line_width: 2.,
         }
+    }
+
+    #[test]
+    fn live_text_drag_uses_the_original_frame_and_corner_resize_keeps_opposite_corner() {
+        let surface = ImageSurface::create(gtk::cairo::Format::ARgb32, 400, 200).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        let position = Point::new(25., 60.);
+        let op = EditOp::Text {
+            position,
+            text: "Deneme".into(),
+            color: EditColor::RED,
+            font_size: 28.,
+            style: Default::default(),
+        };
+        let bounds = Bounds::of(&op, op.state().unwrap(), &cr);
+        let mut frame = Matrix::identity();
+        frame.translate(-10., -15.);
+        let center = Point::new(
+            (bounds.a.x + bounds.b.x) / 2. - 10.,
+            (bounds.a.y + bounds.b.y) / 2. - 15.,
+        );
+        let mut drag = Drag::text(op.clone(), frame, center, 1., &cr).unwrap();
+        assert_eq!(
+            drag.update_text(frame, Point::new(center.x + 20., center.y + 10.)),
+            (Point::new(45., 70.), 28.)
+        );
+        assert_eq!(drag.update_text(frame, center), (position, 28.));
+        let mut resize = Drag::text(op, Matrix::identity(), bounds.b, 1., &cr).unwrap();
+        let (p, size) = resize.update_text(
+            Matrix::identity(),
+            Point::new(2. * bounds.b.x - bounds.a.x, 2. * bounds.b.y - bounds.a.y),
+        );
+        assert_eq!(size, 56.);
+        assert_eq!(p.x, position.x);
+        assert!((p.y - bounds.a.y - 2. * (position.y - bounds.a.y)).abs() < 1e-6);
     }
 
     #[test]

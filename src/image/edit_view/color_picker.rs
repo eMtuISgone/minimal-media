@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
-use gtk::{DrawingArea, Entry, GestureDrag, MenuButton, Orientation, Popover};
+use gtk::{DrawingArea, Entry, GestureDrag, Orientation, ToggleButton};
 
 use crate::image::edit_model::EditColor;
 
@@ -19,8 +19,8 @@ const HUE_PAD_X: f64 = 4.0;
 type ColorSelectedCallback = Box<dyn Fn(EditColor)>;
 
 struct ColorPickerInner {
-    trigger: MenuButton,
-    popover: Popover,
+    trigger: ToggleButton,
+
     trigger_swatch: DrawingArea,
     sv_area: DrawingArea,
     hue_area: DrawingArea,
@@ -79,20 +79,17 @@ impl ColorPicker {
         container.append(&hue_area);
         container.append(&hex_entry);
 
-        let popover = Popover::builder().child(&container).build();
-        crate::app::keep_popover_open(&popover);
-        popover.add_css_class("edit-color-popup");
-        let trigger = MenuButton::builder()
+        container.add_css_class("edit-color-popup");
+        let trigger = ToggleButton::builder()
             .tooltip_text("Color · Swatches, spectrum and HEX")
-            .popover(&popover)
-            .direction(gtk::ArrowType::Down)
             .build();
+        crate::app::attach_panel(&trigger, false, move |_| container.clone().upcast());
         trigger.add_css_class("edit-color-trigger");
         trigger.set_child(Some(&trigger_swatch));
 
         let inner = Rc::new(ColorPickerInner {
             trigger,
-            popover,
+
             trigger_swatch,
             sv_area,
             hue_area,
@@ -112,20 +109,24 @@ impl ColorPicker {
         Self { inner }
     }
 
-    pub(super) fn widget(&self) -> &MenuButton {
+    pub(super) fn widget(&self) -> &ToggleButton {
         &self.inner.trigger
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.inner.popover.is_visible()
+        self.inner.trigger.is_active()
     }
 
     pub(super) fn close(&self) {
-        self.inner.popover.popdown();
+        self.inner.trigger.set_active(false);
     }
 
     pub(super) fn on_closed(&self, callback: impl Fn() + 'static) {
-        self.inner.popover.connect_closed(move |_| callback());
+        self.inner.trigger.connect_toggled(move |t| {
+            if !t.is_active() {
+                callback()
+            }
+        });
     }
 
     pub(super) fn set_on_changed(&self, callback: impl Fn(EditColor) + 'static) {

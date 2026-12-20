@@ -21,6 +21,7 @@ use crate::image::viewer::copy_surface_to_clipboard;
 
 impl ImageEditorInner {
     pub(super) fn copy_to_clipboard(&self) {
+        self.finish_text(true);
         let result = {
             let mut surface_ref = self.rendered_surface.borrow_mut();
             match surface_ref.as_mut() {
@@ -42,6 +43,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn open_save_dialog(self: &Rc<Self>) {
+        self.finish_text(true);
         if self.saving.get() {
             return;
         }
@@ -216,6 +218,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn request_close(self: &Rc<Self>) {
+        self.finish_text(true);
         if self.saving.get() {
             self.status_label
                 .set_text("Please wait for the save to finish.");

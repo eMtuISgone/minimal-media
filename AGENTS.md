@@ -105,16 +105,16 @@ src/image/edit_render/eraser.rs        Restore original pixels through round or 
 src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
 src/image/edit_view/mod.rs            ImageEditor widget, top bar, tool options, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
-src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker popover
+src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker panel
 src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
 src/image/edit_view/insert.rs         Asynchronous image insertion with a bounded shared Cairo surface
-src/image/edit_view/text.rs           Lazy canvas text popover with font family, size, bold and italic
-src/image/edit_view/size_control.rs   Contextual size popovers, slider, numeric input and presets
+src/image/edit_view/text.rs           Lazy text sidebar and live preview with font family, size, bold and italic
+src/image/edit_view/size_control.rs   Contextual size panels, slider, numeric input and presets
 src/image/edit_view/widgets.rs        Toggle helpers and Cairo vector icons
 src/playback/mod.rs                   playback module exports (`PlayerView`, crate-internal `initialize_gstreamer`)
 src/playback/session.rs               PlaybackSession: playbin pipeline, flags, bus watch, seek/segment, audio & subtitle tracks
-src/playback/view.rs                  PlayerView: stack, video picture, audio card, scrub-pause seek bar, scroll/cubic volume (70% default), tracks popover
+src/playback/view.rs                  PlayerView: stack, video picture, audio card, scrub-pause seek bar, scroll/cubic volume (70% default), tracks panel
 src/trim/mod.rs                       trim module exports (`TrimPanel`, range model, waveform, audio & video export)
 src/trim/model.rs                     TrimRange, TrimMode, output/temp path helpers, extension guard, atomic commit
 src/trim/waveform.rs                  Streaming GStreamer appsink waveform extractor with bounded PeakReducer
@@ -179,7 +179,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     intentionally omitted for a lean UI.
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line
     support. Use the same font settings in rendering and hit testing. Text
-    clicks and idle double-clicks reopen annotations. Reuse the text popup
+    clicks and idle double-clicks reopen annotations. Reuse the text sidebar
     and record one undo step per accepted change.
   - Filter fonts on each keystroke. Enter in the search field chooses the
     first result and returns focus to the current draft.
@@ -191,13 +191,13 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     on the right. Keep Crop and drawing toggles independent. Clicking the
     active tool again returns to pan. Use one optional row for brush styles,
     size, quick colors or eraser settings. Keep the HSV and HEX picker and
-    presets accessible for recoloring while idle. Build size popovers lazily.
+    presets accessible for recoloring while idle. Build size panels lazily.
   - With no tool selected, left-drag moves a session annotation or pans on
     empty space. Left-drag on a visible handle resizes the selection.
     Right-drag resizes from the nearest corner or arrow endpoint.
     Keep selection handles out of exported pixels. Store one inverse per drag
     and reuse the rendered surface for object changes. Esc clears selection first.
-  - Arrow returns to idle with the new arrow selected. Use the same arrowhead
+  - Arrow stays active for repeated strokes. Use the same arrowhead
     geometry for painting and hit testing. The insert icon has no dropdown.
   - Preserve round, highlighter and dashed pen styles during object edits.
     Group Blur and Pixelate under Freehand. Show a zoom-aware diameter ring.
@@ -230,7 +230,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`); `text` is enabled only when a sidecar
   subtitle is auto-loaded or the user selects a subtitle track.
 - Subtitles: sidecar auto-discovery (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`,
-  `.smi`), embedded/external selection via `Tracks` popover, and non-blocking
+  `.smi`), embedded/external selection via the `Tracks` panel, and non-blocking
   external subtitle restore on `MessageView::AsyncDone`.
 - Seeking uses `FLUSH | ACCURATE`. The seek bar uses `EventControllerLegacy`
   in Capture phase for scrub-pause. Volume uses a cubic curve (`v³`), defaults

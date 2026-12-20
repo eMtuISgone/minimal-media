@@ -81,13 +81,9 @@ impl ImageEditorInner {
         click.connect_released(move |_gesture, n_press, x, y| {
             if let Some(inner) = weak.upgrade() {
                 if n_press == 2 && inner.is_idle() {
-                    inner.open_text(x, y, false);
-                } else {
-                    match inner.draw_tool.get() {
-                        Some(DrawTool::Text) => inner.open_text(x, y, true),
-                        Some(DrawTool::Eyedropper) => inner.pick_color_at_widget(x, y),
-                        _ => {}
-                    }
+                    inner.edit_text_at(x, y);
+                } else if inner.draw_tool.get() == Some(DrawTool::Eyedropper) {
+                    inner.pick_color_at_widget(x, y);
                 }
             }
         });
@@ -199,11 +195,17 @@ impl ImageEditorInner {
         )
     }
 
-    fn begin_drag(&self, start_x: f64, start_y: f64, resize: bool) {
+    fn begin_drag(self: &Rc<Self>, start_x: f64, start_y: f64, resize: bool) {
         if resize && !self.is_idle() {
             return;
         }
         self.drag_origin_widget.set(Some((start_x, start_y)));
+        if self.draw_tool.get() == Some(DrawTool::Text) {
+            if let Some((pt, zoom)) = self.canvas_position(start_x, start_y) {
+                self.begin_text_drag(pt, zoom);
+            }
+            return;
+        }
         if self.is_idle() {
             if let Some((pt, zoom)) = self.canvas_position(start_x, start_y) {
                 self.begin_selection(pt, zoom, resize);
@@ -265,6 +267,10 @@ impl ImageEditorInner {
         let cur_x = sx + offset_x;
         let cur_y = sy + offset_y;
 
+        if self.draw_tool.get() == Some(DrawTool::Text) {
+            self.move_text(cur_x, cur_y);
+            return;
+        }
         let pan = self.view.borrow().drag_start_pan;
         if let Some((px, py)) = pan {
             let mut view = self.view.borrow_mut();
@@ -314,6 +320,12 @@ impl ImageEditorInner {
 
     fn end_drag(&self, offset_x: f64, offset_y: f64) {
         let origin = self.drag_origin_widget.take();
+        if self.draw_tool.get() == Some(DrawTool::Text) {
+            if let Some((x, y)) = origin {
+                self.move_text(x + offset_x, y + offset_y);
+            }
+            return;
+        }
         if origin.is_none() {
             return;
         }
@@ -418,16 +430,12 @@ impl ImageEditorInner {
             }
             LiveDraft::Arrow { start, end } => {
                 if (end.x - start.x).hypot(end.y - start.y) >= 3.0 {
-                    self.set_draw_tool_selection(None);
                     self.push_op(EditOp::Arrow {
                         start,
                         end,
                         color,
                         line_width,
                     });
-                    if let Some(doc) = self.document.borrow().as_ref() {
-                        self.select_new_object(doc.ops().len() - 1);
-                    }
                 } else {
                     self.area.queue_draw();
                 }
@@ -531,7 +539,11 @@ impl ImageEditorInner {
         cr.scale(zoom, zoom);
         cr.translate(-f64::from(sw) / 2.0, -f64::from(sh) / 2.0);
 
-        if !self.paint_preview(cr, sw, sh) && cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
+        let draft = self.text_preview();
+        let replacement = draft.as_ref().and_then(|(i, _, op)| Some(((*i)?, op)));
+        if !self.paint_preview(cr, sw, sh, replacement)
+            && cr.set_source_surface(surface, 0.0, 0.0).is_ok()
+        {
             let filter = if view.drag_start_pan.is_some() {
                 Filter::Bilinear
             } else {
@@ -541,6 +553,16 @@ impl ImageEditorInner {
             let _ = cr.paint();
         }
 
+        if let Some((index, frame, op)) = draft {
+            cr.save().ok();
+            cr.rectangle(0., 0., sw.into(), sh.into());
+            cr.clip();
+            if index.is_none() {
+                let _ = crate::image::edit_render::draw_annotation(cr, &op);
+            }
+            Self::outline(cr, zoom, &op, frame);
+            cr.restore().ok();
+        }
         // Draw live annotation draft or pending crop overlay in canvas coordinates.
         let color = self.color.get();
         let line_width = self.stroke_width.value();

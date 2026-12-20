@@ -145,6 +145,7 @@ impl ImageEditorInner {
     }
 
     fn insert_image(&self, surface: ImageSurface) {
+        self.finish_text(true);
         let Some(((w, h), index)) = self
             .document
             .borrow()

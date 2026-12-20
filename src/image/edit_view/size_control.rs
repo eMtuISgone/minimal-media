@@ -1,12 +1,11 @@
 //! One adjustment per size. The slider and presets are built on first use.
 use gtk::prelude::*;
-use gtk::{Adjustment, Button, Entry, Label, MenuButton, Orientation, Popover, Scale};
+use gtk::{Adjustment, Button, Entry, Label, Orientation, Scale, ToggleButton};
 
 #[derive(Clone, Copy)]
 pub(super) enum SizeKind {
     Stroke,
     Pen,
-    Font,
     Eraser,
     Opacity,
     BrushWidth,
@@ -22,13 +21,12 @@ impl SizeKind {
             Self::BrushWidth => ("Brush width", 1, 512, 96, [16, 48, 96, 192, 384]),
             Self::Strength => ("Effect strength", 1, 100, 50, [10, 25, 50, 75, 100]),
             Self::Opacity => ("Eraser opacity", 1, 100, 100, [10, 25, 50, 75, 100]),
-            Self::Font => ("Font size", 10, 160, 28, [12, 20, 28, 48, 96]),
         }
     }
 }
 
 pub(super) struct SizeControl {
-    pub button: MenuButton,
+    pub button: ToggleButton,
     adjustment: Adjustment,
 }
 
@@ -41,8 +39,7 @@ impl SizeControl {
             "px"
         };
         let adjustment = Adjustment::new(initial.into(), min.into(), max.into(), 1.0, 5.0, 0.0);
-        let button = MenuButton::builder()
-            .direction(gtk::ArrowType::Down)
+        let button = ToggleButton::builder()
             .tooltip_text(format!(
                 "{title} · Click to adjust or scroll for 1 {unit} steps"
             ))
@@ -82,11 +79,6 @@ impl SizeControl {
                 });
                 face.append(&icon);
             }
-            SizeKind::Font => {
-                let icon = Label::new(Some("Aa"));
-                icon.add_css_class("size-icon");
-                face.append(&icon);
-            }
         }
         // Build the visible label separately from the popup's editable value.
         let display = Label::new(Some(&format!("{initial} {unit}")));
@@ -96,10 +88,8 @@ impl SizeControl {
         button.set_child(Some(&face));
 
         let size = adjustment.clone();
-        button.set_create_popup_func(move |trigger| {
-            if trigger.popover().is_none() {
-                trigger.set_popover(Some(&build_popup(title, &size, presets, unit)));
-            }
+        crate::app::attach_panel(&button, false, move |trigger| {
+            build_popup(trigger, title, &size, presets, unit).upcast()
         });
         install_scroll(&button, &adjustment);
         Self { button, adjustment }
@@ -109,17 +99,13 @@ impl SizeControl {
         self.adjustment.value()
     }
 
-    pub fn set_value(&self, value: f64) {
-        self.adjustment.set_value(value);
-    }
-
     pub fn is_open(&self) -> bool {
-        self.button.popover().is_some_and(|p| p.is_visible())
+        self.button.is_active()
     }
 
     pub fn show(&self, visible: bool) {
         if !visible && self.is_open() {
-            self.button.popdown();
+            self.button.set_active(false);
         }
         self.button.set_visible(visible);
     }
@@ -147,7 +133,13 @@ fn commit(entry: &Entry, size: &Adjustment) {
     entry.set_text(&size.value().to_string());
 }
 
-fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) -> Popover {
+fn build_popup(
+    trigger: &ToggleButton,
+    title: &str,
+    size: &Adjustment,
+    presets: [i32; 5],
+    unit: &str,
+) -> gtk::Box {
     let body = gtk::Box::new(Orientation::Vertical, 10);
     let top = gtk::Box::new(Orientation::Horizontal, 6);
     let heading = Label::new(Some(title));
@@ -198,20 +190,7 @@ fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) ->
         choices.append(&preset);
     }
     body.append(&choices);
-    let popup = Popover::builder().child(&body).build();
-    crate::app::keep_popover_open(&popup);
-    let esc = gtk::EventControllerKey::new();
-    let weak_esc = popup.downgrade();
-    esc.connect_key_pressed(move |_, keyval, _, _| {
-        if keyval == gtk::gdk::Key::Escape {
-            if let Some(popup) = weak_esc.upgrade() {
-                popup.popdown();
-            }
-            return gtk::glib::Propagation::Stop;
-        }
-        gtk::glib::Propagation::Proceed
-    });
-    popup.add_controller(esc);
+    let popup = body;
     popup.add_css_class("edit-size-popup");
     let weak = entry.downgrade();
     size.connect_value_changed(move |adj| {
@@ -220,15 +199,15 @@ fn build_popup(title: &str, size: &Adjustment, presets: [i32; 5], unit: &str) ->
         }
     });
     let adjustment = size.clone();
-    let weak = popup.downgrade();
+    let weak = trigger.downgrade();
     entry.connect_activate(move |input| {
         commit(input, &adjustment);
         if let Some(popup) = weak.upgrade() {
-            popup.popdown();
+            popup.set_active(false);
         }
     });
     let adjustment = size.clone();
-    popup.connect_closed(move |_| commit(&entry, &adjustment));
+    popup.connect_unmap(move |_| commit(&entry, &adjustment));
     let weak = slider.downgrade();
     popup.connect_map(move |_| {
         if let Some(slider) = weak.upgrade() {

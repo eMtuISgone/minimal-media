@@ -47,72 +47,122 @@ const KEYBOARD_SEEK_SECONDS: f64 = 10.0;
 #[cfg(feature = "playback")]
 const KEYBOARD_VOLUME_STEP: f64 = 0.05;
 
-/// Avoid a popup grab so compositor shortcuts such as slurp do not close it.
-/// Only presses on our own main surface count as outside clicks.
+/// Keep controls on the main surface. Wayland can dismiss even a non-grabbing
+/// popup when focus follows the pointer into a neighbouring window.
 #[cfg(any(feature = "image-edit", feature = "playback"))]
-pub(crate) fn keep_popover_open(popup: &gtk::Popover) {
-    popup.set_autohide(false);
-    use gtk::glib::Propagation::{Proceed, Stop};
-    let events = gtk::EventControllerLegacy::new();
-    events.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = popup.downgrade();
-    events.connect_event(move |controller, event| {
-        let Some(popup) = weak.upgrade() else {
-            return Proceed;
+pub(crate) fn attach_panel(
+    trigger: &gtk::ToggleButton,
+    above: bool,
+    build: impl Fn(&gtk::ToggleButton) -> gtk::Widget + 'static,
+) {
+    let panel = std::cell::OnceCell::new();
+    let position = RefCell::new(None);
+    trigger.connect_unmap(|button| button.set_active(false));
+    trigger.connect_toggled(move |button| {
+        let Some(layer) = button
+            .ancestor(gtk::Overlay::static_type())
+            .and_downcast::<gtk::Overlay>()
+        else {
+            return;
         };
-        match event.event_type() {
-            gdk::EventType::KeyPress
-                if event
-                    .downcast_ref::<gdk::KeyEvent>()
-                    .is_some_and(|key| key.keyval() == gdk::Key::Escape) =>
-            {
-                // The text editor handles Escape itself to discard a draft.
-                if popup.ancestor(gtk::MenuButton::static_type()).is_some() {
-                    popup.popdown();
+        let panel = panel.get_or_init(|| {
+            let panel = build(button);
+            let events = gtk::EventControllerLegacy::new();
+            events.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = button.downgrade();
+            let body = panel.downgrade();
+            events.connect_event(move |controller, event| {
+                use gtk::glib::Propagation::{Proceed, Stop};
+                let (Some(button), Some(body), Some(window)) =
+                    (weak.upgrade(), body.upgrade(), controller.widget())
+                else {
+                    return Proceed;
+                };
+                if event.downcast_ref::<gdk::KeyEvent>().is_some_and(|key| {
+                    key.event_type() == gdk::EventType::KeyPress && key.keyval() == gdk::Key::Escape
+                }) {
+                    button.set_active(false);
+                    button.grab_focus();
                     return Stop;
                 }
-                return Proceed;
+                if !matches!(
+                    event.event_type(),
+                    gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
+                ) {
+                    return Proceed;
+                }
+                let Some((x, y)) = event.position() else {
+                    return Proceed;
+                };
+                let Some(hit) = window.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                    return Proceed;
+                };
+                if hit == body
+                    || hit.is_ancestor(&body)
+                    || hit == button
+                    || hit.is_ancestor(&button)
+                {
+                    return Proceed;
+                }
+                button.set_active(false);
+                // Don't start a stroke or resume playback while dismissing the panel.
+                if hit.is::<Button>() || hit.ancestor(Button::static_type()).is_some() {
+                    Proceed
+                } else {
+                    Stop
+                }
+            });
+            let outside = events.clone();
+            panel.connect_map(move |p| {
+                if let Some(window) = p.root().and_downcast::<gtk::Window>() {
+                    window.add_controller(outside.clone());
+                }
+            });
+            panel.connect_unmap(move |_| {
+                if let Some(window) = events.widget() {
+                    window.remove_controller(&events);
+                }
+            });
+            panel
+        });
+        if !button.is_active() {
+            if let Some(id) = position.take() {
+                layer.disconnect(id);
+                layer.remove_overlay(panel);
             }
-            gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {}
-            _ => return Proceed,
+            return;
         }
-        let Some(window) = controller.widget().and_downcast::<gtk::Window>() else {
-            return Proceed;
-        };
-        if event.surface() != window.surface() {
-            return Proceed;
-        }
-        let Some((x, y)) = event.position() else {
-            return Proceed;
-        };
-        let picked = window.pick(x, y, gtk::PickFlags::DEFAULT);
-        if let Some(trigger) = popup.ancestor(gtk::MenuButton::static_type()) {
-            if picked
-                .as_ref()
-                .is_some_and(|w| *w == trigger || w.is_ancestor(&trigger))
-            {
-                return Proceed;
-            }
-        }
-        // Consume a canvas press before it can start a stroke or resume playback.
-        // Keep other toolbar actions available in one click.
-        popup.popdown();
-        if picked.is_some_and(|w| w.is::<Button>() || w.ancestor(Button::static_type()).is_some()) {
-            Proceed
-        } else {
-            Stop
-        }
-    });
-    let outside = events.clone();
-    popup.connect_map(move |p| {
-        if let Some(window) = p.root().and_downcast::<gtk::Window>() {
-            window.add_controller(outside.clone());
-        }
-    });
-    popup.connect_unmap(move |_| {
-        if let Some(window) = events.widget() {
-            window.remove_controller(&events);
-        }
+        let anchor = button.downgrade();
+        let body = panel.downgrade();
+        position.replace(Some(layer.connect_get_child_position(
+            move |layer, child| {
+                if *child != body.upgrade()? {
+                    return None;
+                }
+                let rect = anchor.upgrade()?.compute_bounds(layer)?;
+                let width = child
+                    .measure(gtk::Orientation::Horizontal, -1)
+                    .1
+                    .min(layer.width());
+                let height = child
+                    .measure(gtk::Orientation::Vertical, width)
+                    .1
+                    .min(layer.height());
+                let x = (rect.x() + (rect.width() - width as f32) / 2.).round() as i32;
+                let y = if above {
+                    rect.y() as i32 - height - 6
+                } else {
+                    (rect.y() + rect.height()) as i32 + 6
+                };
+                Some(gdk::Rectangle::new(
+                    x.clamp(0, layer.width() - width),
+                    y.clamp(0, layer.height() - height),
+                    width,
+                    height,
+                ))
+            },
+        )));
+        layer.add_overlay(panel);
     });
 }
 
@@ -900,8 +950,8 @@ impl AppController {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| WINDOW_TITLE.to_string());
             Some((
-                format!("{name}  ({index}/{total})"),
-                format!("{name} ({index}/{total}) — {WINDOW_TITLE}"),
+                format!("{name}  [{index} ~ {total}]"),
+                format!("{name} [{index} ~ {total}] — {WINDOW_TITLE}"),
             ))
         });
 

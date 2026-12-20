@@ -2,7 +2,7 @@
 //!
 //! The header exposes every tool directly. No active tool means pan or select.
 //! Tool-specific controls appear below it. Crop confirmation and dimensions
-//! stay over the canvas, and the text editor opens at the clicked position.
+//! stay over the canvas, and the text editor sits alongside it.
 
 mod brushes;
 mod canvas;
@@ -123,7 +123,7 @@ pub(super) struct ImageEditorInner {
     eraser_shapes: gtk::Box,
     square_tip: ToggleButton,
     stroke_width: SizeControl,
-    font_size: SizeControl,
+    workspace: gtk::Box,
     draw_tool_buttons: Vec<(ToggleButton, DrawTool)>,
     syncing_draw_tools: Cell<bool>,
     color_buttons: Vec<(Button, EditColor)>,
@@ -254,7 +254,7 @@ impl ImageEditor {
             DrawTool::Arrow,
             "Draw an arrow, then drag it or its endpoints",
         );
-        let text_btn = icon_tool_toggle(DrawTool::Text, "Text · Click to type or edit text");
+        let text_btn = icon_tool_toggle(DrawTool::Text, "Text · Type and drag to position");
         let eyedropper_btn = icon_tool_toggle(
             DrawTool::Eyedropper,
             "Eyedropper: click canvas to sample color",
@@ -337,7 +337,6 @@ impl ImageEditor {
         }
         let brushes = brushes::Brushes::new();
         let stroke_width = SizeControl::new(SizeKind::Stroke);
-        let font_size = SizeControl::new(SizeKind::Font);
 
         let controls = gtk::Box::new(Orientation::Horizontal, 6);
         controls.add_css_class("edit-options");
@@ -353,7 +352,6 @@ impl ImageEditor {
         controls.append(&eraser_opacity.button);
         controls.append(&brushes.pen_width.button);
         controls.append(&stroke_width.button);
-        controls.append(&font_size.button);
 
         controls.append(&quick_colors);
 
@@ -363,8 +361,11 @@ impl ImageEditor {
             .vscrollbar_policy(gtk::PolicyType::Never)
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .build();
-        area.connect_resize(move |_, width, _| {
-            if width < 820 {
+        area.connect_resize(move |area, width, _| {
+            let available = area
+                .ancestor(gtk::Window::static_type())
+                .map_or(width, |w| w.width());
+            if available < 820 {
                 top_bar.add_css_class("compact");
             } else {
                 top_bar.remove_css_class("compact");
@@ -372,7 +373,9 @@ impl ImageEditor {
         });
         root.append(&header);
         root.append(&controls);
-        root.append(&canvas_overlay);
+        let workspace = gtk::Box::new(Orientation::Horizontal, 0);
+        workspace.append(&canvas_overlay);
+        root.append(&workspace);
 
         let inner = Rc::new(ImageEditorInner {
             root,
@@ -402,7 +405,7 @@ impl ImageEditor {
             eraser_shapes,
             square_tip,
             stroke_width,
-            font_size,
+            workspace,
             draw_tool_buttons,
             syncing_draw_tools: Cell::new(false),
             color_buttons,
@@ -486,11 +489,13 @@ impl ImageEditor {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.inner
-            .document
-            .borrow()
-            .as_ref()
-            .is_some_and(EditDocument::is_dirty)
+        self.inner.text_preview().is_some()
+            || self
+                .inner
+                .document
+                .borrow()
+                .as_ref()
+                .is_some_and(EditDocument::is_dirty)
     }
 
     pub fn is_popover_open(&self) -> bool {
@@ -503,7 +508,6 @@ impl ImageEditor {
             || self.inner.eraser_width.is_open()
             || self.inner.eraser_opacity.is_open()
             || self.inner.stroke_width.is_open()
-            || self.inner.font_size.is_open()
     }
 
     pub(crate) fn paste_image(&self) {
@@ -600,6 +604,7 @@ impl ImageEditorInner {
         let weak = Rc::downgrade(self);
         rotate_btn.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
+                inner.finish_text(true);
                 inner.push_op(EditOp::Rotate90Cw);
             }
         });
@@ -764,9 +769,12 @@ impl ImageEditorInner {
         self.crop_pill.set_visible(false);
     }
 
-    fn on_draw_tool_toggled(&self, tool: DrawTool, active: bool) {
+    fn on_draw_tool_toggled(self: &Rc<Self>, tool: DrawTool, active: bool) {
         if self.syncing_draw_tools.get() {
             return;
+        }
+        if self.text_open() && tool != DrawTool::Eyedropper {
+            self.finish_text(true);
         }
         if matches!(
             self.draw_tool.get(),
@@ -782,6 +790,9 @@ impl ImageEditorInner {
                 self.status_label.set_text("Click image to pick color");
             }
             self.set_draw_tool_selection(Some(tool));
+            if tool == DrawTool::Text {
+                self.start_text(None);
+            }
         } else if self.draw_tool.get() == Some(tool) {
             self.set_draw_tool_selection(None);
         }
@@ -792,12 +803,14 @@ impl ImageEditorInner {
 
     pub(super) fn set_active_color(&self, color: EditColor) {
         self.color.set(color);
+        self.area.queue_draw();
         self.sync_swatch_highlight(color);
         self.color_picker.set_color(color);
     }
 
     fn apply_color_from_picker(&self, color: EditColor) {
         self.color.set(color);
+        self.area.queue_draw();
         self.sync_swatch_highlight(color);
     }
 
@@ -856,6 +869,7 @@ impl ImageEditorInner {
     }
 
     fn undo(&self) {
+        self.finish_text(true);
         self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
@@ -884,6 +898,7 @@ impl ImageEditorInner {
     }
 
     fn redo(&self) {
+        self.finish_text(true);
         self.clear_selection();
         self.pending_crop.set(None);
         *self.draft.borrow_mut() = None;
@@ -907,6 +922,7 @@ impl ImageEditorInner {
     }
 
     fn reset(&self) {
+        self.finish_text(true);
         self.cancel_insert();
         self.clear_selection();
         self.pending_crop.set(None);
@@ -986,7 +1002,7 @@ impl ImageEditorInner {
         self.color_picker
             .widget()
             .set_sensitive(!erasing && !effects && tool != Some(DrawTool::Crop));
-        self.font_size.show(tool == Some(DrawTool::Text));
+
         self.stroke_width.show(matches!(
             tool,
             Some(DrawTool::Rect | DrawTool::Ellipse | DrawTool::Arrow)
