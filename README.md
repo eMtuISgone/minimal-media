@@ -1,82 +1,96 @@
 <div align="center">
-  <img src="data/icons/app.minimalmedia.viewer.svg" alt="Minimal Media Icon" width="96" height="96" />
-  <h1>Minimal Media (<code>mm</code>)</h1>
-  <p>A fast, lightweight GTK4 &amp; GStreamer media viewer, image annotator, and lossless audio/video trimmer for Linux with experimental Windows support.</p>
+  <img src="data/icons/app.minimalmedia.viewer.svg" alt="" width="80" height="80">
+  <h1>Minimal Media</h1>
+  <p>Browse a folder, annotate images and trim audio or video in one lightweight desktop app.</p>
+  <p>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.0.0/MinimalMedia-v1.0.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
+    &nbsp;
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.0.0/MinimalMedia-v1.0.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
+  </p>
+  <p>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.0.0">v1.0.0</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.0.0/minimal-media-v1.0.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/latest">Latest release</a>
+  </p>
 </div>
 
 ## Screenshots
 
-| Video Playback & Trim Timeline | Audio Playback & Waveform Trim |
+| Image editor | Video trimming |
 | :---: | :---: |
-| ![Video Playback & Trim Timeline](data/screenshots/ss4.png) | ![Audio Playback & Waveform Trim](data/screenshots/ss2.png) |
-
-| Image Annotation & Crop Editor | Clean Launch Screen |
-| :---: | :---: |
-| ![Image Annotation & Crop Editor](data/screenshots/ss3.png) | ![Clean Launch Screen](data/screenshots/ss1.png) |
-
----
-
-## Features
-
-- **Unified Media Library:** Opens single files, directories, or drag-and-drop media in one naturally sorted, looping folder collection. Opening a file scans its folder in the background.
-- **Fast Image Viewer & Annotator (`image-edit`):**
-  - The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
-  - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
-  - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still load the full image.
-  - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
-  - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
-  - The check mark closes the editor. The disk saves a copy or asks before overwriting. Color, size and Tracks open inside the window and stay open when focus moves to another window or a screenshot tool. Press Esc or click outside the panel within the window to dismiss it.
-  - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
-  - Select any tool directly in the top bar. Click the active tool again to pan. Select a pen or shape for stroke width (1–48 px, initially 10 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
-  - Select **Crop**, drag a rectangle and choose **Apply Crop** or **Cancel**. Both return to panning.
-  - Choose **Text** and click the image to place an empty frame, or type immediately for centered text. Click another spot to accept the current text and start the next one. Empty frames are never saved. Drag it to move, drag a corner to resize, or set the size directly (10–160 px). Adjust the color in the toolbar. Click the font name to search and press Enter to choose the first result. Use Shift+Enter for a new line. Enter and Apply accept the current text and keep the tool open. Switching tools or saving also accepts nonempty text. Each accepted change is one undo step. Esc or Cancel discards the draft. Click existing text in Text mode or double-click it in pan mode to edit it.
-  - **Freehand** offers a round pen, a highlighter (40% opacity) and a dashed pen. All three create editable strokes and start at 10 px. A circular outline follows the pointer and shows the brush diameter at the current zoom. Shapes keep a separate width.
-  - Select **Blur** or **Pixelate** under **Freehand**. Choose a width (1–512 px) and strength (1–100%), then click or drag. Higher strengths soften a wider area or create larger blocks. Each mode remembers its strength during the session. Each stroke stays in place and can be undone. Blur and pixelation can leave sensitive details recognizable.
-  - **Eraser** restores the original image under earlier annotations and inserted images. Choose a round or square tip, width (1–512 px, initially 96 px) and opacity (1–100%). Drag or click to erase. Each stroke is one undo step. Erased regions stay in place if you move an earlier object.
-  - Arrow stays active for consecutive arrows. Toggle it off to move an arrow by its body or resize it by either endpoint. Both wings of the arrowhead are selectable. Saved images are flattened.
-  - Use the **Insert image** icon in the toolbar to add a local image or press **Ctrl+V** in the editor to paste a clipboard image. Drag its body to move it. Drag a corner with the left button or right-drag the image to resize it proportionally. Transparency is preserved. Each inserted image is stored at up to 2048 pixels on its longest edge. Pasting may temporarily need the full clipboard image. Enlarging it beyond this can soften details. The base image keeps its resolution.
-  - With no tool active, left-click a drawing or text to select it. Left-drag its body to move it, a visible handle to resize it, or empty space to pan. Right-drag an object to resize it from the nearest corner or arrow endpoint. Use the color circle in the toolbar to recolor the selection. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
-  - Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
-- **Audio & Video Playback (`playback`):**
-  - Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.
-  - Rapid navigation skips speculative image loads and briefly defers playback so skipped clips do not each start a decoder.
-  - The speaker icon toggles mute. The header displays the current media position and folder total as `[index ~ total]`. The interface uses the first available family in this order — Fira Sans, Noto Sans, Cantarell, system sans-serif.
-  - Open **Tracks** with the mixer icon beside the time display to change audio or subtitles.
-  - Multi-track audio switching, volume/mute control, fullscreen mode, and `0%` idle CPU usage when stopped or exited.
-- **Lossless & Accurate Media Trimming (`trim`):**
-  - Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.
-  - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click inside another kept range on the timeline to select it. **−** removes the active range. **Reset** restores the whole file.
-  - **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
-  - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
-  - **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
-  - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
-- **Native Desktop Integration:**
-  - Ships with a `256x256` scalable SVG icon, Wayland `app_id` (`app.minimalmedia.viewer`), `.desktop` entry, and one-command default MIME registration.
-
----
+| [![Editing a text label and arrow on a landscape](data/screenshots/ss3.png)](data/screenshots/ss3.png) | [![Selecting a video segment with Accurate Cut](data/screenshots/ss4.png)](data/screenshots/ss4.png) |
+| **Media information** | **Audio trimming** |
+| [![Viewing image dimensions and file details](data/screenshots/ss1.png)](data/screenshots/ss1.png) | [![Keeping two ranges on an audio waveform](data/screenshots/ss2.png)](data/screenshots/ss2.png) |
 
 ## Downloads
 
-Get the [latest release](https://github.com/eMtuISgone/minimal-media/releases/latest).
-Verify downloads with the SHA-256 hashes in `SHA256SUMS.txt`.
+| Package | Getting started |
+| --- | --- |
+| **Windows ZIP** (experimental) | Extract the entire archive and open **Minimal Media.exe**. Keep all subfolders together. The portable build is unsigned. Use a local NTFS folder for exports. |
+| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.0.0-x86_64.AppImage` in the download folder, then open the file. |
+| **Linux tar.gz** | Extract the archive and run `./target/release/mm`. This smaller package uses system fonts, GTK4 and [GStreamer plugins](#linux-prerequisites). |
 
-- **Linux x86-64 AppImage** includes Fira Sans. Run `chmod +x MinimalMedia-*.AppImage`
-  on the downloaded file and open it.
-- **Linux x86-64 tar.gz** uses system fonts, GTK4 and GStreamer (see the
-  prerequisites below). Extract it and run `./target/release/mm` from its folder.
-- **Windows x64 ZIP** includes the runtime and Fira Sans.
+The ZIP and AppImage include Fira Sans. Drop a file or folder onto the window to begin.
 
-## Windows x86-64 (experimental)
+## Features
 
-### Portable build
+Open a file to browse its folder in natural order. Minimal Media scans the folder in the background and loops back to the first item after the last.
 
-Extract the **Windows x64 ZIP** in full and open **Minimal Media.exe**
-from the extracted folder. You can also drop a file onto the launcher.
-Keep all subfolders together. GTK, GStreamer, image loaders and Fira Sans
-are included. The fonts load privately for this app. Use a local NTFS
-folder for exports. The unsigned build is checked on a separate Windows runner.
+<details>
+<summary><strong>Edit images and remove private EXIF data</strong></summary>
 
-### Building from source
+- The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
+- Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
+- JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still load the full image.
+- The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
+- Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
+- The check mark closes the editor. The disk saves a copy or asks before overwriting. Color, size and Tracks open inside the window and stay open when focus moves to another window or a screenshot tool. Press Esc or click outside the panel within the window to dismiss it.
+- Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
+- Select any tool directly in the top bar. Click the active tool again to pan. Select a pen or shape for stroke width (1–48 px, initially 10 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
+- Select **Crop**, drag a rectangle and choose **Apply Crop** or **Cancel**. Both return to panning.
+- Choose **Text** and click the image to place an empty frame, or type immediately for centered text. Click another spot to accept the current text and start the next one. Empty frames are never saved. Drag it to move, drag a corner to resize, or set the size directly (10–160 px). Adjust the color in the toolbar. Click the font name to search and press Enter to choose the first result. Use Shift+Enter for a new line. Enter and Apply accept the current text and keep the tool open. Switching tools or saving also accepts nonempty text. Each accepted change is one undo step. Esc or Cancel discards the draft. Click existing text in Text mode or double-click it in pan mode to edit it.
+- **Freehand** offers a round pen, a highlighter (40% opacity) and a dashed pen. All three create editable strokes and start at 10 px. A circular outline follows the pointer and shows the brush diameter at the current zoom. Shapes keep a separate width.
+- Select **Blur** or **Pixelate** under **Freehand**. Choose a width (1–512 px) and strength (1–100%), then click or drag. Higher strengths soften a wider area or create larger blocks. Each mode remembers its strength during the session. Each stroke stays in place and can be undone. Blur and pixelation can leave sensitive details recognizable.
+- **Eraser** restores the original image under earlier annotations and inserted images. Choose a round or square tip, width (1–512 px, initially 96 px) and opacity (1–100%). Drag or click to erase. Each stroke is one undo step. Erased regions stay in place if you move an earlier object.
+- Arrow stays active for consecutive arrows. Toggle it off to move an arrow by its body or resize it by either endpoint. Both wings of the arrowhead are selectable. Saved images are flattened.
+- Use the **Insert image** icon in the toolbar to add a local image or press **Ctrl+V** in the editor to paste a clipboard image. Drag its body to move it. Drag a corner with the left button or right-drag the image to resize it proportionally. Transparency is preserved. Each inserted image is stored at up to 2048 pixels on its longest edge. Pasting may temporarily need the full clipboard image. Enlarging it beyond this can soften details. The base image keeps its resolution.
+- With no tool active, left-click a drawing or text to select it. Left-drag its body to move it, a visible handle to resize it, or empty space to pan. Right-drag an object to resize it from the nearest corner or arrow endpoint. Use the color circle in the toolbar to recolor the selection. Click empty space or press Esc to deselect. One drag is one undo step. Objects stay editable during the session. Saved images and clipboard copies are flattened.
+- Saving briefly pauses editing while pixels are captured. You can continue editing during background encoding and writing. Later edits remain unsaved.
+
+</details>
+
+<details>
+<summary><strong>Play audio and video</strong></summary>
+
+- Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.
+- Rapid navigation skips speculative image loads and briefly defers playback so skipped clips do not each start a decoder.
+- The speaker icon toggles mute. The header displays the current media position and folder total as `[index ~ total]`. The interface uses the first available family in this order — Fira Sans, Noto Sans, Cantarell, system sans-serif.
+- Open **Tracks** with the mixer icon beside the time display to change audio or subtitles.
+- Multi-track audio switching, volume/mute control, fullscreen mode, and `0%` idle CPU usage when stopped or exited.
+
+</details>
+
+<details>
+<summary><strong>Trim and join selected ranges</strong></summary>
+
+- Interactive Cairo waveform and video timeline with draggable start/end handles and **Preview Selection**.
+- Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click inside another kept range on the timeline to select it. **−** removes the active range. **Reset** restores the whole file.
+- **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
+- Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
+- **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
+- Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
+
+</details>
+
+<details>
+<summary><strong>Integrate with the Linux desktop</strong></summary>
+
+- Ships with a `256x256` scalable SVG icon, Wayland `app_id` (`app.minimalmedia.viewer`), `.desktop` entry, and one-command default MIME registration.
+
+</details>
+
+## Build on Windows
 
 Use the **UCRT64** terminal from [MSYS2](https://www.msys2.org/).
 Update with `pacman -Syu` and restart UCRT64 if prompted. In the repository root run
@@ -95,7 +109,7 @@ Use an NTFS directory for saves and exports. Publishing a new file requires
 hard links to avoid replacing a file created concurrently.
 For a portable copy, use the Windows CI artifact instead of copying the build output alone.
 
-## 1. Linux prerequisites
+## Linux prerequisites
 
 On **Arch / CachyOS**, install Rust, GTK4, build tools, and GStreamer plugins:
 
@@ -135,7 +149,7 @@ bash scripts/preflight.sh
 
 ---
 
-## 2. Build & Install
+## Build and install on Linux
 
 Clone the repository and install `mm`, its icon, `.desktop` file, and default MIME associations in one command:
 
@@ -179,7 +193,7 @@ This is a targeted EXIF tool. Other metadata such as standalone XMP, IPTC,
 PNG text, custom fields, the filename and visible image content can still
 identify people or places. Review these separately before sharing.
 
-## 3. Controls & Shortcuts
+## Controls and shortcuts
 
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
@@ -203,7 +217,7 @@ identify people or places. Review these separately before sharing.
 
 ---
 
-## 4. Supported Formats
+## Supported formats
 
 Media detection is extension-based (ASCII case-insensitive):
 
@@ -215,4 +229,10 @@ Media detection is extension-based (ASCII case-insensitive):
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Minimal Media is licensed under the [MIT License](LICENSE).
+
+The screenshots use sample photos from Unsplash
+([mountains](https://images.unsplash.com/photo-1464822759023-fed622ff2c3b),
+[lake](https://images.unsplash.com/photo-1470770841072-f978cf4d019e) and
+[stars](https://images.unsplash.com/photo-1475274047050-1d0c0975c63e)).
+See the [Unsplash License](https://unsplash.com/license).

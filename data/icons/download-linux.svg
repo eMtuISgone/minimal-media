@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="60" viewBox="0 0 220 60">
+  <title>Download Linux x64 AppImage</title>
+  <rect x=".5" y=".5" width="219" height="59" rx="10" fill="#24222f" stroke="#514960"/>
+  <g transform="translate(15 12)">
+    <path fill="#d2c0ff" d="M15 2c-6 0-7 6-7 10 0 5-9 12-5 17 4 5 20 5 24 0 4-5-5-12-5-17 0-4-1-10-7-10Z"/>
+    <ellipse cx="15" cy="23" rx="8" ry="10" fill="#292635"/>
+    <path stroke="#292635" stroke-width="3" stroke-linecap="round" d="M12 8v1m6-1v1"/>
+    <path fill="#ffc563" d="M10 13l5-3 5 3-5 3zM1 31l6-5 5 8H1zm28 0-6-5-5 8h11z"/>
+  </g>
+  <g font-family="Arial, sans-serif">
+    <text x="59" y="27" font-size="17" font-weight="bold" fill="#fcfaff">Linux</text>
+    <text x="59" y="45" font-size="13" fill="#d2c0ff">x64 · AppImage</text>
+  </g>
+  <path d="M190 20v14m-6-6 6 6 6-6m-15 8v4h18v-4" fill="none" stroke="#c4a9ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path stroke="#b99aff" stroke-width="2" d="M10 59h200"/>
+</svg>
