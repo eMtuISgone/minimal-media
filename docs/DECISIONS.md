@@ -376,3 +376,12 @@ Exclude the pilot from medians and compare output fingerprints across builds.
 Portable builds may already use SIMD. Treat these results as evidence for
 individual conversion paths only. A release-wide CPU requirement or PGO
 profile needs separate compatibility and application-level testing.
+
+## Runtime AVX2 for image input
+
+Check x86-64 AVX2 availability once per conversion. Compile the same checked
+loops for both targets. Retain the portable path on all other processors.
+Leave PGO off. Compare portable and automatic dispatch inside one release-mode
+test executable on Linux and Windows UCRT64. Check full output bytes and
+dimensions for every pair. The standalone driver now measures automatic
+dispatch in its baseline. Use commit e3a8b17 to reproduce the older experiment.

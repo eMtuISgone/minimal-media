@@ -88,8 +88,10 @@ Notes:
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
 The standalone pixel harness imports `src/image/pixels/buffer.rs` directly.
-Keep this module independent of GTK. Use the Pixel benchmarks workflow for
-performance comparisons and retain the portable default in release builds.
+Keep this module independent of GTK. Preserve the runtime AVX2 check and
+portable path. Never enable AVX2 globally for releases. Use the Image decode
+benchmarks workflow for paired file measurements. Keep the forced portable
+override test-only and thread-local.
 
 ## 4. Code map
 

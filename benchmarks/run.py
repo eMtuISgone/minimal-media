@@ -1,4 +1,4 @@
-"""Compare portable and AVX2 code generation, with and without separate PGO training."""
+"""Compare runtime dispatch and global AVX2 code generation, with and without separate PGO training."""
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as directory, (report / "samples.csv").open("
 
 rows = ["## Pixel conversion timings", f"{cpu} · {host} · median of 12 samples in ms",
         "Negative percentages mean less elapsed time relative to baseline.",
-        "", "| Size | Operation | Baseline | AVX2 | PGO | AVX2 + PGO |",
+        "", "| Size | Operation | Runtime | Global AVX2 | Runtime + PGO | Global AVX2 + PGO |",
         "|---|---|---:|---:|---:|---:|"]
 for size, case, variant in samples:
     if variant != "baseline":

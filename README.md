@@ -95,13 +95,13 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 
 </details>
 
-## Pixel benchmarks
+## Image decode benchmarks
 
-[Read the first Linux and Windows results](docs/pixel-benchmarks.md).
+On x86-64, the viewer and editor automatically use AVX2 when the CPU and OS support it. Other systems use the portable conversion. Both paths use the same rounding rules.
 
-The **Pixel benchmarks** Actions workflow compares portable and AVX2 builds on Linux and Windows x64, each with and without profile-guided optimization (PGO). Open a run's summary for median timings. Each platform artifact includes raw samples, output fingerprints, compiler details and assembly.
+[Linux and Windows measurements](docs/pixel-benchmarks.md) cover file reading, JPEG or PNG decoding, orientation, preview scaling and conversion to Cairo pixels. They exclude window startup and painting.
 
-To reproduce on an AVX2 machine, install the Rust toolchain's `llvm-tools-preview` component and run `python benchmarks/run.py` from the repository root with Python 3.10 or newer. Results go to `target/pixel-report/`. The measured interval covers allocation and pixel conversion. It excludes file I/O, codecs, GTK startup and display. The benchmark flags are isolated from distributed binaries.
+The **Image decode benchmarks** workflow runs the comparison on Linux and Windows UCRT64. On an AVX2 x86-64 host with the build prerequisites installed, run `cargo test --release --locked --lib paired_file_decodes -- --ignored --nocapture`. The summary and raw timings go to `target/decode-report/`.
 
 ## Build on Windows
 
