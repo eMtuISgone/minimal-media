@@ -1178,6 +1178,8 @@ mod tests {
         for (mode, name) in [
             (TrimMode::AccurateCut, "tone_accurate.wav"),
             (TrimMode::FastCut, "tone_fast.wav"),
+            // Last, replace the input. The pipeline must have released the file.
+            (TrimMode::AccurateCut, "tone.wav"),
         ] {
             let destination = dir.path().join(name);
             let cancel = AtomicBool::new(false);
@@ -1187,7 +1189,7 @@ mod tests {
                 destination: destination.clone(),
                 range,
                 mode,
-                allow_overwrite: false,
+                allow_overwrite: destination == source,
             };
 
             export_audio_sync(&request, &cancel, &progress).expect("wav export succeeds");
