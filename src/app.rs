@@ -195,10 +195,11 @@ pub fn run() -> gtk::glib::ExitCode {
     application.connect_open(move |app, files, _hint| {
         let controller = ensure_controller(app, &controller_slot);
         if let Some(first_file) = files.first() {
-            match first_file.path() {
-                Some(path) => controller.open_path(path),
-                None => controller.show_unsupported_location(),
-            }
+            let path = first_file.path();
+            controller.confirm_before_media_switch(move |c| match &path {
+                Some(path) => c.open_path(path.clone()),
+                None => c.show_unsupported_location(),
+            });
 
             for extra in files.iter().skip(1) {
                 info!(
@@ -471,6 +472,16 @@ impl AppController {
             if let Some(controller) = weak.upgrade() {
                 #[cfg(feature = "image-edit")]
                 if controller.image_editor.is_saving() || controller.cleaning.get() {
+                    return gtk::glib::Propagation::Stop;
+                }
+                #[cfg(feature = "image-edit")]
+                if controller.is_image_editor_open() && controller.image_editor.is_dirty() {
+                    controller.image_editor.request_window_close();
+                    return gtk::glib::Propagation::Stop;
+                }
+                #[cfg(feature = "trim")]
+                if controller.trim_panel.is_exporting() {
+                    controller.trim_panel.request_close(true);
                     return gtk::glib::Propagation::Stop;
                 }
                 controller.close_info();
@@ -776,7 +787,7 @@ impl AppController {
                 }
                 #[cfg(feature = "trim")]
                 if controller.trim_panel.is_open() {
-                    controller.trim_panel.close();
+                    controller.trim_panel.request_close(false);
                     return gtk::glib::Propagation::Stop;
                 }
             }
@@ -1078,7 +1089,7 @@ impl AppController {
         let reload_path = {
             let mut lib_ref = self.library.borrow_mut();
             if let Some(lib) = lib_ref.as_mut() {
-                lib.include_saved_image(saved_path);
+                lib.include_saved_media(saved_path);
                 lib.current()
                     .filter(|item| item.path == saved_path)
                     .map(|item| item.path.clone())
@@ -1096,7 +1107,7 @@ impl AppController {
     #[cfg(feature = "trim")]
     fn toggle_trim_panel(&self) {
         if self.trim_panel.is_open() {
-            self.trim_panel.close();
+            self.trim_panel.request_close(false);
             return;
         }
         let target = self
@@ -1116,11 +1127,9 @@ impl AppController {
         let reload_item = {
             let mut lib_ref = self.library.borrow_mut();
             if let Some(lib) = lib_ref.as_mut() {
-                if let Err(error) = lib.refresh() {
-                    warn!(%error, "Could not refresh media library after trim export");
-                }
+                lib.include_saved_media(saved_path);
                 lib.current()
-                    .filter(|item| paths_match(&item.path, saved_path))
+                    .filter(|item| item.path == saved_path)
                     .cloned()
             } else {
                 None
@@ -1906,16 +1915,5 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.line_to(tip_x - wing, tip_y);
             let _ = cr.stroke();
         }
-    }
-}
-
-#[cfg(feature = "trim")]
-fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
     }
 }

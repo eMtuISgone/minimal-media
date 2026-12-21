@@ -131,3 +131,51 @@ fn review_and_save_never_overwrite_and_reject_changes() {
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
     fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn reserves_discarded_directories_and_thumbnail_data() {
+    for sub in [false, true] {
+        let mut data = vec![0; 96];
+        data[..8].copy_from_slice(b"II*\0\x08\0\0\0");
+        data[8] = if sub { 2 } else { 1 };
+        let entry = |data: &mut [u8], at: usize, tag: u16, kind: u16, count: u32, value: u32| {
+            data[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+            data[at + 2..at + 4].copy_from_slice(&kind.to_le_bytes());
+            data[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+            data[at + 8..at + 12].copy_from_slice(&value.to_le_bytes());
+        };
+        if sub {
+            entry(&mut data, 22, 0x14a, 13, 1, 40);
+        } else {
+            data[22] = 40;
+        }
+        data[40] = 2;
+        entry(&mut data, 42, 0x201, 4, 1, 80);
+        entry(&mut data, 54, 0x202, 4, 1, 8);
+        data[80..88].fill(42);
+        for alias in [40, 80] {
+            entry(&mut data, 10, 0x10f, 129, 6, alias);
+            assert!(tiff::clean(&mut data.clone()).is_err());
+        }
+        entry(&mut data, 10, 0x10f, 129, 6, 90);
+        data[90..].copy_from_slice(b"Model\0");
+        tiff::clean(&mut data).unwrap();
+        assert_eq!(&data[90..], b"Model\0");
+        assert!(data[40..90].iter().all(|v| *v == 0));
+    }
+}
+
+#[test]
+fn warns_on_comments_or_appended_jpeg_payloads() {
+    for (comment, tail) in [(false, false), (false, true), (true, false)] {
+        let mut bytes = jpeg();
+        if comment {
+            bytes.splice(2..2, [255, 254, 0, 3, 65]);
+        }
+        if tail {
+            bytes.extend_from_slice(b"extra");
+        }
+        let block = container::locate(&mut Cursor::new(bytes)).unwrap().unwrap();
+        assert_eq!(block.jpeg_extras, comment || tail);
+    }
+}

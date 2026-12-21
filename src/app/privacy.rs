@@ -65,7 +65,12 @@ impl AppController {
             .unwrap_or_default()
             .to_string_lossy();
         let fields = review.removed.join("\n• ");
-        let detail = format!("Save “{name}” in the same folder? The original stays unchanged.\n\nRemove from the copy\n• {fields}\n\nKeep camera and lens models, orientation, color profile and exposure settings when present.\n\n{SCOPE}");
+        let extra = if review.keeps_jpeg_extras() {
+            "\n\nThis JPEG contains comments or additional data after the image. These will be preserved and may contain private information."
+        } else {
+            ""
+        };
+        let detail = format!("Save “{name}” in the same folder? The original stays unchanged.\n\nRemove from the copy\n• {fields}\n\nKeep camera and lens models, orientation, color profile and exposure settings when present.\n\n{SCOPE}{extra}");
         let alert = AlertDialog::builder()
             .message("Remove private EXIF data?")
             .detail(detail)

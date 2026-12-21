@@ -156,14 +156,15 @@ impl MediaLibrary {
     }
 
     /// Insert a newly published, canonical path without rescanning the folder.
-    #[cfg(feature = "image-edit")]
-    pub(crate) fn include_saved_image(&mut self, path: &Path) {
+    #[cfg(any(feature = "image-edit", feature = "trim"))]
+    pub(crate) fn include_saved_media(&mut self, path: &Path) {
         let Some(name) = path.file_name() else {
             return;
         };
-        if path.parent() != Some(&self.directory)
-            || detect_media_kind(path) != Some(MediaKind::Image)
-        {
+        let Some(kind) = detect_media_kind(path) else {
+            return;
+        };
+        if path.parent() != Some(&self.directory) {
             return;
         }
         let Err(index) = self.items.binary_search_by(|item| {
@@ -175,7 +176,7 @@ impl MediaLibrary {
             index,
             MediaItem {
                 path: path.to_owned(),
-                kind: MediaKind::Image,
+                kind,
             },
         );
         if let Some(current) = &mut self.current_index {
@@ -690,12 +691,27 @@ mod tests {
         let selected = dir.add_file("pic10.jpg", b"");
         let mut library = MediaLibrary::from_file(&selected).unwrap();
         let saved = super::canonical_media_path(&dir.add_file("pic2.jpg", b"")).unwrap();
-        library.include_saved_image(&saved);
-        library.include_saved_image(&saved);
-        library.include_saved_image(&TestDirectory::new().add_file("other.jpg", b""));
+        library.include_saved_media(&saved);
+        library.include_saved_media(&saved);
+        library.include_saved_media(&TestDirectory::new().add_file("other.jpg", b""));
         assert_eq!(library.len(), 2);
         assert_eq!(library.current_index(), Some(1));
         assert_eq!(library.previous_item().unwrap().path, saved);
+    }
+
+    #[test]
+    #[cfg(feature = "trim")]
+    fn saved_clip_inserts_only_the_export_without_rescanning() {
+        let dir = TestDirectory::new();
+        let selected = dir.add_file("clip10.mp4", b"");
+        let mut library = MediaLibrary::from_file(&selected).unwrap();
+        dir.add_file("unrelated.wav", b"");
+        let clip = super::canonical_media_path(&dir.add_file("clip2.mp4", b"")).unwrap();
+        library.include_saved_media(&clip);
+        library.include_saved_media(&clip);
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.current_index(), Some(1));
+        assert_eq!(library.previous_item().unwrap().path, clip);
     }
 
     #[test]

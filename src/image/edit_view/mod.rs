@@ -538,6 +538,10 @@ impl ImageEditor {
         self.inner.open_save_dialog();
     }
 
+    pub(crate) fn request_window_close(&self) {
+        self.inner.confirm_close(true);
+    }
+
     pub fn request_close(&self) {
         self.inner.request_close();
     }

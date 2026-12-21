@@ -35,7 +35,7 @@ enum Directory {
     Main,
     Exif,
     Interop,
-    Gps,
+    Discard,
 }
 
 struct Builder<'a> {
@@ -79,17 +79,46 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn directory(&mut self, at: usize, depth: Directory) -> Result<()> {
-        if at >= self.src.len() {
+    // Read SHORT/LONG offset and byte-count arrays, including inline values.
+    fn numbers(&self, entry: usize) -> Result<Vec<usize>> {
+        let width = match self.short(entry + 2)? {
+            3 => 2,
+            4 | 13 => 4,
+            _ => return Err(INVALID),
+        };
+        let count = self.long(entry + 4)?;
+        let start = if count * width <= 4 {
+            entry + 8
+        } else {
+            self.long(entry + 8)?
+        };
+        // The entry's complete value range has already been reserved.
+        (0..count)
+            .map(|n| {
+                let pos = start + n * width;
+                if width == 2 {
+                    self.short(pos).map(usize::from)
+                } else {
+                    self.long(pos)
+                }
+            })
+            .collect()
+    }
+
+    fn directory(&mut self, at: usize, depth: Directory, level: u8) -> Result<()> {
+        if level > 12 || at >= self.src.len() {
             return Err(INVALID);
         }
         let count = usize::from(self.short(at)?);
         let end = at + 2 + count * 12;
         self.reserve(at, 6 + count * 12)?;
-        if self.long(end)? != 0 {
+        let next = self.long(end)?;
+        if next != 0 {
+            self.directory(next, Directory::Discard, level + 1)?;
             self.removed
                 .insert("Embedded preview or additional image directory");
         }
+        let mut previews = [(None, None); 2];
         let mut kept = 0u16;
         let mut seen = BTreeSet::new();
         for i in (at + 2..end).step_by(12) {
@@ -100,9 +129,9 @@ impl Builder<'_> {
             let kind = self.short(i + 2)?;
             let count = self.long(i + 4)?;
             let unit = match kind {
-                1 | 2 | 6 | 7 => 1,
+                1 | 2 | 6 | 7 | 129 => 1,
                 3 | 8 => 2,
-                4 | 9 | 11 => 4,
+                4 | 9 | 11 | 13 => 4,
                 5 | 10 | 12 => 8,
                 _ => return Err(INVALID),
             };
@@ -111,14 +140,32 @@ impl Builder<'_> {
             if len > 4 {
                 self.reserve(self.long(i + 8)?, len)?;
             }
-            if depth == Directory::Gps {
-                continue;
+            match tag {
+                0x0201 => previews[0].0 = Some(i),
+                0x0202 => previews[0].1 = Some(i),
+                0x0111 => previews[1].0 = Some(i),
+                0x0117 => previews[1].1 = Some(i),
+                _ => {}
             }
-            if tag == 0x8825 {
-                if kind != 4 || count != 1 {
+            // Removed directories still own their referenced bytes. Walk them
+            // without copying anything so a retained field cannot alias them.
+            if tag == 0x8825
+                || tag == 0x014a
+                || (depth == Directory::Discard && matches!(tag, 0x8769 | 0xa005))
+                || (kind == 13 && !matches!(tag, 0x8769 | 0xa005))
+            {
+                if !matches!(kind, 4 | 13) || count == 0 || (tag == 0x8825 && count != 1) {
                     return Err(INVALID);
                 }
-                self.directory(self.long(i + 8)?, Directory::Gps)?;
+                for child in self.numbers(i)? {
+                    self.directory(child, Directory::Discard, level + 1)?;
+                }
+                self.removed
+                    .insert(sensitive(tag).unwrap_or("Additional image directory"));
+                continue;
+            }
+            if depth == Directory::Discard {
+                continue;
             }
             if let Some(reason) = sensitive(tag) {
                 self.removed.insert(reason);
@@ -128,7 +175,7 @@ impl Builder<'_> {
                 if !matches!(
                     (tag, depth),
                     (0x8769, Directory::Main) | (0xa005, Directory::Exif)
-                ) || kind != 4
+                ) || !matches!(kind, 4 | 13)
                     || count != 1
                 {
                     return Err(INVALID);
@@ -138,7 +185,7 @@ impl Builder<'_> {
                 } else {
                     Directory::Interop
                 };
-                self.directory(self.long(i + 8)?, child)?;
+                self.directory(self.long(i + 8)?, child, level + 1)?;
             }
             let out = at + 2 + usize::from(kept) * 12;
             let size = 8 + len.min(4);
@@ -148,6 +195,22 @@ impl Builder<'_> {
                 self.dst[pos..pos + len].copy_from_slice(&self.src[pos..pos + len]);
             }
             kept += 1;
+        }
+        for pair in previews {
+            match pair {
+                (None, None) => {}
+                (Some(offsets), Some(sizes)) => {
+                    let offsets = self.numbers(offsets)?;
+                    let sizes = self.numbers(sizes)?;
+                    if offsets.len() != sizes.len() {
+                        return Err(INVALID);
+                    }
+                    for (offset, len) in offsets.into_iter().zip(sizes) {
+                        self.reserve(offset, len)?;
+                    }
+                }
+                _ => return Err(INVALID),
+            }
         }
         let bytes = if self.little {
             kept.to_le_bytes()
@@ -180,7 +243,7 @@ pub(super) fn clean(bytes: &mut [u8]) -> Result<Vec<&'static str>> {
     };
     builder.reserve(0, 8)?;
     builder.dst[..8].copy_from_slice(&data[..8]);
-    builder.directory(builder.long(4)?, Directory::Main)?;
+    builder.directory(builder.long(4)?, Directory::Main, 0)?;
     let Builder { dst, removed, .. } = builder;
     data.copy_from_slice(&dst);
     Ok(removed.into_iter().collect())

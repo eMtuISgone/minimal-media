@@ -75,6 +75,10 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Review>, String> {
 }
 
 impl Review {
+    pub(crate) fn keeps_jpeg_extras(&self) -> bool {
+        self.block.jpeg_extras
+    }
+
     pub fn save(mut self) -> Result<PathBuf, String> {
         let temp = temporary_path(&self.destination)?;
         let (mut guard, output) = TempFileGuard::reserve_open(&temp)?;

@@ -6,6 +6,7 @@ pub(super) struct Block {
     pub offset: u64,
     pub bytes: Vec<u8>,
     pub png: bool,
+    pub jpeg_extras: bool,
 }
 
 fn invalid() -> io::Error {
@@ -50,15 +51,21 @@ fn capture(
     if png && read::<4>(r)? != crc(&bytes) {
         return Err(invalid());
     }
-    *found = Some(Block { offset, bytes, png });
+    *found = Some(Block {
+        offset,
+        bytes,
+        png,
+        jpeg_extras: false,
+    });
     Ok(())
 }
 
 // Entropy-coded scans may contain stuffed FF bytes and restart markers.
 // Continue through all scans so a second EXIF segment cannot go unnoticed.
 fn jpeg(r: &mut (impl BufRead + Seek)) -> io::Result<Option<Block>> {
-    let mut found = None;
+    let mut found: Option<Block> = None;
     let mut scan = false;
+    let mut comment = false;
     loop {
         if scan {
             loop {
@@ -82,12 +89,18 @@ fn jpeg(r: &mut (impl BufRead + Seek)) -> io::Result<Option<Block>> {
             marker = read::<1>(r)?[0];
         }
         match marker {
-            0xd9 => return Ok(found),
+            0xd9 => {
+                if let Some(block) = &mut found {
+                    block.jpeg_extras = comment || !r.fill_buf()?.is_empty();
+                }
+                return Ok(found);
+            }
             0x00 | 0xd0..=0xd7 if scan => continue,
             0x01 => continue,
             0x00 | 0xd0..=0xd8 => return Err(invalid()),
             _ => {}
         }
+        comment |= marker == 0xfe;
         scan = marker == 0xda;
         let len = u16::from_be_bytes(read(r)?)
             .checked_sub(2)

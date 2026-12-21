@@ -18,6 +18,8 @@ struct Join {
     segment: gst::FormattedSegment<ClockTime>,
     audio: Option<(u64, usize)>,
     emitted: bool,
+    frame_ns: Option<u64>,
+    audio_clock: Option<(u64, u64)>, // timeline anchor and emitted sample frames
 }
 
 impl Join {
@@ -41,12 +43,15 @@ impl Join {
             segment: gst::FormattedSegment::new(),
             audio: None,
             emitted: false,
+            frame_ns: None,
+            audio_clock: None,
         }
     }
 
     fn event(&mut self, event: &mut gst::Event) -> Result<bool, &'static str> {
         match event.view() {
             gst::EventView::Segment(s) => {
+                self.audio_clock = None;
                 self.segment = s
                     .segment()
                     .downcast_ref::<ClockTime>()
@@ -92,7 +97,17 @@ impl Join {
                     if rate <= 0 || channels <= 0 {
                         return Err("Invalid audio format");
                     }
-                    self.audio = Some((rate as u64, channels as usize * bytes));
+                    let spec = (rate as u64, channels as usize * bytes);
+                    if self.audio != Some(spec) {
+                        self.audio_clock = None;
+                    }
+                    self.audio = Some(spec);
+                } else if caps.name() == "video/x-raw" {
+                    self.frame_ns = caps.get::<gst::Fraction>("framerate").ok().and_then(|fps| {
+                        let (n, d) = (fps.numer(), fps.denom());
+                        (n > 0 && d > 0)
+                            .then(|| (1_000_000_000 * d as u64 + n as u64 / 2) / n as u64)
+                    });
                 }
             }
             gst::EventView::Gap(_) => return Ok(false),
@@ -153,19 +168,44 @@ impl Join {
             if !data.is_empty() {
                 *buffer = gst::Buffer::from_mut_slice(data);
             }
-            (kept as u64 * 1_000_000_000 + rate / 2) / rate
-        } else {
-            let end = start.saturating_add(buffer.duration().map_or(1, |t| t.nseconds()));
-            let kept = end.min(span.end).saturating_sub(start.max(span.start));
+            // Round cumulative frame counts, not individual buffer durations.
+            // Re-anchor at genuine input discontinuities to retain A/V offset.
+            let ns = |samples: u64| {
+                ((u128::from(samples) * 1_000_000_000 + u128::from(rate / 2)) / u128::from(rate))
+                    as u64
+            };
+            let (mut anchor, mut frames) = self.audio_clock.unwrap_or((output, 0));
+            if (anchor + ns(frames)).abs_diff(output) > 1_000_000_000_u64.div_ceil(rate) + 1 {
+                (anchor, frames) = (output, 0);
+            }
+            output = anchor + ns(frames);
+            let next = frames + kept as u64;
+            self.audio_clock = Some((anchor, next));
+            Some(ns(next) - ns(frames))
+        } else if let Some(duration) = buffer.duration().map(|t| t.nseconds()).or(self.frame_ns) {
+            let end = start.saturating_add(duration);
+            // A long VFR frame may intersect multiple kept ranges. Their
+            // fragments are contiguous after the gaps are removed.
+            let kept = self.spans[first..]
+                .iter()
+                .take_while(|s| s.start < end)
+                .map(|s| end.min(s.end).saturating_sub(start.max(s.start)))
+                .sum::<u64>();
             if kept == 0 {
                 return Ok(false);
             }
-            kept
+            Some(kept)
+        } else {
+            // Unknown VFR duration: only the presentation instant is known.
+            if start < span.start {
+                return Ok(false);
+            }
+            None
         };
         let b = buffer.make_mut();
         b.set_pts(ClockTime::from_nseconds(output));
         b.set_dts(None);
-        b.set_duration(ClockTime::from_nseconds(duration));
+        b.set_duration(duration.map(ClockTime::from_nseconds));
         b.set_offset(u64::MAX);
         b.set_offset_end(u64::MAX);
         self.emitted = true;
@@ -230,4 +270,74 @@ pub(super) fn stage(ranges: &[TrimRange], audio: bool) -> Result<gst::Element, S
     })
     .ok_or("Cannot install range joiner")?;
     Ok(element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join() -> Join {
+        let mut first = TrimRange::new(600_000_000).unwrap();
+        first.set_end_ns(200_000_000);
+        let mut last = TrimRange::new(600_000_000).unwrap();
+        last.set_start_ns(300_000_000);
+        Join::new(&[first, last])
+    }
+
+    fn buffer(start: u64, size: usize) -> gst::Buffer {
+        let mut b = gst::Buffer::with_size(size).unwrap();
+        b.make_mut().set_pts(ClockTime::from_nseconds(start));
+        b
+    }
+
+    #[test]
+    fn unknown_video_duration_and_long_vfr_frame() {
+        if crate::playback::initialize_gstreamer().is_err() {
+            return;
+        }
+        let mut j = join();
+        let mut b = buffer(310_000_000, 1);
+        assert!(j.trim(&mut b).unwrap());
+        assert_eq!(b.duration(), None);
+        assert_eq!(b.pts(), Some(ClockTime::from_mseconds(210)));
+        assert!(!j.trim(&mut buffer(250_000_000, 1)).unwrap());
+        let mut b = buffer(150_000_000, 1);
+        b.make_mut().set_duration(ClockTime::from_mseconds(200));
+        assert!(j.trim(&mut b).unwrap());
+        assert_eq!(b.duration(), Some(ClockTime::from_mseconds(100)));
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("framerate", gst::Fraction::new(25, 1))
+            .build();
+        let mut event = gst::event::Caps::new(&caps);
+        j.event(&mut event).unwrap();
+        let mut b = buffer(180_000_000, 1);
+        assert!(j.trim(&mut b).unwrap());
+        assert_eq!(b.duration(), Some(ClockTime::from_mseconds(20)));
+    }
+
+    #[test]
+    fn audio_rounding_stays_contiguous_over_many_cuts() {
+        if crate::playback::initialize_gstreamer().is_err() {
+            return;
+        }
+        let ranges: Vec<_> = (0..32)
+            .map(|i| {
+                let mut r = TrimRange::new(8_000_000_000).unwrap();
+                r.set_start_ns(i * 250_000_000 + 11_000);
+                r.set_end_ns(i * 250_000_000 + 125_011_000);
+                r
+            })
+            .collect();
+        let mut j = Join::new(&ranges);
+        j.audio = Some((48000, 2));
+        let mut end = 0;
+        for i in 0..800 {
+            let mut b = buffer(i * 10_000_000, 480 * 2);
+            if j.trim(&mut b).unwrap() {
+                assert_eq!(b.pts().unwrap().nseconds(), end);
+                end += b.duration().unwrap().nseconds();
+            }
+        }
+        assert_eq!(end, 4_000_000_000);
+    }
 }

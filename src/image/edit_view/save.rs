@@ -43,6 +43,10 @@ impl ImageEditorInner {
     }
 
     pub(super) fn open_save_dialog(self: &Rc<Self>) {
+        self.save_dialog(false);
+    }
+
+    fn save_dialog(self: &Rc<Self>, close_window: bool) {
         self.finish_text(true);
         if self.saving.get() {
             return;
@@ -80,7 +84,7 @@ impl ImageEditorInner {
                 };
                 match result {
                     Ok(file) => match file.path() {
-                        Some(destination) => inner.confirm_and_save(destination),
+                        Some(destination) => inner.confirm_and_save(destination, close_window),
                         None => inner
                             .status_label
                             .set_text("Only local destination files are supported."),
@@ -91,7 +95,7 @@ impl ImageEditorInner {
         );
     }
 
-    fn confirm_and_save(self: &Rc<Self>, destination: PathBuf) {
+    fn confirm_and_save(self: &Rc<Self>, destination: PathBuf, close_window: bool) {
         let format = match resolve_writable_format(&destination) {
             Ok(format) => format,
             Err(error) => {
@@ -127,13 +131,13 @@ impl ImageEditorInner {
                 move |choice| {
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.perform_save(destination, format, true);
+                            inner.perform_save(destination, format, true, close_window);
                         }
                     }
                 },
             );
         } else {
-            self.perform_save(destination, format, false);
+            self.perform_save(destination, format, false, close_window);
         }
     }
 
@@ -142,6 +146,7 @@ impl ImageEditorInner {
         destination: PathBuf,
         format: WritableImageFormat,
         allow_overwrite: bool,
+        close_window: bool,
     ) {
         if self.saving.get() {
             return;
@@ -179,7 +184,20 @@ impl ImageEditorInner {
             };
             inner.saving.set(false);
             inner.refresh_controls();
+            let saved = result.is_ok();
             inner.finish_save(revision, result);
+            // Keep editing if another change arrived while encoding.
+            if saved
+                && close_window
+                && inner.text_preview().is_none()
+                && inner
+                    .document
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| !d.is_dirty())
+            {
+                inner.close_parent();
+            }
         });
     }
 
@@ -218,6 +236,20 @@ impl ImageEditorInner {
     }
 
     pub(super) fn request_close(self: &Rc<Self>) {
+        self.confirm_close(false);
+    }
+
+    fn close_parent(&self) {
+        if let Some(window) = self
+            .root
+            .root()
+            .and_then(|root| root.downcast::<gtk::Window>().ok())
+        {
+            window.close();
+        }
+    }
+
+    pub(super) fn confirm_close(self: &Rc<Self>, close_window: bool) {
         self.finish_text(true);
         if self.saving.get() {
             self.status_label
@@ -231,17 +263,24 @@ impl ImageEditorInner {
             .is_some_and(EditDocument::is_dirty);
         if !dirty {
             self.finish_close();
+            if close_window {
+                self.close_parent();
+            }
             return;
         }
 
         let alert = AlertDialog::builder()
-            .message("Discard unsaved edits?")
+            .message("Unsaved edits")
             .detail("Closing the editor will discard changes that have not been saved.")
             .modal(true)
             .cancel_button(0)
             .default_button(0)
             .build();
-        alert.set_buttons(&["Keep Editing", "Discard"]);
+        if close_window {
+            alert.set_buttons(&["Cancel", "Discard", "Save…"]);
+        } else {
+            alert.set_buttons(&["Keep Editing", "Discard"]);
+        }
 
         let parent_window = self
             .root
@@ -252,10 +291,16 @@ impl ImageEditorInner {
             parent_window.as_ref(),
             None::<&gio::Cancellable>,
             move |choice| {
-                if matches!(choice, Ok(1)) {
-                    if let Some(inner) = weak.upgrade() {
+                let Some(inner) = weak.upgrade() else { return };
+                match choice {
+                    Ok(1) => {
                         inner.finish_close();
+                        if close_window {
+                            inner.close_parent();
+                        }
                     }
+                    Ok(2) if close_window => inner.save_dialog(true),
+                    _ => {}
                 }
             },
         );

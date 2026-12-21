@@ -332,7 +332,8 @@ impl ExportJob {
         thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                let result = runner(&request, &worker_cancel, &worker_progress);
+                let result = runner(&request, &worker_cancel, &worker_progress)
+                    .map(|path| crate::library::canonical_media_path(&path).unwrap_or(path));
                 let _ = result_tx.send(result);
             })
             .map_err(|error| format!("Could not start export worker thread: {error}"))?;

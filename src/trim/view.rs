@@ -74,6 +74,9 @@ struct TrimPanelInner {
     waveform: RefCell<Option<WaveformData>>,
     waveform_job: RefCell<Option<WaveformJob>>,
     export_job: RefCell<Option<ExportJob>>,
+    close_after_cancel: Cell<Option<bool>>,
+    #[cfg(windows)]
+    reopen_source: Cell<bool>,
     job_poll_source: RefCell<Option<SourceId>>,
     playhead_poll_source: RefCell<Option<SourceId>>,
     active_handle: Cell<Option<DragHandle>>,
@@ -224,6 +227,9 @@ impl TrimPanel {
             waveform: RefCell::new(None),
             waveform_job: RefCell::new(None),
             export_job: RefCell::new(None),
+            close_after_cancel: Cell::new(None),
+            #[cfg(windows)]
+            reopen_source: Cell::new(false),
             job_poll_source: RefCell::new(None),
             playhead_poll_source: RefCell::new(None),
             active_handle: Cell::new(None),
@@ -249,6 +255,10 @@ impl TrimPanel {
 
     pub fn is_exporting(&self) -> bool {
         self.inner.export_job.borrow().is_some()
+    }
+
+    pub(crate) fn request_close(&self, window: bool) {
+        self.inner.request_close(window);
     }
 
     pub fn set_chrome_visible(&self, visible: bool) {
@@ -311,7 +321,7 @@ impl TrimPanelInner {
         let weak = Rc::downgrade(self);
         close_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
-                inner.close();
+                inner.request_close(false);
             }
         });
 
@@ -489,7 +499,44 @@ impl TrimPanelInner {
         }
     }
 
+    fn request_close(self: &Rc<Self>, window: bool) {
+        if self.close_after_cancel.get().is_some() {
+            return;
+        }
+        if self.export_job.borrow().is_none() {
+            self.close();
+            return;
+        }
+        let Some(parent) = self
+            .root
+            .root()
+            .and_then(|w| w.downcast::<gtk::Window>().ok())
+        else {
+            return;
+        };
+        let dialog = AlertDialog::builder()
+            .message("Export in progress")
+            .detail("Closing will cancel the running export.")
+            .modal(true)
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        dialog.set_buttons(&["Keep Exporting", "Cancel Export and Close"]);
+        let weak = Rc::downgrade(self);
+        dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
+            let Some(inner) = weak.upgrade() else { return };
+            if matches!(choice, Ok(1)) && inner.export_job.borrow().is_some() {
+                // Let the worker tear down its pipeline and temporary file before exit.
+                inner.close_after_cancel.set(Some(window));
+                inner.cancel_export();
+            }
+        });
+    }
+
     fn close(&self) {
+        self.close_after_cancel.set(None);
+        #[cfg(windows)]
+        self.reopen_source.set(false);
         self.stop_jobs_and_timers();
         self.open.set(false);
         *self.source_path.borrow_mut() = None;
@@ -794,6 +841,16 @@ impl TrimPanelInner {
         };
         let ranges = selection.ranges.clone();
         drop(selection);
+        #[cfg(windows)]
+        let replacing_source = allow_overwrite
+            && (source == destination
+                || matches!((fs::canonicalize(&source), fs::canonicalize(&destination)), (Ok(a), Ok(b)) if a == b));
+        #[cfg(windows)]
+        if replacing_source && self.waveform_job.borrow().is_some() {
+            self.status_label
+                .set_text("Wait for the waveform to finish or save a new file.");
+            return;
+        }
         let request = ExportRequest {
             source,
             destination,
@@ -803,6 +860,12 @@ impl TrimPanelInner {
         };
 
         let kind = self.source_kind.get();
+        #[cfg(windows)]
+        if replacing_source {
+            // A paused filesrc may still deny rename on Windows.
+            self.reopen_source.set(true);
+            self.player.stop();
+        }
         let job_result = ExportJob::start_selection(request, ranges, kind == MediaKind::Video);
         match job_result {
             Ok(job) => {
@@ -819,8 +882,23 @@ impl TrimPanelInner {
                 self.ensure_job_poll_timer();
             }
             Err(error) => {
+                #[cfg(windows)]
+                self.restore_player();
                 warn!(%error, "Could not start trim export");
                 self.status_label.set_text(&error);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn restore_player(&self) {
+        if self.reopen_source.replace(false) {
+            if let Some(path) = self.source_path.borrow().clone() {
+                self.player.open(&crate::library::MediaItem {
+                    path,
+                    kind: self.source_kind.get(),
+                });
+                self.player.pause_if_playing();
             }
         }
     }
@@ -917,6 +995,29 @@ impl TrimPanelInner {
             self.progress_bar.set_visible(false);
             self.cancel_export_button.set_visible(false);
             self.refresh_range_labels_and_controls();
+            #[cfg(windows)]
+            if outcome.is_err() {
+                self.restore_player();
+            } else {
+                self.reopen_source.set(false);
+            }
+            if let Some(window) = self.close_after_cancel.take() {
+                let weak = Rc::downgrade(self);
+                gtk::glib::idle_add_local_once(move || {
+                    let Some(inner) = weak.upgrade() else { return };
+                    if window {
+                        if let Some(parent) = inner
+                            .root
+                            .root()
+                            .and_then(|w| w.downcast::<gtk::Window>().ok())
+                        {
+                            parent.close();
+                        }
+                    } else {
+                        inner.close();
+                    }
+                });
+            }
             match outcome {
                 Ok(saved_path) => {
                     let name = saved_path
