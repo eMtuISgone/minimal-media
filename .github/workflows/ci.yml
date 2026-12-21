@@ -13,18 +13,18 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: System packages
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Informational only: the rustfmt on the CI runner can be newer than the
       # one on the maintainer's laptop and format some code differently.
@@ -53,8 +53,8 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: UCRT64
           update: true
@@ -93,7 +93,7 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
         shell: pwsh
         run: python scripts/windows/package.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
         with:
           name: windows-portable
@@ -107,8 +107,8 @@ jobs:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/windows' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-portable
       - name: Open an image on a fresh Windows runner

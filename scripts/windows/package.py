@@ -20,7 +20,7 @@ videoparsersbad d3d11 mediafoundation overlaycomposition compositor
 subparse assrender pango dwrite closedcaption dvdsub
 isomp4 matroska avi ogg wavparse wavenc flac vorbis opus opusparse theora
 libav x264 vpx dav1d jpeg png mpg123 lame taglib id3demux id3tag apetag
-alaw mulaw audiotestsrc videotestsrc
+alaw mulaw
 """.split()
 FONTS = {
     "FiraSans-Regular.ttf": "c29556a2719bf613ef3d5e070e40d903a8965d9c081beca1375dc1e6e0f93c23",

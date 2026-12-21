@@ -35,6 +35,11 @@ The ZIP and AppImage include Fira Sans. Drop a file or folder onto the window to
 
 ## Features
 
+Closing the window with unsaved image edits offers **Save**, **Discard** or
+**Cancel**. Closing the trim panel or the window during export asks before
+cancelling. On Windows, replacing the playing file stops playback first.
+Wait for audio waveform analysis to finish before replacing the original.
+
 Open a file to browse its folder in natural order. Minimal Media scans the folder in the background and loops back to the first item after the last.
 
 <details>
@@ -188,6 +193,9 @@ history, maker notes and embedded previews. Camera and lens models, orientation,
 color profiles and exposure settings are preserved when stored separately from
 the removed fields. Existing files are never replaced. A numeric suffix avoids
 name conflicts.
+
+JPEG comments and data appended after the main image are preserved. The
+review warns when it detects these alongside fields selected for removal.
 
 This is a targeted EXIF tool. Other metadata such as standalone XMP, IPTC,
 PNG text, custom fields, the filename and visible image content can still

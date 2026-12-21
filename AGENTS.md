@@ -83,6 +83,7 @@ Notes:
   GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
   Pushes to windows also produce a portable test ZIP using scripts/windows/
   and verify it on a separate runner. Keep bundled fonts private to the app.
+  Keep executable Linux packaging tools pinned and verify their SHA-256 hashes.
   Release tags run CI and package Linux and Windows before publishing.
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
@@ -261,7 +262,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   Accurate Cut for A/V and silent clips. Video Fast Cut is intentionally
   disabled (unreliable GStreamer remuxing).
 - `join.rs`: multi-range Accurate Cut maps decoded timestamps to stream time
-  and removes gaps before encoding. Clip PCM on sample boundaries. Single
+  and removes gaps before encoding. Preserve unknown VFR durations and round
+  cumulative PCM sample times. Clip PCM on sample boundaries. Single
   ranges keep the existing fast/accurate paths. Advance queued preview
   ranges only on SegmentDone, clearing them on user interruption.
 - `view.rs`: Collapsible `TrimPanel` with Cairo waveform (audio) or compact
@@ -277,6 +279,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `Next`, `Zoom Out`, `Zoom In`, `Fit`, `Rotate`), ellipsized `filename (i/n)`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.
+- Confirm before abandoning image edits or exports, including window close,
+  trim close and Escape. Wait for cancellation before exiting the application.
+  Insert exported clips in the current library without rescanning.
 - Media canvas interactions: drag-and-drop local files, single-click play/pause
   on active audio/video, double-click fullscreen (restoring prior play/pause
   state on media playback).

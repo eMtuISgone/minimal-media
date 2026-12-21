@@ -60,6 +60,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -z "$PREFIX" || "$PREFIX" == *[[:cntrl:]]* ]]; then
+    echo "Invalid installation prefix" >&2
+    exit 1
+fi
+[[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
 BIN_DIR="$PREFIX/bin"
 APP_DIR="$PREFIX/share/applications"
 ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
@@ -92,7 +97,21 @@ install -Dm755 "target/release/$BIN_NAME" "$BIN_DST"
 install -Dm644 "data/icons/$APP_ID.svg" "$ICON_DST"
 
 mkdir -p "$APP_DIR"
-sed "s|^Exec=mm %F$|Exec=$BIN_DST %F|" "data/$APP_ID.desktop" > "$DESKTOP_DST"
+# Escape the quoted Exec argument first, then desktop-entry string escapes.
+# Never interpolate a path into a sed expression.
+exec_path=${BIN_DST//\\/\\\\}
+exec_path=${exec_path//\"/\\\"}
+exec_path=${exec_path//\$/\\\$}
+exec_path=${exec_path//\`/\\\`}
+exec_path=${exec_path//%/%%}
+exec_path=${exec_path//\\/\\\\}
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == 'Exec=mm %F' ]]; then
+        printf 'Exec="%s" %%F\n' "$exec_path"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "data/$APP_ID.desktop" > "$DESKTOP_DST"
 chmod 644 "$DESKTOP_DST"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

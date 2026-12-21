@@ -329,3 +329,24 @@ tar.gz and runs CI including the Windows portable archive test. Publish all
 three packages together with SHA-256 checksums. AppImage uses a private
 Fontconfig configuration to include the same verified Fira Sans files as
 Windows. The lightweight Linux archive uses system fonts.
+
+## Close guards and media export
+
+Ask before closing the window with unsaved edits or an active export.
+A save requested on exit closes only after a successful write with no newer
+edits. Panel close and Escape also guard a running export. On Windows, release
+the player before replacing the current clip and reopen it on failure.
+Publish the canonical saved path to the library without a directory rescan.
+
+For multi-range joins use a fixed frame rate only when available. Keep unknown
+VFR durations unset and account for long frames intersecting multiple spans.
+Round cumulative audio samples while preserving genuine timing discontinuities.
+
+## EXIF and packaging safeguards
+
+Account for discarded TIFF directories, JPEG previews and strip ranges during
+overlap checks. Bound recursive directory parsing, support UTF-8 and IFD
+entries, and warn about retained JPEG comments or trailing content.
+Pin workflow actions and verify both Linux deployment tools before execution.
+Quote the executable path in desktop entries and omit synthetic test sources
+from the portable Windows runtime.
