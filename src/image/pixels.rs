@@ -2,6 +2,9 @@
 
 mod buffer;
 
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) use buffer::FORCE_PORTABLE;
+
 #[cfg(test)]
 pub(super) use buffer::premultiply_channel;
 pub(super) use buffer::{convert_pixels, to_cairo_pixels};

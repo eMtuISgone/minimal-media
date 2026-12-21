@@ -8,6 +8,47 @@ pub(crate) fn to_cairo_pixels(
     channels: i32,
     has_alpha: bool,
 ) -> Result<(Vec<u8>, i32), String> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        #[cfg(test)]
+        if FORCE_PORTABLE.get() {
+            return portable(source, width, height, source_stride, channels, has_alpha);
+        }
+        // SAFETY: the runtime check includes OS support for the AVX register state.
+        return unsafe { avx2(source, width, height, source_stride, channels, has_alpha) };
+    }
+    portable(source, width, height, source_stride, channels, has_alpha)
+}
+
+// Keep the exact same checked loops for both targets. LLVM can vectorize the
+// inlined body for AVX2 without requiring that instruction set in the binary.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn avx2(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    source_stride: i32,
+    channels: i32,
+    has_alpha: bool,
+) -> Result<(Vec<u8>, i32), String> {
+    portable(source, width, height, source_stride, channels, has_alpha)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    pub(crate) static FORCE_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+fn portable(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    source_stride: i32,
+    channels: i32,
+    has_alpha: bool,
+) -> Result<(Vec<u8>, i32), String> {
     if width <= 0 || height <= 0 || !(channels == 3 || channels == 4) {
         return Err("The decoder returned invalid pixel dimensions or channel count.".to_string());
     }
@@ -171,5 +212,47 @@ pub(crate) fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
         channel
     } else {
         ((u16::from(channel) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_conversion_matches_portable_with_padding_and_tails() {
+        for (channels, alpha) in [(3, false), (4, false), (4, true)] {
+            for width in (1..=67).chain([257, 1919]) {
+                let stride = channels * width + 5;
+                // Deliberately misalign the start and omit final-row padding.
+                let bytes: Vec<u8> = (0..stride * 5 - 4)
+                    .map(|i| (i * 53 + i / 7) as u8)
+                    .collect();
+                let src = &bytes[1..];
+                let expected = portable(src, width, 5, stride, channels, alpha).unwrap();
+                assert_eq!(
+                    to_cairo_pixels(src, width, 5, stride, channels, alpha).unwrap(),
+                    expected
+                );
+                assert!(to_cairo_pixels(&src[1..], width, 5, stride, channels, alpha).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn all_alpha_and_channel_pairs_round_identically() {
+        let mut src = Vec::new();
+        let mut expected = Vec::new();
+        for a in 0..=255u8 {
+            for c in 0..=255u8 {
+                src.extend([c, 255 - c, 255, a]);
+                let scale = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+                expected.extend([a, scale(255 - c), scale(c), a]);
+            }
+        }
+        assert_eq!(
+            to_cairo_pixels(&src, 256, 256, 1024, 4, true).unwrap().0,
+            expected
+        );
     }
 }

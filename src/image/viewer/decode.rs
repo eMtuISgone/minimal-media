@@ -122,3 +122,6 @@ mod tests {
         assert_eq!(preview_source(3000, 4000, 4096), None);
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod benchmark;
