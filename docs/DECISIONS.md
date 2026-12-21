@@ -364,3 +364,15 @@ shared surfaces once and discard contiguous runs of distant steps to keep
 operation indices and the saved revision valid. During Blur and Pixelate
 drags, cache up to 32 MiB of filtered tile pixels with a two-cell border.
 Commit strokes from the unchanged source to avoid sampling earlier tiles.
+
+## Pixel conversion performance experiments
+
+Use the same conversion code in the application and standalone benchmark.
+Record a portable pilot before comparing portable, AVX2, portable PGO and
+AVX2 PGO on the same runner per OS. Train profiles separately on 1279×719
+and 4096×3072 buffers with a different seed. Measure 1920×1080 and 6000×4000
+in four balanced rounds, each with one warmup and three timed calls per case.
+Exclude the pilot from medians and compare output fingerprints across builds.
+Portable builds may already use SIMD. Treat these results as evidence for
+individual conversion paths only. A release-wide CPU requirement or PGO
+profile needs separate compatibility and application-level testing.

@@ -87,6 +87,10 @@ Notes:
   Release tags run CI and package Linux and Windows before publishing.
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
+The standalone pixel harness imports `src/image/pixels/buffer.rs` directly.
+Keep this module independent of GTK. Use the Pixel benchmarks workflow for
+performance comparisons and retain the portable default in release builds.
+
 ## 4. Code map
 
 ```text
