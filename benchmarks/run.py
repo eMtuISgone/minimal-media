@@ -4,6 +4,7 @@ from pathlib import Path
 from statistics import median
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 
@@ -61,7 +62,18 @@ with tempfile.TemporaryDirectory() as directory, (report / "samples.csv").open("
         binary = work / (name + suffix)
         run(*cmd, "--emit=link,asm", "--out-dir", work)
         (work / ("pixels" + suffix)).replace(binary)
-        (work / "pixels.s").replace(report / (name + ".s"))
+        assembly = report / (name + ".s")
+        shutil.copyfile(work / "pixels.s", assembly)
+        # Diagnostic only. Static counts cover the driver and standard library too.
+        lines = assembly.read_text(errors="replace").splitlines()
+        ops = ("pshufb", "pmullw", "pmulhuw", "punpcklbw")
+        for op in ops:
+            matches = [line for line in lines if op in line]
+            print(name, op, len(matches), "YMM", sum("ymm" in line for line in matches))
+        for i, line in enumerate(lines):
+            if "pmullw" in line and "ymm" in line:
+                print("vector loop", name, " ".join(x.strip() for x in lines[i-3:i+7]))
+                break
         if name == "baseline":
             measure(name, "pilot")
             print("Pilot ms", {k: round(median(v), 2) for k, v in samples.items()}, flush=True)
