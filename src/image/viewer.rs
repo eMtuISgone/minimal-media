@@ -9,14 +9,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
 use gtk::cairo::{Context, Filter, Format, ImageSurface};
 use gtk::gdk;
-use gtk::glib::SourceId;
+
 use gtk::prelude::*;
 use gtk::{DrawingArea, Label, Overlay};
 use tracing::{debug, warn};
@@ -30,7 +30,6 @@ const MIN_ZOOM_FLOOR: f64 = 0.01;
 const MAX_ZOOM: f64 = 16.0;
 const FULL_RESOLUTION_ZOOM_THRESHOLD: f64 = 1.05;
 const INTERRUPTED_DECODE_DELAY: Duration = Duration::from_millis(55);
-const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 struct DecodeRequest {
     path: PathBuf,
@@ -97,7 +96,8 @@ struct WorkerQueue {
     foreground: Option<DecodeRequest>,
     prefetch: Option<DecodeRequest>,
     generation: u64,
-    active: bool,
+    ready: VecDeque<DecodeResponse>,
+    waiter: Option<Waker>,
     closed: bool,
 }
 
@@ -116,16 +116,13 @@ impl WorkerQueue {
 
     fn clear_pending(&mut self, generation: u64) {
         self.generation = generation;
+        self.ready.clear();
         self.foreground = None;
         self.prefetch = None;
     }
 
     fn pop_next(&mut self) -> Option<DecodeRequest> {
         self.foreground.take().or_else(|| self.prefetch.take())
-    }
-
-    fn is_busy(&self) -> bool {
-        self.active || self.foreground.is_some() || self.prefetch.is_some()
     }
 }
 
@@ -151,6 +148,9 @@ impl Default for ViewState {
     }
 }
 
+#[cfg(feature = "image-edit")]
+type EditReady = Box<dyn FnOnce(ImageSurface)>;
+
 struct ImageViewerInner {
     overlay: Overlay,
     area: DrawingArea,
@@ -162,8 +162,9 @@ struct ImageViewerInner {
     generation: Cell<u64>,
     full_res_requested_for: RefCell<Option<PathBuf>>,
     worker_queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
-    response_rx: RefCell<Receiver<DecodeResponse>>,
-    poll_source: RefCell<Option<SourceId>>,
+    started: Cell<bool>,
+    #[cfg(feature = "image-edit")]
+    edit_ready: RefCell<Option<EditReady>>,
 }
 
 /// Interactive image viewer widget backed by a single background decode worker.
@@ -192,16 +193,6 @@ impl ImageViewer {
         overlay.add_overlay(&status);
 
         let worker_queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
-        let worker_shared = Arc::clone(&worker_queue);
-        let (response_tx, response_rx) = mpsc::channel::<DecodeResponse>();
-
-        if let Err(error) = thread::Builder::new()
-            .name("image-decode-worker".to_string())
-            .spawn(move || decode_worker(worker_shared, response_tx))
-        {
-            warn!(%error, "Could not spawn image decode worker thread");
-        }
-
         let inner = Rc::new(ImageViewerInner {
             overlay,
             area,
@@ -213,8 +204,9 @@ impl ImageViewer {
             generation: Cell::new(0),
             full_res_requested_for: RefCell::new(None),
             worker_queue,
-            response_rx: RefCell::new(response_rx),
-            poll_source: RefCell::new(None),
+            started: Cell::new(false),
+            #[cfg(feature = "image-edit")]
+            edit_ready: RefCell::new(None),
         });
 
         inner.install_drawing();
@@ -262,7 +254,7 @@ impl ImageViewer {
     }
 
     /// Loads `path` into the viewer. Large images decode a preview first; full
-    /// resolution is requested only after the user zooms beyond that preview.
+    /// resolution is requested when zooming beyond it or opening the editor.
     pub fn load(&self, path: PathBuf) {
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
@@ -325,6 +317,51 @@ impl ImageViewer {
         });
     }
 
+    /// Reuse only native raster pixels. The viewer rasterizes SVG at preview size.
+    #[cfg(feature = "image-edit")]
+    pub(crate) fn prepare_edit(&self, path: PathBuf, ready: impl FnOnce(ImageSurface) + 'static) {
+        let inner = &self.inner;
+        if inner.current_path.borrow().as_ref() != Some(&path)
+            || inner.edit_ready.borrow().is_some()
+        {
+            return;
+        }
+        inner.cache.borrow_mut().clear();
+        let svg = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let full = inner
+            .current_image
+            .borrow()
+            .as_ref()
+            .filter(|i| !svg && i.is_full_res && i.path == path)
+            .map(|i| i.surface.clone());
+        if let Some(surface) = full {
+            inner.generation.set(inner.generation.get().wrapping_add(1));
+            inner.clear_pending_decodes();
+            ready(surface);
+            return;
+        }
+        inner.status.set_text("Opening editor…");
+        inner.status.set_visible(true);
+        // A zoom request already in flight can supply the very same pixels.
+        if inner.full_res_requested_for.borrow().as_ref() != Some(&path) {
+            inner.generation.set(inner.generation.get().wrapping_add(1));
+            inner.clear_pending_decodes();
+            *inner.full_res_requested_for.borrow_mut() = Some(path.clone());
+            if !inner.enqueue_decode(DecodeRequest {
+                path,
+                max_size: None,
+                generation: inner.generation.get(),
+                is_prefetch: false,
+            }) {
+                inner.full_res_requested_for.take();
+                return;
+            }
+        }
+        inner.edit_ready.replace(Some(Box::new(ready)));
+    }
+
     pub fn fit(&self) {
         self.inner.fit();
     }
@@ -356,7 +393,7 @@ impl ImageViewer {
         *self.inner.current_image.borrow_mut() = None;
         *self.inner.full_res_requested_for.borrow_mut() = None;
         self.inner.cache.borrow_mut().clear();
-        self.inner.drain_available_responses();
+
         self.inner.area.queue_draw();
     }
 
@@ -596,70 +633,64 @@ impl ImageViewerInner {
     }
 
     fn clear_pending_decodes(&self) {
+        #[cfg(feature = "image-edit")]
+        self.edit_ready.take();
         if let Ok(mut queue) = self.worker_queue.0.lock() {
             queue.clear_pending(self.generation.get());
         }
     }
 
-    fn enqueue_decode(self: &Rc<Self>, request: DecodeRequest) {
-        if let Ok(mut queue) = self.worker_queue.0.lock() {
-            if queue.closed {
-                return;
-            }
-            queue.push(request);
-            self.worker_queue.1.notify_one();
-        }
-        self.ensure_poll_timer();
-    }
-
-    fn ensure_poll_timer(self: &Rc<Self>) {
-        if self.poll_source.borrow().is_some() {
-            return;
-        }
-
-        let weak = Rc::downgrade(self);
-        let source_id = gtk::glib::timeout_add_local(POLL_INTERVAL, move || {
-            let Some(inner) = weak.upgrade() else {
-                return gtk::glib::ControlFlow::Break;
-            };
-            if inner.drain_responses() {
-                gtk::glib::ControlFlow::Continue
-            } else {
-                *inner.poll_source.borrow_mut() = None;
-                gtk::glib::ControlFlow::Break
-            }
-        });
-        *self.poll_source.borrow_mut() = Some(source_id);
-    }
-
-    fn drain_responses(&self) -> bool {
-        if !self.drain_available_responses() {
+    fn enqueue_decode(self: &Rc<Self>, request: DecodeRequest) -> bool {
+        if !self.started.get() && !self.start_worker() {
+            self.status.set_text("Could not start image decoder.");
+            self.status.set_visible(true);
             return false;
         }
-
-        let busy = self
-            .worker_queue
-            .0
-            .lock()
-            .map(|queue| queue.is_busy())
-            .unwrap_or(false);
-        if !busy {
-            // The worker sends under the queue lock. Re-drain after observing
-            // idle so a final response cannot race the poll timer stopping.
-            let _ = self.drain_available_responses();
+        let Ok(mut queue) = self.worker_queue.0.lock() else {
+            return false;
+        };
+        if queue.closed {
+            return false;
         }
-        busy
+        queue.push(request);
+        self.worker_queue.1.notify_one();
+        true
     }
 
-    fn drain_available_responses(&self) -> bool {
-        loop {
-            let response = match self.response_rx.borrow().try_recv() {
-                Ok(response) => response,
-                Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => return false,
-            };
-            self.handle_response(response);
+    fn start_worker(self: &Rc<Self>) -> bool {
+        let shared = Arc::clone(&self.worker_queue);
+        if let Err(error) = thread::Builder::new()
+            .name("image-decode-worker".to_string())
+            .spawn(move || decode_worker(shared))
+        {
+            warn!(%error, "Could not spawn image decoder");
+            return false;
         }
+        self.started.set(true);
+        let weak = Rc::downgrade(self);
+        let shared = Arc::clone(&self.worker_queue);
+        gtk::glib::MainContext::default().spawn_local(async move {
+            // Register and check under one lock so completion cannot be missed.
+            while let Some(response) = std::future::poll_fn(|cx| {
+                let Ok(mut queue) = shared.0.lock() else {
+                    return Poll::Ready(None);
+                };
+                if queue.closed {
+                    return Poll::Ready(None);
+                }
+                if let Some(response) = queue.ready.pop_front() {
+                    return Poll::Ready(Some(response));
+                }
+                queue.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+            {
+                let Some(inner) = weak.upgrade() else { break };
+                inner.handle_response(response);
+            }
+        });
+        true
     }
 
     fn handle_response(&self, response: DecodeResponse) {
@@ -671,6 +702,15 @@ impl ImageViewerInner {
             return;
         }
 
+        if is_current && !response.is_prefetch {
+            self.full_res_requested_for.take();
+        }
+        #[cfg(feature = "image-edit")]
+        let ready = if is_current && !response.is_prefetch {
+            self.edit_ready.take()
+        } else {
+            None
+        };
         match response.result {
             Ok(raw) => {
                 let surface = match ImageSurface::create_for_data(
@@ -691,6 +731,22 @@ impl ImageViewerInner {
                     }
                 };
 
+                #[cfg(feature = "image-edit")]
+                let edit = ready.map(|callback| (callback, surface.clone()));
+                #[cfg(feature = "image-edit")]
+                if raw
+                    .path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                    && self.current_image.borrow().is_some()
+                {
+                    // Keep the viewer's independently scaled SVG preview.
+                    if let Some((callback, original)) = edit {
+                        self.status.set_visible(false);
+                        callback(original);
+                        return;
+                    }
+                }
                 let cached = CachedImage {
                     path: raw.path.clone(),
                     surface,
@@ -712,6 +768,10 @@ impl ImageViewerInner {
                     *self.current_image.borrow_mut() = Some(cached);
                     self.status.set_visible(false);
                     self.area.queue_draw();
+                    #[cfg(feature = "image-edit")]
+                    if let Some((callback, original)) = edit {
+                        callback(original);
+                    }
                 } else {
                     self.insert_into_cache(cached);
                 }
@@ -719,7 +779,6 @@ impl ImageViewerInner {
             Err(error) => {
                 if is_current {
                     warn!(path = %response.path.display(), %error, "Image decode failed");
-                    *self.current_image.borrow_mut() = None;
                     self.status
                         .set_text(&format!("Could not decode image.\n{error}"));
                     self.status.set_visible(true);
@@ -746,11 +805,11 @@ impl ImageViewerInner {
 
 impl Drop for ImageViewerInner {
     fn drop(&mut self) {
-        if let Some(source_id) = self.poll_source.borrow_mut().take() {
-            source_id.remove();
-        }
         if let Ok(mut queue) = self.worker_queue.0.lock() {
             queue.closed = true;
+            if let Some(waiter) = queue.waiter.take() {
+                waiter.wake();
+            }
             queue.clear_pending(self.generation.get());
             self.worker_queue.1.notify_one();
         }
@@ -821,7 +880,7 @@ fn cairo_argb32_to_rgba_bytes(
     Ok((pixels, stride as usize))
 }
 
-fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>, response_tx: Sender<DecodeResponse>) {
+fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>) {
     let (lock, condvar) = &*shared;
     loop {
         let request = {
@@ -840,7 +899,7 @@ fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>, response_tx: Sender
             let Some(request) = queue.pop_next() else {
                 continue;
             };
-            queue.active = true;
+
             request
         };
 
@@ -854,7 +913,7 @@ fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>, response_tx: Sender
         let Ok(mut queue) = lock.lock() else {
             break;
         };
-        queue.active = false;
+
         if queue.cancelled(request.generation) {
             // After an interrupted load, coalesce key repeats before opening
             // another file. The deadline is fixed so holding a key cannot
@@ -873,8 +932,10 @@ fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>, response_tx: Sender
                 is_prefetch: request.is_prefetch,
                 result,
             };
-            if response_tx.send(response).is_err() {
-                break;
+            queue.ready.push_back(response);
+            if let Some(waiter) = queue.waiter.take() {
+                drop(queue);
+                waiter.wake();
             }
         }
     }

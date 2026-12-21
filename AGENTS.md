@@ -166,11 +166,13 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 
 ### Image viewer & editor (`src/image/`)
 
-- `viewer.rs`: One named worker thread (`image-decode-worker`) with a
-  coalescing `WorkerQueue` (1 foreground slot + 1 prefetch slot). Raster images
+- `viewer.rs`: Start `image-decode-worker` on the first request. Coalesce requests
+  in `WorkerQueue` (1 foreground slot + 1 prefetch slot) and wake the GTK task on
+  completion. Clear pending edits when navigation changes. Raster images
   use EXIF orientation and bilinear scaling to fit `2560×1440`. JPEG previews
   at 12 MP and above request a reduced decode first to limit peak memory.
-  Full resolution loads at `1.05x` zoom and in the editor. SVGs
+  Full resolution loads at `1.05x` zoom and in the editor. Clear cached
+  previews on edit and share immutable native raster pixels when possible. SVGs
   rasterize via `Pixbuf::from_file_at_scale` up to preview bounds. Cache holds
   up to 3 preview surfaces within a 32 MiB pixel budget. Reserve space before
   prefetching during image navigation. Release the current image and previews
@@ -192,7 +194,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     first result and returns focus to the current draft.
   - Read clipboard images on Ctrl+V only. File and clipboard insertion share
     cancellation and placement. Retain at most 2048 pixels per edge. Keep one
-    shared Cairo surface per insertion. Resize proportionally with corner handles or right-drag.
+    shared Cairo surface per insertion. Limit unique, history-only image pixels
+    to 128 MiB across undo and redo and preserve contiguous steps near the
+    current revision. Resize proportionally with corner handles or right-drag.
   - The editor replaces the viewer header. Group Done, Save and history on
     the left, tools and color in the center, and rotate, privacy and fullscreen
     on the right. Keep Crop and drawing toggles independent. Clicking the
@@ -210,7 +214,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     Group Blur and Pixelate under Freehand. Show a zoom-aware diameter ring.
     Pens and shapes start at 10 px with independent settings. Effects share a separate
     width and keep independent strengths.
-    Sample earlier edits on a canvas-aligned grid. Keep only the path and
+    Sample earlier edits on a canvas-aligned grid. Cache up to 32 MiB of
+    filtered tile pixels for one live stroke. Keep only the path and
     settings in history. Replay filters before subsequent crops.
   - Eraser starts at 96 px and replaces the palette with shape, width and opacity controls. Share
     original pixels across strokes. Restore them once per stroke in the

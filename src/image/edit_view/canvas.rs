@@ -15,7 +15,7 @@ use crate::image::edit_model::{
     CanvasPoint, CropRect, EditOp, EffectStroke, EraseStroke, InsertedImage,
 };
 use crate::image::edit_render::{
-    draw_arrow, draw_ellipse, draw_freehand, draw_rect, effects, erase, sample_surface_color,
+    draw_arrow, draw_ellipse, draw_freehand, draw_rect, erase, sample_surface_color,
 };
 
 const MIN_ZOOM_FLOOR: f64 = 0.05;
@@ -231,7 +231,7 @@ impl ImageEditorInner {
             Some(DrawTool::Freehand) => {
                 if let Some(pt) = self.widget_to_canvas_point(start_x, start_y) {
                     let draft = if self.brushes.uses_effect() {
-                        LiveDraft::Effect(self.brushes.start_effect(pt))
+                        LiveDraft::Effect(self.brushes.start_effect(pt), Default::default())
                     } else {
                         LiveDraft::Freehand { points: vec![pt] }
                     };
@@ -305,7 +305,8 @@ impl ImageEditorInner {
                         stroke.points.push(pt);
                     }
                 }
-                LiveDraft::Freehand { points } | LiveDraft::Effect(EffectStroke { points, .. }) => {
+                LiveDraft::Freehand { points }
+                | LiveDraft::Effect(EffectStroke { points, .. }, _) => {
                     let far_enough = points
                         .last()
                         .is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 1.5);
@@ -359,7 +360,7 @@ impl ImageEditorInner {
                             }
                         }
                         LiveDraft::Freehand { points }
-                        | LiveDraft::Effect(EffectStroke { points, .. }) => points.push(pt),
+                        | LiveDraft::Effect(EffectStroke { points, .. }, _) => points.push(pt),
                     }
                 }
             }
@@ -373,7 +374,10 @@ impl ImageEditorInner {
         let line_width = self.stroke_width.value();
 
         match finished {
-            LiveDraft::Effect(stroke) => self.push_op(EditOp::Effect(stroke)),
+            LiveDraft::Effect(stroke, cache) => {
+                drop(cache);
+                self.push_op(EditOp::Effect(stroke));
+            }
             LiveDraft::Erase(stroke) => self.push_op(EditOp::Erase(stroke)),
             LiveDraft::Crop { start, end } => {
                 let dims = self
@@ -611,11 +615,11 @@ impl ImageEditorInner {
                     let _ = erase(cr, stroke);
                     cr.restore().ok();
                 }
-                LiveDraft::Effect(stroke) => {
+                LiveDraft::Effect(stroke, cache) => {
                     cr.save().ok();
                     cr.rectangle(0., 0., sw.into(), sh.into());
                     cr.clip();
-                    let _ = effects::apply(cr, surface, gtk::cairo::Matrix::identity(), stroke);
+                    let _ = cache.borrow_mut().draw(cr, surface, stroke);
                     cr.restore().ok();
                 }
                 LiveDraft::Freehand { points } => {

@@ -68,6 +68,18 @@ pub(in crate::image) fn apply(
     let y = ((y0 / step).floor() - 2.) * step;
     let w = ((x1 - x) / step).ceil() as i32 + 2;
     let h = ((y1 - y) / step).ceil() as i32 + 2;
+    let pattern = sample_pattern(source, matrix, stroke, (x, y), (w, h))?;
+    paint(cr, &pattern)
+}
+
+fn sample_pattern(
+    source: &Surface,
+    matrix: Matrix,
+    stroke: &EffectStroke,
+    (x, y): (f64, f64),
+    (w, h): (i32, i32),
+) -> Result<SurfacePattern, String> {
+    let step = cell_size(stroke);
     let mut sample = ImageSurface::create(Format::ARgb32, w, h).map_err(|e| e.to_string())?;
     {
         let target = Context::new(&sample).map_err(|e| e.to_string())?;
@@ -96,7 +108,106 @@ pub(in crate::image) fn apply(
     inverse.translate(-x, -y);
     pattern.set_matrix(inverse);
     pattern.set_filter(filter);
-    paint(cr, &pattern)
+    Ok(pattern)
+}
+
+// Only live previews use tiles. A committed operation must sample all source
+// pixels before painting in place, otherwise later tiles would see earlier edits.
+const TILE: i32 = 128;
+const PADDED: i32 = TILE + 4;
+const MAX_TILES: usize = (32 * 1024 * 1024) / (PADDED * PADDED * 4) as usize;
+
+#[derive(Debug, Default, Clone)]
+pub(in crate::image) struct BrushCache {
+    indexed: usize,
+    tiles: std::collections::BTreeMap<(i32, i32), BrushTile>,
+}
+
+#[derive(Debug, Clone)]
+struct BrushTile {
+    first: usize,
+    last: usize,
+    pattern: Option<SurfacePattern>,
+}
+
+impl BrushCache {
+    pub(in crate::image) fn draw(
+        &mut self,
+        cr: &Context,
+        source: &ImageSurface,
+        stroke: &EffectStroke,
+    ) -> Result<(), String> {
+        let step = cell_size(stroke);
+        let side = step * f64::from(TILE);
+        let radius = stroke.width * 0.5 + 1.;
+        let tile = |n: f64| (n.max(0.) / side).floor() as i32;
+        // Index only newly appended segments. Subdivide long diagonal moves
+        // so their bounding rectangles don't allocate a screenful of tiles.
+        for i in self.indexed..stroke.points.len() {
+            let a = stroke.points[i.saturating_sub(1)];
+            let b = stroke.points[i];
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let n = (dx.abs().max(dy.abs()) / side).ceil().max(1.) as usize;
+            let (mut x, mut y) = (a.x, a.y);
+            for j in 1..=n {
+                let t = j as f64 / n as f64;
+                let (nx, ny) = (a.x + dx * t, a.y + dy * t);
+                for tx in
+                    tile(x.min(nx) - radius)..=tile((x.max(nx) + radius).min(source.width().into()))
+                {
+                    for ty in tile(y.min(ny) - radius)
+                        ..=tile((y.max(ny) + radius).min(source.height().into()))
+                    {
+                        self.tiles
+                            .entry((tx, ty))
+                            .or_insert_with(|| BrushTile {
+                                first: i.saturating_sub(1),
+                                last: i,
+                                pattern: None,
+                            })
+                            .last = i;
+                    }
+                }
+                (x, y) = (nx, ny);
+            }
+        }
+        self.indexed = stroke.points.len();
+        let (left, top, right, bottom) = cr.clip_extents().map_err(|e| e.to_string())?;
+        let mut retained = 0;
+        for (&(tx, ty), tile) in &mut self.tiles {
+            let (x, y) = (f64::from(tx) * side, f64::from(ty) * side);
+            if x >= right || y >= bottom || x + side <= left || y + side <= top {
+                tile.pattern = None;
+                continue;
+            }
+            let pattern = match tile.pattern.take() {
+                Some(pattern) => pattern,
+                None => sample_pattern(
+                    source,
+                    Matrix::identity(),
+                    stroke,
+                    (x - 2. * step, y - 2. * step),
+                    (PADDED, PADDED),
+                )?,
+            };
+            if retained < MAX_TILES {
+                tile.pattern = Some(pattern.clone());
+                retained += 1;
+            }
+            cr.save().map_err(|e| e.to_string())?;
+            // Adjacent clips must meet at a device pixel even under zoom.
+            let aa = cr.antialias();
+            cr.set_antialias(gtk::cairo::Antialias::None);
+            cr.rectangle(x, y, side, side);
+            cr.clip();
+            cr.set_antialias(aa);
+            stroke_path(cr, &stroke.points[tile.first..=tile.last], stroke.width);
+            let result = paint(cr, &pattern);
+            cr.restore().map_err(|e| e.to_string())?;
+            result?;
+        }
+        Ok(())
+    }
 }
 
 fn paint(cr: &Context, pattern: &SurfacePattern) -> Result<(), String> {
@@ -152,6 +263,52 @@ mod tests {
             width: 32.,
             effect,
             strength: 16,
+        }
+    }
+
+    #[test]
+    fn tiled_preview_matches_committed_sampling_at_seams() {
+        for effect in [Effect::Blur, Effect::Pixelate] {
+            let image = || ImageSurface::create(Format::ARgb32, 640, 96).unwrap();
+            let original = image();
+            let cr = Context::new(&original).unwrap();
+            cr.set_source_rgb(1., 0.4, 0.);
+            cr.rectangle(254., 0., 260., 96.);
+            cr.fill().unwrap();
+            let mut stroke = EffectStroke {
+                effect,
+                points: vec![CanvasPoint::new(12., 48.), CanvasPoint::new(200., 48.)],
+                strength: 1,
+                width: 30.,
+            };
+            let mut cache = BrushCache::default();
+            cache
+                .draw(&Context::new(image()).unwrap(), &original, &stroke)
+                .unwrap();
+            assert_eq!(cache.tiles.len(), 1);
+            stroke
+                .points
+                .extend([CanvasPoint::new(400., 48.), CanvasPoint::new(620., 48.)]);
+            let preview = image();
+            cache
+                .draw(&Context::new(&preview).unwrap(), &original, &stroke)
+                .unwrap();
+            assert_eq!(cache.tiles.len(), 3);
+            let expected = image();
+            apply(
+                &Context::new(&expected).unwrap(),
+                &original,
+                Matrix::identity(),
+                &stroke,
+            )
+            .unwrap();
+            for x in 0..640 {
+                assert_eq!(
+                    pixel(&preview, x, 48),
+                    pixel(&expected, x, 48),
+                    "{effect:?} at {x}"
+                );
+            }
         }
     }
 

@@ -376,6 +376,19 @@ enum Action {
     ReplaceText(usize, Box<EditOp>),
 }
 
+const HISTORY_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+impl Action {
+    fn image(&self) -> Option<&gtk::cairo::ImageSurface> {
+        if let Self::Insert(_, op) | Self::Push(op) = self {
+            if let EditOp::Image { image, .. } = op.as_ref() {
+                return Some(&image.0);
+            }
+        }
+        None
+    }
+}
+
 /// Ordered list of editing operations with Undo/Redo/Reset and save-state tracking.
 #[derive(Debug, Clone)]
 pub struct EditDocument {
@@ -386,6 +399,7 @@ pub struct EditDocument {
     redo_stack: Vec<(Action, u64)>,
     saved_revision: u64,
     next_revision: u64,
+    base_revision: u64,
 }
 
 impl EditDocument {
@@ -398,6 +412,7 @@ impl EditDocument {
             redo_stack: Vec::new(),
             saved_revision: 0,
             next_revision: 1,
+            base_revision: 0,
         }
     }
 
@@ -409,7 +424,9 @@ impl EditDocument {
         if self.ops.is_empty() {
             return 0;
         }
-        self.history.last().map_or(0, |(_, rev)| *rev)
+        self.history
+            .last()
+            .map_or(self.base_revision, |(_, rev)| *rev)
     }
 
     /// Returns `true` when the current edit state differs from the last saved
@@ -444,8 +461,54 @@ impl EditDocument {
     fn record(&mut self, inverse: Action) {
         let rev = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
-        self.history.push((inverse, rev));
         self.redo_stack.clear();
+        self.remember(inverse, rev, false);
+    }
+
+    fn remember(&mut self, inverse: Action, rev: u64, redo: bool) {
+        let adds_pixels = inverse.image().is_some();
+        let stack = if redo {
+            &mut self.redo_stack
+        } else {
+            &mut self.history
+        };
+        stack.push((inverse, rev));
+        if adds_pixels {
+            self.limit_history(HISTORY_IMAGE_BYTES);
+        }
+    }
+
+    fn limit_history(&mut self, mut bytes: usize) {
+        // Count each immutable surface once, excluding those still in use.
+        let mut seen = std::collections::HashSet::new();
+        for op in &self.ops {
+            if let EditOp::Image { image, .. } = op {
+                seen.insert(image.0.to_raw_none());
+            }
+        }
+        // Retain contiguous steps nearest the present. Dropping an isolated
+        // delete action would invalidate the indices of older operations.
+        let mut trim = |stack: &mut Vec<(Action, u64)>| {
+            for i in (0..stack.len()).rev() {
+                let Some(image) = stack[i].0.image() else {
+                    continue;
+                };
+                if seen.insert(image.to_raw_none()) {
+                    let cost = image.stride() as usize * image.height() as usize;
+                    if cost > bytes {
+                        let revision = stack[i].1;
+                        stack.drain(..=i);
+                        return Some(revision);
+                    }
+                    bytes -= cost;
+                }
+            }
+            None
+        };
+        if let Some(revision) = trim(&mut self.history) {
+            self.base_revision = revision;
+        }
+        trim(&mut self.redo_stack);
     }
 
     pub fn push(&mut self, op: EditOp) {
@@ -529,7 +592,7 @@ impl EditDocument {
             return false;
         };
         let inverse = self.apply(action);
-        self.redo_stack.push((inverse, rev));
+        self.remember(inverse, rev, true);
         true
     }
 
@@ -538,12 +601,13 @@ impl EditDocument {
             return false;
         };
         let inverse = self.apply(action);
-        self.history.push((inverse, rev));
+        self.remember(inverse, rev, false);
         true
     }
 
     pub fn reset(&mut self) {
         self.ops.clear();
+        self.base_revision = 0;
         self.history.clear();
         self.redo_stack.clear();
     }
@@ -915,6 +979,58 @@ mod tests {
         assert!(doc.undo());
         doc.push(EditOp::Rotate90Cw);
         assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn budget_counts_shared_pixels_once_and_preserves_revision_floor() {
+        use gtk::cairo::{Format, ImageSurface};
+        let mut doc = EditDocument::new(100, 100);
+        let op = EditOp::Image {
+            image: super::InsertedImage(ImageSurface::create(Format::ARgb32, 10, 10).unwrap()),
+            start: CanvasPoint::new(0., 0.),
+            end: CanvasPoint::new(10., 10.),
+        };
+        doc.push(EditOp::Rotate90Cw);
+        doc.push(op.clone());
+        doc.push(op);
+        assert!(doc.delete_object(1));
+        doc.limit_history(0);
+        assert!(doc.can_undo()); // pixels still active
+        assert!(doc.delete_object(1));
+        doc.limit_history(400);
+        assert_eq!(doc.history.len(), 5);
+        doc.mark_saved();
+        doc.push(EditOp::Rotate90Cw);
+        doc.limit_history(0);
+        assert!(doc.undo());
+        assert!(!doc.is_dirty());
+        assert!(!doc.can_undo());
+        assert!(doc.redo());
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn budget_discards_farthest_redo_before_the_next_step() {
+        use gtk::cairo::{Format, ImageSurface};
+        let mut doc = EditDocument::new(100, 100);
+        for size in [10, 20] {
+            doc.push(EditOp::Image {
+                image: super::InsertedImage(
+                    ImageSurface::create(Format::ARgb32, size, size).unwrap(),
+                ),
+                start: CanvasPoint::new(0., 0.),
+                end: CanvasPoint::new(10., 10.),
+            });
+        }
+        assert!(doc.undo());
+        assert!(doc.undo());
+        doc.limit_history(400);
+        assert!(doc.redo());
+        assert!(!doc.redo());
+        let EditOp::Image { image, .. } = &doc.ops[0] else {
+            panic!("missing image")
+        };
+        assert_eq!(image.0.width(), 10);
     }
 
     #[test]

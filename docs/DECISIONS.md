@@ -350,3 +350,17 @@ entries, and warn about retained JPEG comments or trailing content.
 Pin workflow actions and verify both Linux deployment tools before execution.
 Quote the executable path in desktop entries and omit synthetic test sources
 from the portable Windows runtime.
+
+## Editor memory and decoding
+
+Start the viewer worker on demand and deliver results through a GTK task
+woken by the worker. Opening the editor discards speculative previews, shares
+an immutable, full-resolution raster when available, or requests the native
+image on the same worker. Navigation invalidates outstanding requests. Keep
+SVG preview scaling independent of the editor.
+
+Bound inserted pixels held exclusively by undo and redo to 128 MiB. Count
+shared surfaces once and discard contiguous runs of distant steps to keep
+operation indices and the saved revision valid. During Blur and Pixelate
+drags, cache up to 32 MiB of filtered tile pixels with a two-cell border.
+Commit strokes from the unchanged source to avoid sampling earlier tiles.

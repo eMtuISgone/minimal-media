@@ -987,7 +987,7 @@ impl AppController {
     /// Routes the unified `Edit` header button to the appropriate editor for
     /// the currently open media item (ImageEditor for images, TrimPanel for
     /// audio and video).
-    fn toggle_contextual_edit(&self) {
+    fn toggle_contextual_edit(self: &Rc<Self>) {
         self.close_info();
         if self.pending_playback.borrow().is_some() {
             return;
@@ -1031,7 +1031,7 @@ impl AppController {
     fn set_editor_fullscreen_state(&self, _active: bool) {}
 
     #[cfg(feature = "image-edit")]
-    fn toggle_image_editor(&self) {
+    fn toggle_image_editor(self: &Rc<Self>) {
         if self.is_image_editor_open() {
             self.image_editor.request_close();
             return;
@@ -1044,20 +1044,30 @@ impl AppController {
             .filter(|item| item.kind == MediaKind::Image)
             .map(|item| item.path.clone());
         if let Some(path) = image_path {
-            match self.image_editor.open(path.clone()) {
-                Ok(()) => {
-                    self.image_editor
-                        .set_fullscreen_active(self.is_fullscreen());
-                    self.image_stack.set_visible_child_name("edit");
-                    self.header_bar.set_visible(false);
-                    self.content.set_cursor(None);
-                    self.update_navigation_buttons();
+            let weak = Rc::downgrade(self);
+            self.viewer.prepare_edit(path.clone(), move |surface| {
+                if let Some(controller) = weak.upgrade() {
+                    controller.open_editor_surface(path, surface);
                 }
-                Err(error) => {
-                    warn!(path = %path.display(), %error, "Could not open image in editor");
-                    self.viewer
-                        .show_message(&format!("Could not open image for editing.\n{error}"));
-                }
+            });
+        }
+    }
+
+    #[cfg(feature = "image-edit")]
+    fn open_editor_surface(&self, path: PathBuf, surface: gtk::cairo::ImageSurface) {
+        match self.image_editor.open_surface(path.clone(), surface) {
+            Ok(()) => {
+                self.image_editor
+                    .set_fullscreen_active(self.is_fullscreen());
+                self.image_stack.set_visible_child_name("edit");
+                self.header_bar.set_visible(false);
+                self.content.set_cursor(None);
+                self.update_navigation_buttons();
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "Could not open image in editor");
+                self.viewer
+                    .show_message(&format!("Could not open image for editing.\n{error}"));
             }
         }
     }

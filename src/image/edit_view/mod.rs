@@ -52,7 +52,10 @@ pub(super) enum DrawTool {
 
 #[derive(Debug, Clone)]
 pub(super) enum LiveDraft {
-    Effect(super::edit_model::EffectStroke),
+    Effect(
+        super::edit_model::EffectStroke,
+        RefCell<super::edit_render::effects::BrushCache>,
+    ),
     Erase(Box<super::edit_model::EraseStroke>),
     Crop {
         start: CanvasPoint,
@@ -481,7 +484,11 @@ impl ImageEditor {
     }
 
     pub fn open(&self, path: PathBuf) -> Result<(), String> {
-        self.inner.open(path)
+        self.inner.open(path.clone(), load_original_surface(&path)?)
+    }
+
+    pub(crate) fn open_surface(&self, path: PathBuf, surface: ImageSurface) -> Result<(), String> {
+        self.inner.open(path, surface)
     }
 
     pub fn close_and_clear(&self) {
@@ -718,8 +725,7 @@ impl ImageEditorInner {
         self.draw_tool.set(selected);
     }
 
-    fn open(&self, path: PathBuf) -> Result<(), String> {
-        let original = load_original_surface(&path)?;
+    fn open(&self, path: PathBuf, original: ImageSurface) -> Result<(), String> {
         let width = original.width();
         let height = original.height();
         let doc = EditDocument::new(width, height);

@@ -78,7 +78,7 @@ pub(super) fn decode_image(
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-    let (target, original_width, original_height) = if svg {
+    let (target, original_width, original_height) = if svg && request.max_size.is_some() {
         let (w, h) = request
             .max_size
             .unwrap_or((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT));
