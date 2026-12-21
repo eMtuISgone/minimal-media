@@ -162,12 +162,14 @@ jobs:
             - **Linux x86_64** — Make the AppImage executable and run it. Fira Sans is included.
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
-            ## What's new in 1.0.0
-            - Windows support and a redesigned toolbar with direct access to drawing tools.
-            - Edit text, move arrows, paste images, highlight, blur, pixelate and erase.
-            - Review EXIF data and save a separate copy with private fields removed.
-            - Keep multiple trim ranges, invert a selection and preview the combined result.
-            - Faster folder navigation, smaller JPEG previews and background image saving.
+            ## What's new in ${{ github.ref_name }}
+            - Opening the editor reuses full-resolution images or loads them in the background. Blur and Pixelate reuse filtered areas as you draw.
+            - Undo and redo keep up to 128 MiB of inserted image pixels beyond those in use. Older steps can expire when you reach this limit.
+            - Closing the window now gives you a chance to save edits or keep an export running.
+            - Trimming multiple ranges preserves audio timing and handles variable frame rates more accurately. Exported files appear without rescanning the folder.
+            - On Windows, playback stops before replacing the open file. For audio, wait for waveform analysis to finish before overwriting the source.
+            - EXIF cleanup checks embedded previews and nested metadata more carefully. It warns when JPEG comments or appended data may remain in the copy.
+            - Linux packaging now verifies the deployment tools. The installer handles paths with spaces and special characters.
 
             **SHA256SUMS.txt** contains checksums for all three packages.
           files: |
