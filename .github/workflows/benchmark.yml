@@ -1,0 +1,36 @@
+name: Pixel benchmarks
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/1.2.0]
+    paths:
+      - 'benchmarks/**'
+      - 'src/image/pixels/**'
+      - '.github/workflows/benchmark.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: llvm-tools-preview
+      - run: python benchmarks/run.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pixels-${{ matrix.os }}
+          path: target/pixel-report/
+          if-no-files-found: error
+          retention-days: 14
