@@ -1,0 +1,42 @@
+name: Viewer measurements
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/1.3.0]
+    paths: ['scripts/viewer-benchmark.py', '.github/workflows/viewer.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Prepare Linux viewer and GTK sink
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+            libgl1-mesa-dri xvfb xauth libxtst6
+          git clone --depth 1 --branch 0.15.4+fixup https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git target/sink
+          test "$(git -C target/sink rev-parse HEAD)" = c164a6696fcb0408f72a108e5f35ec25eb047464
+          cargo build --release --locked --bin mm
+          cargo build --locked --release --manifest-path target/sink/Cargo.toml -p gst-plugin-gtk4 --features dmabuf,waylandegl,x11egl,x11glx
+          mkdir target/plugin
+          cp target/sink/target/release/libgstgtk4.so target/plugin/
+      - name: Measure first visible pixels, navigation and idle
+        run: |
+          export VIEWER_PRIVATE_XVFB=1 GTK_A11Y=none GDK_BACKEND=x11 GST_PLUGIN_PATH_1_0="$PWD/target/plugin"
+          xvfb-run -a -s '-screen 0 1280x800x24' python3 -u scripts/viewer-benchmark.py
+          cat target/viewer-report.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: viewer-linux
+          path: target/viewer-report.json
+          if-no-files-found: error
+          retention-days: 14
