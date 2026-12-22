@@ -52,8 +52,8 @@ jobs:
 
       - name: Build gst-plugin-gtk4 for AppImage video sink
         run: |
-          git clone --depth 1 --branch 0.15.4 https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
-          test "$(git -C /tmp/gst-plugins-rs rev-parse HEAD)" = 1afff3711855238433862c0ce3bf34918e500386
+          git clone --depth 1 --branch 0.15.4+fixup https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
+          test "$(git -C /tmp/gst-plugins-rs rev-parse HEAD)" = c164a6696fcb0408f72a108e5f35ec25eb047464
           cargo build --release --locked --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
             -p gst-plugin-gtk4 --features dmabuf,waylandegl,x11egl,x11glx
 

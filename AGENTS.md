@@ -85,6 +85,9 @@ Notes:
   and verify it on a separate runner. Keep bundled fonts private to the app.
   Keep executable Linux packaging tools pinned and verify their SHA-256 hashes.
   Release tags run CI and package Linux and Windows before publishing.
+  Test both portable packages through H.264 playback on fresh runners.
+  Generate the fixture on the build runners only. Keep the AppImage scanner
+  and its dynamically loaded codecs on the bundled library path.
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
 The standalone pixel harness imports `src/image/pixels/buffer.rs` directly.
@@ -366,4 +369,5 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   always build cleanly.
 - Diagnostic environment variables: `MINIMAL_MEDIA_PLAYBIN` (`playbin` or
   `playbin3`), `MINIMAL_MEDIA_FORCE_SW_DECODERS=1`,
-  `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`.
+  `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`, `MINIMAL_MEDIA_VIDEO_CAPS=1`
+  (log negotiated video memory and formats on caps changes without mapping frames).

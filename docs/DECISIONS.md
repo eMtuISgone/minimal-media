@@ -394,3 +394,23 @@ rounding steps and replicated edges in Blur. Pack RGB over white and
 append RGBA in blocks with exact inverse alpha. Compare every channel and
 alpha combination against the original integer division. Keep the slower
 2×2 Pixelate sampler in the benchmark only.
+
+## Portable video playback and memory diagnostics
+
+Keep automatic decoder selection. A native CachyOS H.264 trace showed
+`vah264dec` and a GTK sink negotiating DMA-BUF with NV12 at 1920×1080,
+60000/1001 fps. Leave the working pipeline intact. With
+`MINIMAL_MEDIA_VIDEO_CAPS=1`, observe caps changes at the decoder output
+and GTK input without mapping video buffers or running per-frame callbacks.
+Endpoint caps alone cannot establish end-to-end zero-copy rendering.
+
+Build the AppImage GTK sink from pinned gst-plugins-rs 0.15.4+fixup with DMA-BUF,
+Wayland EGL and X11 EGL/GLX enabled. The v1.2.0 AppImage contained libavfilter
+and OpenH264 but its plugin scanner failed to find them on a clean host.
+Set the library search path in AppRun so the scanner and viewer both use it.
+
+Before publishing, launch the AppImage and Windows ZIP on separate fresh
+runners with a generated 90-frame H.264 MP4. Require negotiated caps, rendered
+video and end of stream. Record dropped frames without treating virtual display
+timings as hardware benchmarks. Windows GTK advertises GL and system memory.
+Check the actual negotiated formats before attempting a D3D11 interop path.

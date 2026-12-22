@@ -68,7 +68,7 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 <details>
 <summary><strong>Play audio and video</strong></summary>
 
-- Powered by GStreamer with lazy initialization (zero GStreamer overhead when viewing images) and hardware-accelerated video rendering.
+- GStreamer starts when you open audio or video. It selects a decoder automatically and can share video frames with GTK on supported hardware.
 - Rapid navigation skips speculative image loads and briefly defers playback so skipped clips do not each start a decoder.
 - The speaker icon toggles mute. The header displays the current media position and folder total as `[index ~ total]`. The interface uses the first available family in this order — Fira Sans, Noto Sans, Cantarell, system sans-serif.
 - Open **Tracks** with the mixer icon beside the time display to change audio or subtitles.
@@ -94,6 +94,24 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 - Ships with a `256x256` scalable SVG icon, Wayland `app_id` (`app.minimalmedia.viewer`), `.desktop` entry, and one-command default MIME registration.
 
 </details>
+
+## Check video memory on a development build
+
+Run the same video with automatic and software decoding. Close the viewer between runs.
+
+```bash
+env MINIMAL_MEDIA_VIDEO_CAPS=1 ./target/release/mm video.mp4
+env MINIMAL_MEDIA_VIDEO_CAPS=1 MINIMAL_MEDIA_FORCE_SW_DECODERS=1 ./target/release/mm video.mp4
+```
+
+For a development AppImage, substitute its path for `./target/release/mm`. On Windows use
+`cargo run --locked -- video.mp4` with the same environment variables in UCRT64.
+The software override applies to the default `playbin`.
+
+Compare the **Negotiated video caps** lines for the decoder (`src`) and GTK (`sink`).
+Matching `DMABuf` and `drm_format` values indicate a compatible shared-buffer path.
+`SystemMemory` with I420 at the decoder and RGB at GTK indicates a format conversion.
+These logs describe each endpoint. They cannot count copies inside the driver or compositor.
 
 ## Image decode benchmarks
 
