@@ -426,3 +426,10 @@ Keep the stock MSYS2 GTK sink for Windows. In the 1080p60 software playback
 but increased process CPU. The virtual Windows adapter exposed no D3D11 H.264
 decoder. Neither the GTK sink nor glupload advertised D3D11 memory input.
 Preserve automatic decoder selection and the existing Linux DMA-BUF path.
+
+## Application icon
+
+Use the high-contrast violet menu SVG for desktop installation, AppImage
+and the README. Export the same artwork at 16, 20, 24, 32, 40, 48, 64, 96,
+128 and 256 pixels as PNG entries in the Windows ICO. Link the icon resource
+into the portable launcher and viewer during packaging.

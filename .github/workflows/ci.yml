@@ -121,8 +121,13 @@ jobs:
       - name: Compile portable binaries
         if: &portable github.event_name == 'push' && (github.ref == 'refs/heads/windows' || github.ref == 'refs/heads/perf/1.3.0' || startsWith(github.ref, 'refs/tags/v'))
         run: |
-          cargo build --release --locked --bin mm
-          rustc --edition 2021 -C opt-level=s -C strip=symbols scripts/windows/launcher.rs -o target/launcher.exe
+          echo '1 ICON "data/icons/app.minimalmedia.viewer.ico"' > target/icon.rc
+          windres -i target/icon.rc -O coff -o target/icon.o
+          cargo rustc --release --locked --bin mm -- -C link-arg=target/icon.o
+          rustc --edition 2021 -C opt-level=s -C strip=symbols -C link-arg=target/icon.o scripts/windows/launcher.rs -o target/launcher.exe
+          for exe in target/release/mm.exe target/launcher.exe; do
+            objdump -h "$exe" | grep -F '.rsrc' || exit 1
+          done
           pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/packages.txt
           echo "UCRT_ROOT=$(cygpath -w /ucrt64)" >> "$GITHUB_ENV"
       - name: Generate H.264 playback fixture

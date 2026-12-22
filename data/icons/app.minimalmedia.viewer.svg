@@ -1,35 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Minimal Media — Menu</title>
   <defs>
-    <linearGradient id="bg-grad" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E2430"/>
-      <stop offset="100%" stop-color="#10131A"/>
+    <linearGradient id="violet" x1="0" y1="0" x2=".29" y2="1">
+      <stop stop-color="#791cdf"/>
+      <stop offset=".34" stop-color="#5e10bd"/>
+      <stop offset=".62" stop-color="#49088f"/>
+      <stop offset=".88" stop-color="#5810ae"/>
+      <stop offset="1" stop-color="#3b047d"/>
     </linearGradient>
-    <linearGradient id="border-grad" x1="20" y1="20" x2="236" y2="236" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3B4559"/>
-      <stop offset="100%" stop-color="#1F2532"/>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="12" y1="2" x2="25" y2="61">
+      <stop stop-color="#881ae7"/>
+      <stop offset=".2" stop-color="#c274ff"/>
+      <stop offset=".48" stop-color="#aa45ff"/>
+      <stop offset=".75" stop-color="#9530f5"/>
+      <stop offset="1" stop-color="#720fd9"/>
     </linearGradient>
-    <linearGradient id="accent-grad" x1="76" y1="68" x2="196" y2="188" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA"/>
-      <stop offset="55%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#2DD4BF"/>
+    <linearGradient id="play" x1="0" y1="0" x2=".42" y2="1">
+      <stop stop-color="#841ef0"/>
+      <stop offset=".45" stop-color="#6516ca"/>
+      <stop offset="1" stop-color="#390874"/>
     </linearGradient>
-    <linearGradient id="wave-grad" x1="64" y1="84" x2="64" y2="172" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#93C5FD"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+    <linearGradient id="light" x1="0" y1="0" x2=".42" y2="1">
+      <stop stop-color="#d193ff"/>
+      <stop offset=".42" stop-color="#ac4cff"/>
+      <stop offset="1" stop-color="#690ec6"/>
     </linearGradient>
-    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0284C7" flood-opacity="0.28"/>
-    </filter>
   </defs>
-
-  <rect x="16" y="16" width="224" height="224" rx="54" fill="url(#bg-grad)" stroke="url(#border-grad)" stroke-width="3"/>
-  <rect x="38" y="38" width="180" height="180" rx="34" stroke="#2A3242" stroke-width="2" stroke-dasharray="10 6"/>
-
-  <rect x="64" y="106" width="11" height="44" rx="5.5" fill="url(#wave-grad)" opacity="0.72"/>
-  <rect x="83" y="86" width="11" height="84" rx="5.5" fill="url(#wave-grad)" opacity="0.9"/>
-  <rect x="102" y="98" width="11" height="60" rx="5.5" fill="url(#wave-grad)"/>
-
-  <g filter="url(#glow)">
-    <path d="M128 84.5C128 78.6 134.5 75.0 139.5 78.1L195.5 121.6C200.2 124.5 200.2 131.5 195.5 134.4L139.5 177.9C134.5 181.0 128 177.4 128 171.5V84.5Z" fill="url(#accent-grad)"/>
-  </g>
+  <path fill="#020006" d="M4.4 2.1C23 7 41.8 15.35 60.05 31.23Q61 32 60.05 32.83C41.9 48.1 21.65 57.95 4.45 61.9C3.4 62.1 3.23 61.22 3.72 60.52L12.4 47.1Q12.77 46.5 13.49 46.22C22.6 42.49 31.6 37.32 38.9 32.42Q39.5 32 38.9 31.58C30.12 25.31 21.35 20.14 12.47 16.7Q11.77 16.44 11.4 15.86L3.7 3.47C3.21 2.68 3.48 1.89 4.4 2.1Z"/>
+  <path fill="url(#violet)" stroke="url(#rim)" stroke-width="1.55" stroke-linejoin="round" d="M7.65 5.29C24.23 10.1 40.97 17.81 56.94 32.04C41.05 45.33 24.22 54.02 7.65 58.69L14.15 48.7C24.16 44.57 33.81 39 43.21 32.04C33.43 24.43 23.24 18.66 13.36 14.76Z"/>
+  <path fill="#020006" d="M10.14 18.48C18.23 21.79 26.1 26 33.64 31.24Q34.74 32 33.64 32.76C26.12 37.98 18.15 42.3 10.14 45.53C9.25 45.89 8.91 45.31 9.1 44.44Q12.55 32 9.1 19.55C8.88 18.75 9.3 18.14 10.14 18.48Z"/>
+  <path fill="url(#play)" stroke="url(#light)" stroke-width="1.58" stroke-linejoin="round" d="M12.22 21.45Q14.96 32 12.22 42.55Q22.33 38.1 30.75 32Q22.15 25.7 12.22 21.45Z"/>
 </svg>

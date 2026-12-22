@@ -53,8 +53,21 @@ The report goes to `target/playback-report.json`. The next run replaces it.
 On CachyOS with Sway and GTK 4.24, a native H.264 clip negotiated
 `vah264dec → DMABuf (NV12) → gtk4paintablesink`. Both endpoints reported
 the same DRM modifier. With software decoding, `avdec_h264` and GTK both
-reported I420 in system memory. These observations establish the negotiated
-formats. They do not quantify CPU savings or establish end-to-end zero-copy.
+reported I420 in system memory. Medians of four timed runs per mode on
+the same machine were as follows.
+
+| Decoder | CPU (%) | RSS (MiB) | GPU video (%) | GPU render (%) | Caps (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Automatic, vah264dec | 13.60 | 225.36 | 18.25 | 19.28 | 679 |
+| Software, avdec_h264 | 47.54 | 273.73 | 0 | 6.60 | 516.5 |
+
+Automatic decoding used 71.4% less process CPU and 48.37 MiB less RSS.
+Negotiation took 162.5 ms longer. These figures compare decoder modes
+within one build. They cannot establish a speedup over a previous release.
+
+Both diagnostic passes logged `DmabufTextureBuilder` and zero explicit
+non-contiguous copies. Negotiated caps and builder counts alone cannot
+establish end-to-end zero-copy or frame delivery on the display.
 
 ## Windows interoperability
 
