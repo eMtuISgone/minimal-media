@@ -8,6 +8,15 @@ bench = run_path(str(Path(__file__).with_name("playback-benchmark.py")))
 
 
 class PlaybackTests(unittest.TestCase):
+    def test_diagnostic_is_not_a_count_of_all_copies(self):
+        self.assertIsNone(bench["texture_path"]("No debug data"))
+        trace = ("Buffer is not contiguous, copying\nCreated frame using MemoryTextureBuilder\n"
+                 "Created frame using MemoryTextureBuilder\nCreated frame using DmabufTextureBuilder")
+        self.assertEqual(bench["texture_path"](trace), {
+            "builders": {"MemoryTextureBuilder": 2, "DmabufTextureBuilder": 1},
+            "noncontiguous_copies": 1,
+        })
+
     def test_caps(self):
         log = ('Negotiated video caps element=vah264dec0 \x1b[3mpad\x1b[0m="src" '
                'memory="DMABuf" format="DMA_DRM" drm_format="NV12:0x0100000000000002"\n'

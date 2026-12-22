@@ -1,5 +1,6 @@
 """Measure only the viewer process. Run from the repository root after a release build."""
 import argparse
+from collections import Counter
 import csv
 import ctypes as c
 import json
@@ -137,14 +138,22 @@ def caps(log):
     return result
 
 
-def run(args, mode, folder):
+def texture_path(trace):
+    builders = Counter(re.findall(r"Created frame using (\w+TextureBuilder)", trace))
+    if not builders:
+        return None
+    return dict(builders=dict(builders), noncontiguous_copies=trace.count("Buffer is not contiguous, copying"))
+
+
+def run(args, mode, folder, *, diagnose=False):
     output = folder / "viewer.log"
     trace = folder / "frames.log"
     env = dict(os.environ, MINIMAL_MEDIA_VIDEO_CAPS="1", MINIMAL_MEDIA_PLAYBIN="playbin",
                MINIMAL_MEDIA_FORCE_SW_DECODERS=str(int(mode == "software")),
                GST_REGISTRY_1_0=str(folder / (mode + ".bin")), GST_DEBUG_NO_COLOR="1")
-    if args.eos:
-        env.update(GST_DEBUG="basesink:5", GST_DEBUG_FILE=str(trace))
+    # Keep per-frame tracing out of timed samples. The diagnostic run also warms the registry.
+    env.update(GST_DEBUG="gtk4paintablesink:5,basesink:5" if diagnose else "0",
+               GST_DEBUG_FILE=str(trace))
     if mode == "alternate":
         env["GST_PLUGIN_PATH_1_0"] = str(args.alternate.resolve())
     with output.open("wb") as log:
@@ -164,7 +173,7 @@ def run(args, mode, folder):
                 time.sleep(0.02)
             ready = round((time.monotonic() - started) * 1000)
             time.sleep(1)
-            result = sample(player, folder, 5)
+            result = {} if diagnose else sample(player, folder, 5)
             text = read()
             if "reached end of stream" in text or caps(text) != path:
                 raise RuntimeError("Use a video longer than 7 seconds with stable caps")
@@ -182,12 +191,14 @@ def run(args, mode, folder):
                 except subprocess.TimeoutExpired:
                     player.kill()
                     player.wait()
-    if args.eos:
-        frames = re.search(r"gtk4paintablesink\d+> rendered: (\d+), dropped: (\d+)",
-                           trace.read_text(errors="replace"))
-        if not frames or not int(frames[1]):
-            raise RuntimeError("No rendered frames")
-        result.update(rendered=int(frames[1]), dropped=int(frames[2]))
+    if diagnose:
+        debug = trace.read_text(errors="replace") if trace.exists() else ""
+        result["texture_path"] = texture_path(debug)
+        if args.eos:
+            frames = re.search(r"gtk4paintablesink\d+> rendered: (\d+), dropped: (\d+)", debug)
+            if not frames or not int(frames[1]):
+                raise RuntimeError("No rendered frames")
+            result.update(rendered=int(frames[1]), dropped=int(frames[2]))
     if "src" not in path:
         raise RuntimeError("Missing decoder output caps")
     return dict(mode=mode, caps_ms=ready, **path, **result)
@@ -196,28 +207,38 @@ def run(args, mode, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("video", type=Path)
-    parser.add_argument("--viewer", type=Path, default=Path("target/release/mm.exe" if os.name == "nt"
-                                                             else "target/release/mm"))
+    binary = "mm.exe" if os.name == "nt" else "mm"
+    parser.add_argument("--viewer", type=Path, default=Path("target/release") / binary)
     parser.add_argument("--alternate", type=Path, help="Compare this GTK plugin directory instead of forcing SW")
     parser.add_argument("--eos", action="store_true", help="Wait for the eight-second CI clip and check frames")
     args = parser.parse_args()
     if not args.video.is_file() or not args.viewer.is_file():
         parser.error("Video and mm release binary must exist")
     other = "alternate" if args.alternate else "software"
+    diagnostics = {}
     results = []
     with tempfile.TemporaryDirectory() as tmp:
+        for mode in ("auto", other):
+            diagnostics[mode] = run(args, mode, Path(tmp), diagnose=True)
+            print("Diagnostic", json.dumps(diagnostics[mode]), flush=True)
         for mode in ["auto", other, other, "auto"] * 2:
             result = run(args, mode, Path(tmp))
+            if any(result[k] != diagnostics[mode][k] for k in ("src", "sink")):
+                raise RuntimeError(f"Video path changed during {mode} runs")
             print(json.dumps(result), flush=True)
             results.append(result)
 
     report = Path("target/playback-report.json")
     report.parent.mkdir(exist_ok=True)
-    report.write_text(json.dumps(results, indent=2) + "\n")
+    report.write_text(json.dumps(dict(diagnostics=diagnostics, samples=results), indent=2) + "\n")
     for mode in ("auto", other):
         group = [r for r in results if r["mode"] == mode]
-        print(mode, "median", {key: statistics.median(r[key] for r in group)
-                               for key in ("cpu_pct", "rss_mib")})
+        engines = [r["gpu_engine_pct"] or {} for r in group]
+        gpu = {key: round(statistics.median(s[key] for s in engines), 2)
+               for key in sorted(set.intersection(*(set(s) for s in engines)))}
+        print(mode, "median", dict(cpu_pct=round(statistics.median(r["cpu_pct"] for r in group), 2),
+                                   rss_mib=round(statistics.median(r["rss_mib"] for r in group), 2),
+                                   gpu_engine_pct=gpu or None))
     if args.alternate and results[1]["sink"]["format"] not in ("I420", "NV12"):
         raise RuntimeError("Alternate GTK sink did not negotiate YUV")
 
