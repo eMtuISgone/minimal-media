@@ -62,9 +62,9 @@ jobs:
             mingw-w64-ucrt-x86_64-gst-plugins-rs
             mingw-w64-ucrt-x86_64-gst-libav
 
-      - name: Build viewer, sink and 1080p60 fixture
-        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
-        run: |
+      - name: Build Linux viewer, sink and 1080p60 fixture
+        if: runner.os == 'Linux'
+        run: &build |
           set -e
           cargo build --release --locked --bin mm
           plugin=libgstgtk4.so
@@ -84,6 +84,10 @@ jobs:
           gst-launch-1.0 -q videotestsrc num-buffers=480 pattern=smpte ! \
             video/x-raw,format=I420,width=1920,height=1080,framerate=60/1 ! \
             x264enc speed-preset=ultrafast ! mp4mux ! filesink location=target/probe.mp4
+      - name: Build Windows viewer, sink and 1080p60 fixture
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: *build
       - name: Compare automatic and software playback
         if: runner.os == 'Linux'
         run: |
