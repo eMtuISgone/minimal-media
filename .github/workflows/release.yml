@@ -2,9 +2,10 @@ name: Release
 
 on:
   push:
-    branches: [main, windows]
+    branches: [main, windows, perf/1.3.0]
     paths:
       - '.github/workflows/release.yml'
+      - 'scripts/linux/smoke.sh'
       - 'scripts/windows/package.py'
     tags:
       - 'v*'
@@ -14,7 +15,7 @@ permissions:
 
 jobs:
   verify:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/perf/1.3.0'
     uses: ./.github/workflows/ci.yml
 
   build-linux-x86_64:
@@ -37,7 +38,7 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav librsvg2-bin fontconfig
+            gstreamer1.0-libav gstreamer1.0-tools librsvg2-bin fontconfig
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -47,8 +48,10 @@ jobs:
 
       - name: Build gst-plugin-gtk4 for AppImage video sink
         run: |
-          git clone --depth 1 --branch 0.12.7 https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
-          cargo build --release --manifest-path /tmp/gst-plugins-rs/Cargo.toml -p gst-plugin-gtk4
+          git clone --depth 1 --branch 0.15.4 https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
+          test "$(git -C /tmp/gst-plugins-rs rev-parse HEAD)" = 1afff3711855238433862c0ce3bf34918e500386
+          cargo build --release --locked --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
+            -p gst-plugin-gtk4 --features dmabuf,waylandegl,x11egl,x11glx
 
       - name: Build portable release binary
         run: cargo build --release --locked --bin mm
@@ -102,7 +105,12 @@ jobs:
           rm -f AppDir/usr/lib/libwayland-*
 
           mkdir -p AppDir/apprun-hooks
-          printf '%s\n' 'export GST_PLUGIN_SYSTEM_PATH_1_0="$APPDIR/usr/lib/gstreamer-1.0"' 'export GST_PLUGIN_SCANNER_1_0="$APPDIR/usr/libexec/gstreamer-1.0/gst-plugin-scanner"' > AppDir/apprun-hooks/gstreamer-hook.sh
+          cat > AppDir/apprun-hooks/gstreamer-hook.sh <<'EOF'
+          # The separate scanner must also resolve dependencies of dlopen'd codecs.
+          export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$APPDIR/usr/lib/gstreamer-1.0"
+          export GST_PLUGIN_SCANNER_1_0="$APPDIR/usr/libexec/gstreamer-1.0/gst-plugin-scanner"
+          EOF
 
           python3 -c 'from pathlib import Path; from scripts.windows.package import fonts; fonts(Path("AppDir/usr/share/fonts/minimal-media"))'
           cat > AppDir/usr/share/fonts/fonts.conf <<'EOF'
@@ -123,6 +131,18 @@ jobs:
           test -s squashfs-root/usr/share/fonts/minimal-media/FiraSans-Regular.ttf
           test -s "minimal-media-${VERSION}-linux-x86_64.tar.gz"
 
+      - name: Generate a three-second H.264 playback fixture
+        run: |
+          gst-launch-1.0 -q videotestsrc num-buffers=90 pattern=ball ! \
+            video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 ! \
+            x264enc speed-preset=ultrafast ! mp4mux ! filesink location=probe.mp4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playback-fixture
+          path: probe.mp4
+          if-no-files-found: error
+          retention-days: 1
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-packages
@@ -133,9 +153,27 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  appimage-playback:
+    needs: build-linux-x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: playback-fixture
+      - name: Play H.264 on a fresh runner without installing codecs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libegl1 libgl1-mesa-dri
+          chmod +x MinimalMedia-*.AppImage
+          bash scripts/linux/smoke.sh ./MinimalMedia-*.AppImage "$PWD/probe.mp4"
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, build-linux-x86_64]
+    needs: [verify, build-linux-x86_64, appimage-playback]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

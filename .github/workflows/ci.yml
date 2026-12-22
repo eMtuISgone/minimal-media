@@ -48,6 +48,9 @@ jobs:
       - name: Image-only build (no GStreamer)
         run: cargo check --no-default-features
 
+      - name: Image editor build (no GStreamer)
+        run: cargo check --no-default-features --features image-edit
+
       - name: Compare portable and runtime image decoding
         if: inputs.decode_benchmark
         run: |
