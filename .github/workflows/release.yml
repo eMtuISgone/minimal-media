@@ -163,13 +163,10 @@ jobs:
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
             ## What's new in ${{ github.ref_name }}
-            - Opening the editor reuses full-resolution images or loads them in the background. Blur and Pixelate reuse filtered areas as you draw.
-            - Undo and redo keep up to 128 MiB of inserted image pixels beyond those in use. Older steps can expire when you reach this limit.
-            - Closing the window now gives you a chance to save edits or keep an export running.
-            - Trimming multiple ranges preserves audio timing and handles variable frame rates more accurately. Exported files appear without rescanning the folder.
-            - On Windows, playback stops before replacing the open file. For audio, wait for waveform analysis to finish before overwriting the source.
-            - EXIF cleanup checks embedded previews and nested metadata more carefully. It warns when JPEG comments or appended data may remain in the copy.
-            - Linux packaging now verifies the deployment tools. The installer handles paths with spaces and special characters.
+            - Images open faster on x86-64 systems with AVX2. Minimal Media detects support at runtime and keeps the portable path for other processors.
+            - Blur processes rows more efficiently, with the largest gains at low strength. Pixelate retains Cairo sampling.
+            - Saving and copying images now prepare RGB and RGBA pixels in batches. Transparent areas keep the same rounding as before.
+            - See the [Linux and Windows benchmark results](https://github.com/eMtuISgone/minimal-media/blob/v1.2.0/docs/pixel-benchmarks.md) for timings and test conditions.
 
             **SHA256SUMS.txt** contains checksums for all three packages.
           files: |
