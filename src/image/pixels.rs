@@ -2,6 +2,9 @@
 
 mod buffer;
 
+#[cfg(all(feature = "image-edit", target_arch = "x86_64"))]
+pub(super) use buffer::use_avx2;
+
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(super) use buffer::FORCE_PORTABLE;
 

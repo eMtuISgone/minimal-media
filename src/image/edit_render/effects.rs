@@ -33,6 +33,45 @@ fn smooth_line(data: &mut [u8], count: usize, step: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn smooth_rows(data: &mut [u8], stride: usize) {
+    // Keep the original rounding after each pass. Replicate the edge pixels
+    // in scratch space so the inner loops have no edge or channel branches.
+    let mut padded = vec![0; stride + 8];
+    for row in data.chunks_exact_mut(stride) {
+        padded[..4].copy_from_slice(&row[..4]);
+        padded[4..stride + 4].copy_from_slice(row);
+        padded[stride + 4..].copy_from_slice(&row[stride - 4..]);
+        for (i, dst) in row.iter_mut().enumerate() {
+            *dst = weighted(padded[i], padded[i + 4], padded[i + 8]);
+        }
+    }
+    // Traverse the vertical pass in row order, retaining one previous row.
+    let previous = &mut padded[..stride];
+    previous.copy_from_slice(&data[..stride]);
+    let mut rows = data.chunks_exact_mut(stride).peekable();
+    while let Some(row) = rows.next() {
+        if let Some(next) = rows.peek() {
+            for ((prev, dst), &below) in previous.iter_mut().zip(row).zip(next.iter()) {
+                let current = *dst;
+                *dst = weighted(*prev, current, below);
+                *prev = current;
+            }
+        } else {
+            for (&prev, dst) in previous.iter().zip(row) {
+                *dst = weighted(prev, *dst, *dst);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn weighted(a: u8, b: u8, c: u8) -> u8 {
+    ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) / 4) as u8
+}
+
 fn smooth(image: &mut ImageSurface) -> Result<(), String> {
     let (w, h, stride) = (
         image.width() as usize,
@@ -40,6 +79,12 @@ fn smooth(image: &mut ImageSurface) -> Result<(), String> {
         image.stride() as usize,
     );
     let mut data = image.data().map_err(|e| e.to_string())?;
+    #[cfg(target_arch = "x86_64")]
+    if w >= 8 && h > 0 && stride == w * 4 && crate::image::pixels::use_avx2() {
+        // SAFETY: runtime detection checks AVX2 including OS register support.
+        unsafe { smooth_rows(&mut data, stride) };
+        return Ok(());
+    }
     for row in data.chunks_exact_mut(stride) {
         smooth_line(row, w, 4);
     }
@@ -373,3 +418,6 @@ mod tests {
         assert_eq!(pixel(&s, 26, 30) >> 24, 255);
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(in crate::image) mod benchmark;

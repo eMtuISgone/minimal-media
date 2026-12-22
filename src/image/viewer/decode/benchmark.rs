@@ -97,6 +97,8 @@ fn paired_file_decodes() {
             std::fs::remove_file(path).unwrap();
         }
     }
+    #[cfg(feature = "image-edit")]
+    crate::image::edit_render::effects::benchmark::run(&mut summary);
     println!("{summary}");
     std::fs::write(dir.join("summary.md"), summary).unwrap();
     std::fs::write(dir.join("samples.csv"), csv).unwrap();

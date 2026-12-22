@@ -1,5 +1,14 @@
 //! GTK-independent conversions shared with the performance harness.
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn use_avx2() -> bool {
+    #[cfg(test)]
+    if FORCE_PORTABLE.get() {
+        return false;
+    }
+    std::is_x86_feature_detected!("avx2")
+}
+
 pub(crate) fn to_cairo_pixels(
     source: &[u8],
     width: i32,
@@ -9,11 +18,7 @@ pub(crate) fn to_cairo_pixels(
     has_alpha: bool,
 ) -> Result<(Vec<u8>, i32), String> {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        #[cfg(test)]
-        if FORCE_PORTABLE.get() {
-            return portable(source, width, height, source_stride, channels, has_alpha);
-        }
+    if use_avx2() {
         // SAFETY: the runtime check includes OS support for the AVX register state.
         return unsafe { avx2(source, width, height, source_stride, channels, has_alpha) };
     }
@@ -168,6 +173,23 @@ impl PackedPixels {
         {
             return Err("Invalid or truncated Cairo pixel buffer.".into());
         }
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2() {
+            let first = self.bytes.len();
+            self.bytes.resize(first + rows * self.stride as usize, 0);
+            // SAFETY: AVX2 was checked above. Both slices are bounded by the
+            // validated row count and the allocation made by PackedPixels::new.
+            unsafe {
+                pack_rows(
+                    source,
+                    stride,
+                    row_bytes,
+                    &mut self.bytes[first..],
+                    self.alpha,
+                );
+            }
+            return Ok(());
+        }
         for row in source.chunks(stride).take(rows) {
             for pixel in row[..row_bytes].as_chunks::<4>().0 {
                 let [a, r, g, b] = u32::from_ne_bytes(*pixel).to_be_bytes();
@@ -190,6 +212,40 @@ impl PackedPixels {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn pack_rows(source: &[u8], stride: usize, row_bytes: usize, output: &mut [u8], alpha: bool) {
+    let out_stride = if alpha { row_bytes } else { row_bytes / 4 * 3 };
+    for (src, dst) in source.chunks(stride).zip(output.chunks_exact_mut(out_stride)) {
+        let pixels = src[..row_bytes].as_chunks::<4>().0;
+        if alpha {
+            // Most photos and large regions of annotations are opaque.
+            for (block, target) in pixels.chunks(32).zip(dst.chunks_mut(128)) {
+                let target = target.as_chunks_mut::<4>().0;
+                if block.iter().all(|p| p[3] == 255) {
+                    for (&[b, g, r, _], out) in block.iter().zip(target) {
+                        *out = [r, g, b, 255];
+                    }
+                } else {
+                    for (&[b, g, r, a], out) in block.iter().zip(target) {
+                        *out = [
+                            unpremultiply_channel(r, a),
+                            unpremultiply_channel(g, a),
+                            unpremultiply_channel(b, a),
+                            a,
+                        ];
+                    }
+                }
+            }
+        } else {
+            for (&[b, g, r, a], out) in pixels.iter().zip(dst.as_chunks_mut::<3>().0) {
+                let bg = 255 - a;
+                *out = [r.saturating_add(bg), g.saturating_add(bg), b.saturating_add(bg)];
+            }
+        }
     }
 }
 
@@ -218,6 +274,27 @@ pub(crate) fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn output_strips_match_portable_for_opaque_and_mixed_pixels() {
+        for width in [1, 31, 32, 33, 67, 257] {
+            let stride = width * 4 + 3;
+            let mut bytes = vec![255; (stride * 3 - 3) as usize];
+            for (i, b) in bytes[stride as usize..].iter_mut().enumerate() {
+                *b = (i * 37 + i / 5) as u8;
+            }
+            for alpha in [false, true] {
+                FORCE_PORTABLE.set(true);
+                let (expected, _) = convert_pixels(&bytes, width, 3, stride, alpha).unwrap();
+                FORCE_PORTABLE.set(false);
+                let mut packed = PackedPixels::new(width, 3, alpha).unwrap();
+                packed.append(&bytes, stride, 1).unwrap();
+                packed.append(&bytes[stride as usize..], stride, 2).unwrap();
+                assert_eq!(packed.bytes, expected);
+            }
+        }
+    }
 
     #[test]
     fn runtime_conversion_matches_portable_with_padding_and_tails() {
