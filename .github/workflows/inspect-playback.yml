@@ -36,30 +36,23 @@ jobs:
           chmod +x "$file"
           "./$file" --appimage-extract >/dev/null
           root=$PWD/squashfs-root/usr
-          GST_REGISTRY="$PWD/check.bin" LD_LIBRARY_PATH="$root/lib" gst-inspect-1.0 "$root/lib/gstreamer-1.0/libgstgtk4.so" | head -35 || true
-          GST_REGISTRY="$PWD/check.bin" GST_PLUGIN_PATH="$root/lib/gstreamer-1.0" LD_LIBRARY_PATH="$root/lib" gst-inspect-1.0 gtk4paintablesink | head -75 || true
-          head -c 2048 ./squashfs-root/AppRun | strings | head -60 || true
-          ls -l "$root"/lib/gstreamer-1.0/libgstplayback.so "$root"/libexec/gstreamer-1.0/*
-          cat squashfs-root/apprun-hooks/*gstream* || true
-          export GST_DEBUG_NO_COLOR=1 GST_DEBUG='GST_PLUGIN_LOADING:4,GST_REGISTRY:4,GST_EVENT:5,gtk4paintablesink:5,basesink:5'
-          export GTK_A11Y=none
-          for mode in runtime appdir explicit; do
-            export GST_REGISTRY="$PWD/$mode.bin" GST_DEBUG_FILE="$PWD/$mode.log"
-            if [[ "$mode" == runtime ]]; then
-              timeout 15s xvfb-run -a "./$file" --appimage-extract-and-run "$PWD/probe.mp4" >"$mode.out" 2>&1 || true
-            else
-              export APPDIR="$PWD/squashfs-root"
-              if [[ "$mode" == explicit ]]; then
-                export GST_PLUGIN_PATH_1_0="$root/lib/gstreamer-1.0" GST_REGISTRY_FORK=no
-              fi
-              timeout 10s xvfb-run -a ./squashfs-root/AppRun "$PWD/probe.mp4" >"$mode.out" 2>&1 || true
-            fi
-            echo "MODE $mode"
-            tail -14 "$mode.out"
-            if [[ -f "$mode.log" ]]; then
-              grep -Ei 'creating caps event video/x-raw|Setting caps Caps|rendered:|linking.*convert|libgstplayback|plugin scanner|scanning.*plugin' "$mode.log" | tail -30 | cut -c1-650 || true
-              grep -E 'have event type caps event.*video/x-raw' "$mode.log" | cut -c1-550 | tail -20 || true
-            fi
+          ls /dev/dri/ || true
+          ls -la "$root/lib/gstreamer-1.0/" | grep -E 'libav|openh264|va\.so|gtk4|vpx'
+          ls "$root/lib" | grep -E '^libav|^libgstlibav|^libopenh264|^libva' || true
+          for plugin in libgstlibav.so libgstopenh264.so; do
+            LD_LIBRARY_PATH="$root/lib" ldd "$root/lib/gstreamer-1.0/$plugin" | grep -E 'not found|libavcodec|libavfilter|openh264' || true
           done
-          grep -iE 'Setting caps Caps|GStreamer playback reached end' *.log *.out | head -8
+          export GST_DEBUG_NO_COLOR=1 GTK_A11Y=none
+          export GST_DEBUG='GST_PLUGIN_LOADING:3,GST_EVENT:5,gtk4paintablesink:5,basesink:5'
+          gst-launch-1.0 -q videotestsrc num-buffers=60 pattern=ball ! video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! vp8enc deadline=1 ! webmmux ! filesink location=probe.webm
+          for mode in stock vp8 extra; do
+            video=probe.mp4
+            if [[ "$mode" == vp8 ]]; then video=probe.webm; fi
+            if [[ "$mode" == extra ]]; then sudo apt-get install -y --no-install-recommends gstreamer1.0-libav >/dev/null; fi
+            export GST_REGISTRY="$PWD/$mode.bin" GST_DEBUG_FILE="$PWD/$mode.log"
+            timeout 13s xvfb-run -a "./$file" --appimage-extract-and-run "$PWD/$video" >"$mode.out" 2>&1 || true
+            echo "MODE $mode"
+            grep -Ei 'libgstlibav|libgstopenh264|instantiated decoder|playback error|reached end|Missing decoder' "$mode.out" | cut -c1-370 || true
+            grep -Ei 'creating caps event video/x-raw|Setting caps Caps|rendered:|libgstlibav|libgstopenh264' "$mode.log" | cut -c1-600 | head -30 || true
+          done
           grep -qi 'GStreamer playback reached end' *.out
