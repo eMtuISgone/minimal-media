@@ -385,3 +385,12 @@ Leave PGO off. Compare portable and automatic dispatch inside one release-mode
 test executable on Linux and Windows UCRT64. Check full output bytes and
 dimensions for every pair. The standalone driver now measures automatic
 dispatch in its baseline. Use commit e3a8b17 to reproduce the older experiment.
+
+## Editor SIMD and output buffers
+
+Use the existing runtime AVX2 check for row-wise Blur and packed output.
+Keep the portable paths on other hosts. Preserve the two independent
+rounding steps and replicated edges in Blur. Pack RGB over white and
+append RGBA in blocks with exact inverse alpha. Compare every channel and
+alpha combination against the original integer division. Keep the slower
+2×2 Pixelate sampler in the benchmark only.

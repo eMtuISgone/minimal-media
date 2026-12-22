@@ -1,5 +1,41 @@
 # Image performance measurements
 
+## Blur, Pixelate and save or clipboard preparation
+
+[Actions run 51005608759](https://github.com/eMtuISgone/minimal-media/actions/runs/51005608759) compares the previous portable code to runtime dispatch in release mode at commit `66612e0`. The paired measurements use one warmup and 12 timed pairs in alternating order. Negative changes indicate less elapsed time. Compare entries within a row. The elapsed times include algorithm and memory layout changes as well as compiler vectorization.
+
+- **Blur** applies a 112 px diagonal stroke on a 2048×1152 surface. The timer includes destination allocation, Cairo sampling, smoothing and painting. Lower strength uses smaller cells, so more samples need smoothing. This is one full stroke, not live drag frame rate.
+- **Pixelate** compares the existing Cairo Good filter to a test-only AVX2-targeted 2×2 averaging loop on the same surface. It measures the downsampling step alone. Production retains Cairo. Agreement on this fixture does not imply equivalence across all scales or transforms.
+- **RGB** prepares 6000×4000 pixels for JPEG or BMP over white. **RGBA** prepares straight-alpha pixels for PNG or clipboard transfer. Mixed input alternates runs of 64 opaque pixels and 64 pixels with varying alpha. Results include allocating and filling one output buffer, excluding compression, file writes, UI scheduling and OS clipboard operations. The editor can split this work into strips.
+
+### Linux
+
+| Operation | Before ms | Trial ms | Time change | Faster pairs | Different bytes |
+|---|---:|---:|---:|---:|---:|
+| Blur 1% | 7.794 | 3.095 | -60.29% | 12/12 | 0 |
+| Blur 16% | 9.344 | 8.985 | -3.85% | 12/12 | 0 |
+| Blur 50% | 7.514 | 7.400 | -1.52% | 11/12 | 0 |
+| Pixelate 2x sample trial | 0.833 | 1.698 | +103.81% | 0/12 | 0 |
+| RGB mixed | 69.986 | 38.340 | -45.22% | 12/12 | 0 |
+| RGBA mixed | 123.399 | 65.970 | -46.54% | 12/12 | 0 |
+| RGB opaque | 69.996 | 38.527 | -44.96% | 12/12 | 0 |
+| RGBA opaque | 72.473 | 47.864 | -33.96% | 12/12 | 0 |
+
+### Windows UCRT64
+
+| Operation | Before ms | Trial ms | Time change | Faster pairs | Different bytes |
+|---|---:|---:|---:|---:|---:|
+| Blur 1% | 9.378 | 4.411 | -52.97% | 12/12 | 0 |
+| Blur 16% | 11.502 | 11.037 | -4.04% | 10/12 | 0 |
+| Blur 50% | 9.177 | 9.101 | -0.83% | 7/12 | 0 |
+| Pixelate 2x sample trial | 0.775 | 1.616 | +108.59% | 0/12 | 0 |
+| RGB mixed | 50.994 | 12.797 | -74.90% | 12/12 | 0 |
+| RGBA mixed | 77.234 | 35.835 | -53.60% | 12/12 | 0 |
+| RGB opaque | 50.887 | 13.085 | -74.29% | 12/12 | 0 |
+| RGBA opaque | 48.644 | 28.841 | -40.71% | 12/12 | 0 |
+
+The [first trial](https://github.com/eMtuISgone/minimal-media/actions/runs/51004730500) used per-pixel division for mixed alpha and included an extra verification copy in the effect timings. The tables above use the revised benchmark. The image decode workflow also writes raw editor timings to `editor.csv` in each platform's artifact.
+
 ## Runtime AVX2 on JPEG and PNG files
 
 [Actions run 50875978905](https://github.com/eMtuISgone/minimal-media/actions/runs/50875978905) tested commit `3e1e037` with Rust 1.100.1. Both platforms used the release profile with PGO off. Within each executable a test-only thread-local override forced the portable path for comparison with normal AVX2 dispatch. The portable path may already use baseline SIMD.

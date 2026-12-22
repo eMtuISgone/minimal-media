@@ -97,6 +97,8 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 
 ## Image decode benchmarks
 
+The benchmark also compares Blur, Pixelate sampling and pixel preparation for saving and copying. Supported x86-64 systems use AVX2 paths for blur and RGB/RGBA output. Pixelate keeps Cairo sampling.
+
 On x86-64, the viewer and editor automatically use AVX2 when the CPU and OS support it. Other systems use the portable conversion. Both paths use the same rounding rules.
 
 [Linux and Windows measurements](docs/pixel-benchmarks.md) cover file reading, JPEG or PNG decoding, orientation, preview scaling and conversion to Cairo pixels. They exclude window startup and painting.

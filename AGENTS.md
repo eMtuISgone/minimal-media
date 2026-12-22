@@ -91,7 +91,9 @@ The standalone pixel harness imports `src/image/pixels/buffer.rs` directly.
 Keep this module independent of GTK. Preserve the runtime AVX2 check and
 portable path. Never enable AVX2 globally for releases. Use the Image decode
 benchmarks workflow for paired file measurements. Keep the forced portable
-override test-only and thread-local.
+override test-only and thread-local. The same workflow compares blur and
+output packing and runs a test-only Pixelate sampling experiment. Keep
+production Pixelate on Cairo. Preserve per-pass rounding for blur.
 
 ## 4. Code map
 

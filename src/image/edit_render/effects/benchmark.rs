@@ -29,7 +29,11 @@ fn compare<T: Deref<Target = [u8]>>(
         let (first, a) = timed(&f, portable_first);
         let (second, b) = timed(&f, !portable_first);
         if name == "Pixelate 2x sample trial" {
-            differences = first.iter().zip(second.iter()).filter(|(a, b)| a != b).count();
+            differences = first
+                .iter()
+                .zip(second.iter())
+                .filter(|(a, b)| a != b)
+                .count();
         } else {
             assert!(*first == *second, "{name} changed pixels");
         }
