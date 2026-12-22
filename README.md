@@ -118,6 +118,7 @@ mode and run `python3 scripts/playback-benchmark.py video.mp4` from the reposito
 Use a clip longer than seven seconds. The script opens and closes its own viewer
 windows and writes `target/playback-report.json`. Python is only needed for the test.
 See [video playback measurements](docs/playback-benchmarks.md) for details.
+See [viewer measurements](docs/viewer-benchmarks.md) for 4K startup, navigation memory and idle CPU.
 
 ## Image decode benchmarks
 

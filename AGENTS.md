@@ -309,7 +309,7 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   on active audio/video, double-click fullscreen (restoring prior play/pause
   state on media playback).
 - Fullscreen (button / double-click; `Esc` exits; no `F`/`F11` app shortcut so
-  Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 2.5 s of
+  Sway's `Mod+F` never conflicts) auto-hides chrome and cursor after 3 s of
   pointer inactivity (disabled while `ImageEditor` is open).
 - `I` or the circled `i` button toggles an in-window overlay below the button.
   Keep it visible across focus changes. Dismiss on outside clicks within the
