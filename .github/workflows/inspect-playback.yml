@@ -6,21 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  retire:
-    if: github.event.before == '7bacd29d2c28110587a2da7527f3e832854394e4'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Retire the merged performance branch only at the verified revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for branch in main perf/1.2.0; do
-            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)" = "7bacd29d2c28110587a2da7527f3e832854394e4"
-          done
-          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/perf/1.2.0"
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -33,7 +18,7 @@ jobs:
           git ls-files '*.py'
           git grep -inE 'python|\.py\b' -- ':!Cargo.lock' ':!.github/workflows/inspect-playback.yml' | cut -c1-170 || true
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xvfb xauth gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly libgtk-4-1
+          sudo apt-get install -y --no-install-recommends xvfb xauth gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly libgtk-4-1 libegl1 libgl1-mesa-dri
           gst-launch-1.0 -q videotestsrc num-buffers=90 pattern=ball ! video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 ! x264enc speed-preset=ultrafast ! mp4mux ! filesink location=probe.mp4
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -53,35 +38,28 @@ jobs:
           root=$PWD/squashfs-root/usr
           GST_REGISTRY="$PWD/check.bin" LD_LIBRARY_PATH="$root/lib" gst-inspect-1.0 "$root/lib/gstreamer-1.0/libgstgtk4.so" | head -35 || true
           GST_REGISTRY="$PWD/check.bin" GST_PLUGIN_PATH="$root/lib/gstreamer-1.0" LD_LIBRARY_PATH="$root/lib" gst-inspect-1.0 gtk4paintablesink | head -75 || true
-          export GST_REGISTRY="$PWD/probe.bin" GST_DEBUG_NO_COLOR=1 GST_DEBUG_FILE="$PWD/linux.log" GST_DEBUG='GST_EVENT:5,GST_ELEMENT_FACTORY:4,gtk4paintablesink:6,basesink:5'
-          timeout 14s xvfb-run -a ./squashfs-root/AppRun "$PWD/probe.mp4" >out.log 2>&1 || test "$?" = 124
-          tail -35 out.log
-          grep -Ei 'video/x-raw|rendered:|creating element.*(dec|convert|upload|download|paintable)' linux.log | cut -c1-420 | tail -65
-          grep -i 'video/x-raw' linux.log | grep -i 'paintable' | head -5
-  windows:
-    needs: linux
-    if: always() && !cancelled()
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: clip
-      - name: Inspect released ZIP
-        run: |
-          Get-CimInstance Win32_VideoController | Select-Object Name
-          $url = 'https://github.com/eMtuISgone/minimal-media/releases/download/v1.2.0'
-          $file = 'MinimalMedia-v1.2.0-Windows-x64.zip'
-          curl.exe -fsSL --retry 3 "$url/$file" -o $file
-          $sums = curl.exe -fsSL --retry 3 "$url/SHA256SUMS.txt"
-          $hash = (Get-FileHash $file).Hash
-          if ($sums -notcontains "$hash  $file") {throw 'Checksum mismatch'}
-          Expand-Archive $file -DestinationPath .
-          $env:GST_DEBUG_FILE = "$pwd\windows.log"
-          $env:GST_DEBUG_NO_COLOR = "1"
-          $env:GST_DEBUG = 'GST_EVENT:5,GST_ELEMENT_FACTORY:4,gtk4paintablesink:6,basesink:5'
-          & '.\Minimal Media\Minimal Media.exe' "$pwd\probe.mp4"
-          Start-Sleep 12
-          Get-Process mm -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() }
-          Start-Sleep 1
-          Get-Content windows.log | Select-String 'video/x-raw|rendered:|creating element.*(dec|convert|upload|download|paintable)' | Select-Object -Last 55 | ForEach-Object { $_.Line.Substring(0,[Math]::Min(420,$_.Line.Length)) }
+          head -c 2048 ./squashfs-root/AppRun | strings | head -60 || true
+          ls -l "$root"/lib/gstreamer-1.0/libgstplayback.so "$root"/libexec/gstreamer-1.0/*
+          cat squashfs-root/apprun-hooks/*gstream* || true
+          export GST_DEBUG_NO_COLOR=1 GST_DEBUG='GST_PLUGIN_LOADING:4,GST_REGISTRY:4,GST_EVENT:5,gtk4paintablesink:5,basesink:5'
+          export GTK_A11Y=none
+          for mode in runtime appdir explicit; do
+            export GST_REGISTRY="$PWD/$mode.bin" GST_DEBUG_FILE="$PWD/$mode.log"
+            if [[ "$mode" == runtime ]]; then
+              timeout 15s xvfb-run -a "./$file" --appimage-extract-and-run "$PWD/probe.mp4" >"$mode.out" 2>&1 || true
+            else
+              export APPDIR="$PWD/squashfs-root"
+              if [[ "$mode" == explicit ]]; then
+                export GST_PLUGIN_PATH_1_0="$root/lib/gstreamer-1.0" GST_REGISTRY_FORK=no
+              fi
+              timeout 10s xvfb-run -a ./squashfs-root/AppRun "$PWD/probe.mp4" >"$mode.out" 2>&1 || true
+            fi
+            echo "MODE $mode"
+            tail -14 "$mode.out"
+            if [[ -f "$mode.log" ]]; then
+              grep -Ei 'creating caps event video/x-raw|Setting caps Caps|rendered:|linking.*convert|libgstplayback|plugin scanner|scanning.*plugin' "$mode.log" | tail -30 | cut -c1-650 || true
+              grep -E 'have event type caps event.*video/x-raw' "$mode.log" | cut -c1-550 | tail -20 || true
+            fi
+          done
+          grep -iE 'Setting caps Caps|GStreamer playback reached end' *.log *.out | head -8
+          grep -qi 'GStreamer playback reached end' *.out
