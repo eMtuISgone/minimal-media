@@ -283,6 +283,25 @@ mod tests {
     use crate::image::edit_model::{CanvasPoint, EditColor, EditOp, Pen};
     use crate::image::edit_render::{apply_operation_in_place, draw_freehand};
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn row_blur_matches_both_passes_at_edges_and_odd_widths() {
+        use crate::image::pixels::FORCE_PORTABLE;
+        for (w, h) in [(8, 1), (9, 2), (31, 37), (132, 132)] {
+            let data: Vec<_> = (0..w * h * 4).map(|i| (i * 53 + i / 7) as u8).collect();
+            let blur = |portable| {
+                let fmt = Format::ARgb32;
+                let pixels = data.clone();
+                let mut image = ImageSurface::create_for_data(pixels, fmt, w, h, w * 4).unwrap();
+                FORCE_PORTABLE.set(portable);
+                smooth(&mut image).unwrap();
+                FORCE_PORTABLE.set(false);
+                image.take_data().unwrap().to_vec()
+            };
+            assert_eq!(blur(false), blur(true));
+        }
+    }
+
     fn split() -> ImageSurface {
         let surface = ImageSurface::create(Format::ARgb32, 96, 64).unwrap();
         let cr = Context::new(&surface).unwrap();

@@ -175,18 +175,17 @@ impl PackedPixels {
         }
         #[cfg(target_arch = "x86_64")]
         if use_avx2() {
+            if self.alpha {
+                // SAFETY: the same runtime feature check guards both paths.
+                unsafe { append_rgba(source, stride, row_bytes, rows, &mut self.bytes) };
+                return Ok(());
+            }
             let first = self.bytes.len();
             self.bytes.resize(first + rows * self.stride as usize, 0);
             // SAFETY: AVX2 was checked above. Both slices are bounded by the
             // validated row count and the allocation made by PackedPixels::new.
             unsafe {
-                pack_rows(
-                    source,
-                    stride,
-                    row_bytes,
-                    &mut self.bytes[first..],
-                    self.alpha,
-                );
+                pack_rgb(source, stride, row_bytes, &mut self.bytes[first..]);
             }
             return Ok(());
         }
@@ -217,34 +216,63 @@ impl PackedPixels {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn pack_rows(source: &[u8], stride: usize, row_bytes: usize, output: &mut [u8], alpha: bool) {
-    let out_stride = if alpha { row_bytes } else { row_bytes / 4 * 3 };
-    for (src, dst) in source.chunks(stride).zip(output.chunks_exact_mut(out_stride)) {
+fn pack_rgb(source: &[u8], stride: usize, row_bytes: usize, output: &mut [u8]) {
+    let out_stride = row_bytes / 4 * 3;
+    for (src, dst) in source
+        .chunks(stride)
+        .zip(output.chunks_exact_mut(out_stride))
+    {
         let pixels = src[..row_bytes].as_chunks::<4>().0;
-        if alpha {
-            // Most photos and large regions of annotations are opaque.
-            for (block, target) in pixels.chunks(32).zip(dst.chunks_mut(128)) {
-                let target = target.as_chunks_mut::<4>().0;
-                if block.iter().all(|p| p[3] == 255) {
-                    for (&[b, g, r, _], out) in block.iter().zip(target) {
-                        *out = [r, g, b, 255];
-                    }
-                } else {
-                    for (&[b, g, r, a], out) in block.iter().zip(target) {
-                        *out = [
-                            unpremultiply_channel(r, a),
-                            unpremultiply_channel(g, a),
-                            unpremultiply_channel(b, a),
-                            a,
-                        ];
-                    }
+        for (&[b, g, r, a], out) in pixels.iter().zip(dst.as_chunks_mut::<3>().0) {
+            let bg = 255 - a;
+            *out = [
+                r.saturating_add(bg),
+                g.saturating_add(bg),
+                b.saturating_add(bg),
+            ];
+        }
+    }
+}
+
+// ceil(2^24 / a) introduces an error below 65280 / 2^24 < 1/255,
+// so truncation gives the same quotient for every possible numerator.
+// Entry zero maps fully transparent pixels to black.
+#[cfg(target_arch = "x86_64")]
+const RECIPROCAL: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 1;
+    while i < 256 {
+        table[i] = (1u32 << 24).div_ceil(i as u32);
+        i += 1;
+    }
+    table
+};
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn straight(channel: u8, alpha: u8) -> u8 {
+    let n = u32::from(channel.min(alpha)) * 255 + u32::from(alpha) / 2;
+    ((n * RECIPROCAL[alpha as usize]) >> 24) as u8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn append_rgba(source: &[u8], stride: usize, row_bytes: usize, rows: usize, out: &mut Vec<u8>) {
+    // Append entire blocks to the pre-reserved buffer without zeroing a frame.
+    let mut packed = [[0u8; 4]; 64];
+    for src in source.chunks(stride).take(rows) {
+        for block in src[..row_bytes].as_chunks::<4>().0.chunks(64) {
+            let dst = &mut packed[..block.len()];
+            if block.iter().fold(255, |mask, p| mask & p[3]) == 255 {
+                for (&[b, g, r, _], pixel) in block.iter().zip(dst.iter_mut()) {
+                    *pixel = [r, g, b, 255];
+                }
+            } else {
+                for (&[b, g, r, a], pixel) in block.iter().zip(dst.iter_mut()) {
+                    *pixel = [straight(r, a), straight(g, a), straight(b, a), a];
                 }
             }
-        } else {
-            for (&[b, g, r, a], out) in pixels.iter().zip(dst.as_chunks_mut::<3>().0) {
-                let bg = 255 - a;
-                *out = [r.saturating_add(bg), g.saturating_add(bg), b.saturating_add(bg)];
-            }
+            out.extend_from_slice(dst.as_flattened());
         }
     }
 }
@@ -322,6 +350,8 @@ mod tests {
         let mut expected = Vec::new();
         for a in 0..=255u8 {
             for c in 0..=255u8 {
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(straight(c, a), unpremultiply_channel(c, a));
                 src.extend([c, 255 - c, 255, a]);
                 let scale = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
                 expected.extend([a, scale(255 - c), scale(c), a]);
