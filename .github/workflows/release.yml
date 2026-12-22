@@ -168,7 +168,8 @@ jobs:
       - name: Play H.264 on a fresh runner without installing codecs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xvfb xauth libegl1 libgl1-mesa-dri
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth libegl1 libgles2 libgl1-mesa-dri libwayland-egl1 libx11-xcb1
           chmod +x MinimalMedia-*.AppImage
           bash scripts/linux/smoke.sh ./MinimalMedia-*.AppImage "$PWD/probe.mp4"
 
