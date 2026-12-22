@@ -113,6 +113,12 @@ Matching `DMABuf` and `drm_format` values indicate a compatible shared-buffer pa
 `SystemMemory` with I420 at the decoder and RGB at GTK indicates a format conversion.
 These logs describe each endpoint. They cannot count copies inside the driver or compositor.
 
+To compare playback CPU, memory and available GPU engine counters, build `mm` in release
+mode and run `python3 scripts/playback-benchmark.py video.mp4` from the repository root.
+Use a clip longer than seven seconds. The script opens and closes its own viewer
+windows and writes `target/playback-report.json`. Python is only needed for the test.
+See [video playback measurements](docs/playback-benchmarks.md) for details.
+
 ## Image decode benchmarks
 
 The benchmark also compares Blur, Pixelate sampling and pixel preparation for saving and copying. Supported x86-64 systems use AVX2 paths for blur and RGB/RGBA output. Pixelate keeps Cairo sampling.

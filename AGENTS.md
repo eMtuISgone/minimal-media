@@ -90,6 +90,11 @@ Notes:
   and its dynamically loaded codecs on the bundled library path.
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
+Run `python3 scripts/test_playback.py` for the external process sampler.
+The Video playback benchmarks workflow compares native builds on each OS.
+Keep experimental GTK sinks isolated from the distribution packages and
+keep frame-level tracing out of timed measurements.
+
 The standalone pixel harness imports `src/image/pixels/buffer.rs` directly.
 Keep this module independent of GTK. Preserve the runtime AVX2 check and
 portable path. Never enable AVX2 globally for releases. Use the Image decode

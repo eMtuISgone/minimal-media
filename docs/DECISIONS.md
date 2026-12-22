@@ -414,3 +414,15 @@ runners with a generated 90-frame H.264 MP4. Require negotiated caps, rendered
 video and end of stream. Record dropped frames without treating virtual display
 timings as hardware benchmarks. Windows GTK advertises GL and system memory.
 Check the actual negotiated formats before attempting a D3D11 interop path.
+
+## Playback resource measurements and Windows YUV
+
+Measure the native viewer externally. Keep the sampler and experimental
+plugins out of both portable packages. Collect GTK texture and copy diagnostics
+in separate warmup runs. Report unavailable GPU counters as unknown.
+
+Keep the stock MSYS2 GTK sink for Windows. In the 1080p60 software playback
+[comparison](playback-benchmarks.md), direct I420 input reduced working set
+but increased process CPU. The virtual Windows adapter exposed no D3D11 H.264
+decoder. Neither the GTK sink nor glupload advertised D3D11 memory input.
+Preserve automatic decoder selection and the existing Linux DMA-BUF path.
