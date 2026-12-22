@@ -5,7 +5,11 @@ on:
     branches: [main, windows, perf/1.3.0]
     paths:
       - '.github/workflows/release.yml'
+      - '.github/workflows/ci.yml'
+      - 'scripts/playback-fixture.sh'
       - 'scripts/linux/smoke.sh'
+      - 'scripts/windows/smoke.py'
+      - 'src/playback/session.rs'
       - 'scripts/windows/package.py'
     tags:
       - 'v*'
@@ -132,10 +136,7 @@ jobs:
           test -s "minimal-media-${VERSION}-linux-x86_64.tar.gz"
 
       - name: Generate a three-second H.264 playback fixture
-        run: |
-          gst-launch-1.0 -q videotestsrc num-buffers=90 pattern=ball ! \
-            video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 ! \
-            x264enc speed-preset=ultrafast ! mp4mux ! filesink location=probe.mp4
+        run: bash scripts/playback-fixture.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playback-fixture

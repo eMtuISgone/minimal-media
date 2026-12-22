@@ -130,6 +130,8 @@ impl PlaybackSession {
             sidecar_subtitle.is_some(),
         )?;
 
+        let trace_caps = kind == MediaKind::Video
+            && std::env::var("MINIMAL_MEDIA_VIDEO_CAPS").as_deref() == Ok("1");
         if kind == MediaKind::Video {
             // The GTK paintable owns the frame it displays. We never read
             // GstBaseSink's additional last-sample reference.
@@ -141,6 +143,9 @@ impl PlaybackSession {
                         "Could not create gtk4paintablesink. Install the gst-plugin-gtk4 package: {error}"
                     )
                 })?;
+            if trace_caps {
+                log_video_caps(&video_sink, "sink");
+            }
             let paintable = video_sink.property::<gtk::gdk::Paintable>("paintable");
             picture.set_paintable(Some(&paintable));
             pipeline.set_property("video-sink", &video_sink);
@@ -148,7 +153,7 @@ impl PlaybackSession {
             picture.set_paintable(None::<&gtk::gdk::Paintable>);
         }
 
-        connect_decoder_logging(&pipeline);
+        connect_decoder_logging(&pipeline, trace_caps);
 
         let bus = pipeline
             .bus()
@@ -903,17 +908,48 @@ fn log_available_va_decoders() {
     }
 }
 
-fn connect_decoder_logging(pipeline: &gst::Element) {
+// Observe negotiation only. Mapping a frame to inspect it could itself cause a download.
+fn log_video_caps(element: &gst::Element, pad_name: &'static str) {
+    let Some(pad) = element.static_pad(pad_name) else {
+        return;
+    };
+    let name = element.name();
+    pad.connect_caps_notify(move |pad| {
+        let Some(caps) = pad.current_caps() else {
+            return;
+        };
+        let Some(video) = caps.structure(0) else {
+            return;
+        };
+        let memory = caps
+            .features(0)
+            .and_then(|features| features.iter().find_map(|f| f.strip_prefix("memory:")))
+            .unwrap_or("SystemMemory");
+        info!(
+            element = %name,
+            pad = pad_name,
+            memory,
+            format = video.get::<&str>("format").unwrap_or("unknown"),
+            drm_format = video.get::<&str>("drm-format").ok(),
+            "Negotiated video caps"
+        );
+    });
+}
+
+fn connect_decoder_logging(pipeline: &gst::Element, trace_caps: bool) {
     // `deep-element-added` is emitted for elements added inside playbin's
     // internal decode bins. Logging their factories shows which decoder the
     // autoplugging process actually selected for the opened stream.
-    let _decoder_log_handler = pipeline.connect("deep-element-added", false, |values| {
+    let _decoder_log_handler = pipeline.connect("deep-element-added", false, move |values| {
         let element = values
             .get(2)
             .and_then(|value| value.get::<gst::Element>().ok())?;
         let factory = element.factory()?;
         let klass = factory.klass();
         if klass.contains("Decoder") {
+            if trace_caps && klass.contains("Video") {
+                log_video_caps(&element, "src");
+            }
             info!(
                 decoder = %factory.name(),
                 klass = %klass,

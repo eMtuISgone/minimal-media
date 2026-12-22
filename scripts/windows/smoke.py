@@ -3,6 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -14,6 +15,8 @@ with zipfile.ZipFile("Minimal-Media-Windows-x64.zip") as archive:
 root = base / "Minimal Media"
 image = base / "şehir fotoğrafı #1.png"
 shutil.copyfile("data/screenshots/ss1.png", image)
+video = base / "probe.mp4"
+shutil.copyfile("probe.mp4", video)
 os.chdir(base)
 os.environ["PATH"] = os.pathsep.join([str(Path(os.environ["WINDIR"]) / "System32"), os.environ["WINDIR"]])
 user = c.WinDLL("user32")
@@ -23,13 +26,14 @@ user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
 user.IsWindowVisible.argtypes = [w.HWND]
 user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 windows = []
+media = image
 
 
 @callback
 def find_window(hwnd, _):
     title = c.create_unicode_buffer(512)
     user.GetWindowTextW(hwnd, title, len(title))
-    if user.IsWindowVisible(hwnd) and image.name in title.value:
+    if user.IsWindowVisible(hwnd) and media.name in title.value:
         windows.append(hwnd)
     return True
 
@@ -49,6 +53,34 @@ if not windows:
     raise RuntimeError("The application did not show the image window")
 if "Fira Sans available" not in output or "Failed to register portable font" in output:
     raise RuntimeError("Portable font registration failed")
+
+# Use the launcher with its own environment before adding any DLL paths.
+media = video
+windows.clear()
+env = dict(os.environ, MINIMAL_MEDIA_VIDEO_CAPS="1", GST_DEBUG_NO_COLOR="1",
+           GST_DEBUG_FILE="gst.log", GST_DEBUG="basesink:5")
+with open("video.log", "wb") as log:
+    subprocess.run([root / "Minimal Media.exe", video], env=env, stdout=log, stderr=log,
+                   check=True, timeout=30)
+    for _ in range(60):
+        time.sleep(0.5)
+        output = Path("video.log").read_text(encoding="utf8", errors="replace")
+        if "GStreamer playback reached end of stream" in output or "GStreamer playback error" in output:
+            break
+    user.EnumWindows(find_window, 0)
+    for hwnd in windows:
+        user.PostMessageW(hwnd, 0x0010, 0, 0)
+print(output)
+if not windows or "GStreamer playback reached end of stream" not in output:
+    raise RuntimeError("Portable H.264 playback failed")
+for pad in ("src", "sink"):
+    if not re.search(fr'Negotiated video caps.*"{pad}"', output):
+        raise RuntimeError(f"Missing negotiated caps for {pad}")
+trace = Path("gst.log").read_text(encoding="utf8", errors="replace")
+frames = re.search(r"gtk4paintablesink\d+> rendered: [1-9]\d*, dropped: \d+", trace)
+if not frames:
+    raise RuntimeError("No video frames rendered")
+print(frames.group())
 
 # Load only bundled libraries and plugins, from the relocated folder.
 os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
