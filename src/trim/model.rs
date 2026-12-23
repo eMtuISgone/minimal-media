@@ -1,6 +1,6 @@
 //! Shared trim range model and safe output-path helpers for audio and video.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Minimum allowed span between start and end markers (100 ms).
@@ -249,19 +249,9 @@ mod selection_tests {
 /// the same directory as `source`.
 pub fn default_output_path(source: &Path) -> PathBuf {
     let parent = source.parent().unwrap_or(Path::new(""));
-    let stem = source
-        .file_stem()
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("trimmed"));
-
-    let mut file_name = stem;
-    file_name.push("_trimmed");
-    if let Some(ext) = source.extension() {
-        file_name.push(".");
-        file_name.push(ext);
-    }
-
-    parent.join(file_name)
+    let stem = source.file_stem().unwrap_or_else(|| OsStr::new("trimmed"));
+    let ext = source.extension();
+    parent.join(crate::atomic_output::copy_name(stem, "_trimmed", ext))
 }
 
 /// Verifies that `destination` preserves `source`'s extension (ASCII

@@ -195,11 +195,7 @@ pub fn run() -> gtk::glib::ExitCode {
     application.connect_open(move |app, files, _hint| {
         let controller = ensure_controller(app, &controller_slot);
         if let Some(first_file) = files.first() {
-            let path = first_file.path();
-            controller.confirm_before_media_switch(move |c| match &path {
-                Some(path) => c.open_path(path.clone()),
-                None => c.show_unsupported_location(),
-            });
+            controller.open_file(first_file);
 
             for extra in files.iter().skip(1) {
                 info!(
@@ -635,16 +631,8 @@ impl AppController {
             let Ok(file) = value.get::<gio::File>() else {
                 return false;
             };
-            match file.path() {
-                Some(path) => {
-                    controller.confirm_before_media_switch(move |c| c.open_path(path.clone()));
-                    true
-                }
-                None => {
-                    controller.show_unsupported_location();
-                    true
-                }
-            }
+            controller.open_file(&file);
+            true
         });
         self.content.add_controller(drop_target);
 
@@ -944,11 +932,41 @@ impl AppController {
     }
 
     fn trash_media_file(&self, path: PathBuf) {
-        self.cancel_pending_playback();
-        self.close_trim_panel();
-        self.stop_playback();
+        // A second open request may have arrived while the prompt was visible.
+        let current = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(MediaLibrary::current)
+            .cloned();
+        let Some(item) = current.filter(|item| item.path == path) else {
+            return;
+        };
+        if self.is_image_editor_open() {
+            return;
+        }
+        #[cfg(feature = "trim")]
+        if self.trim_panel.is_exporting() {
+            return;
+        }
+        #[cfg(all(windows, feature = "playback"))]
+        let resume = self.player.is_active().then(|| {
+            let state = (self.player.is_playing(), self.player.position_ns());
+            self.stop_playback();
+            state
+        });
 
-        if let Err(error) = gio::File::for_path(&path).trash(None::<&gio::Cancellable>) {
+        if let Err(error) = gio::File::for_path(&item.path).trash(None::<&gio::Cancellable>) {
+            #[cfg(all(windows, feature = "playback"))]
+            if let Some((playing, position)) = resume {
+                self.player.open(&item);
+                if !playing {
+                    self.player.pause_if_playing();
+                }
+                if let Some(position) = position {
+                    self.player.seek_to_ns(position);
+                }
+            }
             warn!(path = %path.display(), %error, "Could not move file to trash");
             let alert = gtk::AlertDialog::builder()
                 .message("Could not move file to trash")
@@ -959,6 +977,9 @@ impl AppController {
             return;
         }
 
+        self.cancel_open();
+        self.close_trim_panel();
+        self.stop_playback();
         info!(path = %path.display(), "Moved media file to system trash");
         self.viewer.invalidate_cache(&path);
         let next_item = self
@@ -1056,6 +1077,9 @@ impl AppController {
 
     #[cfg(feature = "image-edit")]
     fn toggle_image_editor(self: &Rc<Self>) {
+        if self.cleaning.get() {
+            return;
+        }
         if self.is_image_editor_open() {
             self.image_editor.request_close();
             return;
@@ -1196,9 +1220,12 @@ impl AppController {
     #[cfg(not(feature = "trim"))]
     fn set_trim_chrome_visible(&self, _visible: bool) {}
 
-    fn confirm_before_media_switch(self: &Rc<Self>, on_confirmed: impl Fn(&Rc<Self>) + 'static) {
+    fn confirm_before_media_switch(
+        self: &Rc<Self>,
+        on_confirmed: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
         #[cfg(feature = "image-edit")]
-        if self.image_editor.is_saving() {
+        if self.image_editor.is_saving() || self.cleaning.get() {
             return;
         }
         #[cfg(feature = "image-edit")]
@@ -1229,27 +1256,12 @@ impl AppController {
 
         #[cfg(feature = "trim")]
         if self.trim_panel.is_exporting() {
-            let alert = gtk::AlertDialog::builder()
-                .message("Export in progress")
-                .detail("Switching media will cancel the running trim export.")
-                .modal(true)
-                .cancel_button(0)
-                .default_button(0)
-                .build();
-            alert.set_buttons(&["Keep Exporting", "Cancel Export"]);
-
             let weak = Rc::downgrade(self);
-            alert.choose(
-                Some(&self.window),
-                None::<&gio::Cancellable>,
-                move |choice| {
-                    if matches!(choice, Ok(1)) {
-                        if let Some(controller) = weak.upgrade() {
-                            on_confirmed(&controller);
-                        }
-                    }
-                },
-            );
+            self.trim_panel.confirm_switch(move || {
+                if let Some(controller) = weak.upgrade() {
+                    on_confirmed(&controller);
+                }
+            });
             return;
         }
 
@@ -1387,10 +1399,6 @@ impl AppController {
     }
 
     fn open_dialog(self: &Rc<Self>) {
-        self.confirm_before_media_switch(|controller| controller.open_dialog_now());
-    }
-
-    fn open_dialog_now(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title("Open media").build();
         let weak = Rc::downgrade(self);
         dialog.open(
@@ -1399,10 +1407,7 @@ impl AppController {
             move |result| {
                 if let Some(controller) = weak.upgrade() {
                     match result {
-                        Ok(file) => match file.path() {
-                            Some(path) => controller.open_path(path),
-                            None => controller.show_unsupported_location(),
-                        },
+                        Ok(file) => controller.open_file(&file),
                         Err(error) => info!(%error, "File selection was cancelled or failed"),
                     }
                 }
@@ -1424,33 +1429,45 @@ impl AppController {
         }
     }
 
-    fn clear_media(&self, message: &str) {
-        self.cancel_open();
-        self.close_image_editor();
-        self.close_trim_panel();
-        self.stop_playback();
-        *self.library.borrow_mut() = None;
-        self.update_navigation_buttons();
-        self.update_window_title();
-        self.show_image_page();
-        self.viewer.show_message(message);
+    fn open_failed(&self, message: &str) {
+        self.pending_open.take();
+        if self.library.borrow().is_some() {
+            gtk::AlertDialog::builder()
+                .message(message)
+                .modal(true)
+                .build()
+                .show(Some(&self.window));
+        } else {
+            self.viewer.show_message(message);
+        }
     }
 
-    fn show_unsupported_location(&self) {
-        #[cfg(feature = "image-edit")]
-        if self.image_editor.is_saving() {
-            return;
+    fn open_file(self: &Rc<Self>, file: &gio::File) {
+        match file.path() {
+            Some(path) => self.open_path(path),
+            None => {
+                if let Some(pending) = self.pending_open.take() {
+                    pending.cancel();
+                }
+                self.open_failed(
+                    "Only local files are supported by this version of Minimal Media.",
+                );
+            }
         }
-        self.clear_media("Only local files are supported by this version of Minimal Media.");
     }
 
     fn open_path(self: &Rc<Self>, path: PathBuf) {
         #[cfg(feature = "image-edit")]
-        if self.image_editor.is_saving() {
+        if self.image_editor.is_saving() || self.cleaning.get() {
             return;
         }
         info!(path = %path.display(), "Opening media file");
-        self.clear_media("Opening media…");
+        if let Some(pending) = self.pending_open.take() {
+            pending.cancel();
+        }
+        if self.library.borrow().is_none() {
+            self.viewer.show_message("Opening media…");
+        }
         let pending = gio::Cancellable::new();
         *self.pending_open.borrow_mut() = Some(pending.clone());
         let worker = pending.clone();
@@ -1467,28 +1484,29 @@ impl AppController {
             if pending.is_cancelled() {
                 return;
             }
-            controller.pending_open.take();
             match result {
                 Ok(Ok(mut library)) => {
                     library.set_looping(true);
                     if let Some(item) = library.current().cloned() {
-                        *controller.library.borrow_mut() = Some(library);
-                        controller.show_item(item);
+                        // Ask only after validation. Edits may have changed during the scan.
+                        controller.confirm_before_media_switch(move |controller| {
+                            if !pending.is_cancelled() {
+                                controller.cancel_open();
+                                controller.close_info();
+                                *controller.library.borrow_mut() = Some(library);
+                                controller.show_item(item);
+                            }
+                        });
                     } else {
                         controller
-                            .viewer
-                            .show_message("This file type is not in the supported media list.");
+                            .open_failed("This file type is not in the supported media list.");
                     }
                 }
                 Ok(Err(error)) => {
                     warn!(%error, "Could not open media path");
-                    controller
-                        .viewer
-                        .show_message(&format!("Could not open file.\n{error}"));
+                    controller.open_failed(&format!("Could not open file.\n{error}"));
                 }
-                Err(_) => controller
-                    .viewer
-                    .show_message("Could not scan the media folder."),
+                Err(_) => controller.open_failed("Could not scan the media folder."),
             }
         });
     }
@@ -1555,6 +1573,9 @@ impl AppController {
     }
 
     fn show_navigation_target(self: &Rc<Self>, item: MediaItem) {
+        if let Some(pending) = self.pending_open.take() {
+            pending.cancel();
+        }
         self.cancel_pending_playback();
         let now = Instant::now();
         let rapid = self
@@ -2011,6 +2032,38 @@ mod fullscreen_tests {
         assert!(pointer_moved(&anchor, 13., 10.));
         assert!(!pointer_moved(&anchor, 13., 10.));
         assert!(pointer_moved(&anchor, 15., 12.));
+    }
+
+    #[cfg(feature = "image-edit")]
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn rejected_open_preserves_editor() {
+        gtk::init().unwrap();
+        let app = Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let controller = Rc::new(AppController::new(&app));
+        controller.install_actions();
+        let library = MediaLibrary::from_file("data/screenshots/ss1.png").unwrap();
+        let path = library.current().unwrap().path.clone();
+        controller.library.replace(Some(library));
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 3, 4).unwrap();
+        controller.open_editor_surface(path.clone(), surface);
+        controller.open_file(&gio::File::for_uri("https://example.invalid/photo.png"));
+        assert!(controller.is_image_editor_open());
+        assert_eq!(
+            controller
+                .library
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .current()
+                .unwrap()
+                .path,
+            path
+        );
+        controller.window.destroy();
     }
 
     #[cfg(all(feature = "image-edit", feature = "playback"))]

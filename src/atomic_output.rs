@@ -1,6 +1,6 @@
 //! Shared sibling-file staging for image saves and media exports.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,15 +9,31 @@ use tracing::warn;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Reserve room for the suffix and extension even for names near NAME_MAX.
+/// Only shorten the generated suggestion, never a user-entered destination.
+pub(crate) fn copy_name(stem: &OsStr, suffix: &str, extension: Option<&OsStr>) -> OsString {
+    let mut tail = OsString::from(suffix);
+    if let Some(ext) = extension {
+        tail.push(".");
+        tail.push(ext);
+    }
+    let limit = 255usize.saturating_sub(tail.len());
+    let mut name = if stem.len() > limit {
+        let text = stem.to_string_lossy();
+        OsString::from(&text[..text.floor_char_boundary(limit)])
+    } else {
+        stem.to_owned()
+    };
+    name.push(tail);
+    name
+}
+
 pub(crate) fn temporary_path(destination: &Path) -> Result<PathBuf, String> {
-    let name = destination
+    destination
         .file_name()
         .ok_or_else(|| "Destination path does not contain a filename.".to_string())?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut temp = OsString::from(".");
-    temp.push(name);
-    temp.push(format!(".mm-tmp-{}-{id}", std::process::id()));
-    Ok(destination.with_file_name(temp))
+    Ok(destination.with_file_name(format!(".mm-tmp-{}-{id}", std::process::id())))
 }
 
 pub(crate) struct TempFileGuard(Option<PathBuf>);
@@ -28,7 +44,15 @@ impl TempFileGuard {
     }
 
     pub(crate) fn reserve_open(path: &Path) -> Result<(Self, fs::File), String> {
-        let file = fs::File::create_new(path)
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(path)
             .map_err(|error| format!("Could not reserve temporary output: {error}"))?;
         Ok((Self(Some(path.to_owned())), file))
     }
@@ -51,13 +75,54 @@ impl Drop for TempFileGuard {
 }
 
 pub(crate) fn commit(temp: &Path, destination: &Path, overwrite: bool) -> Result<(), String> {
-    fs::OpenOptions::new()
+    commit_if(temp, destination, overwrite, || Ok(()))
+}
+
+/// Decide cancellation only after the potentially long data sync. Once the
+/// caller authorizes publication, cancellation can no longer win.
+pub(crate) fn commit_if(
+    temp: &Path,
+    destination: &Path,
+    overwrite: bool,
+    begin_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let output = fs::OpenOptions::new()
         .write(true)
         .open(temp)
-        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("Could not open temporary output: {error}"))?;
+    if output.metadata().map_err(|e| e.to_string())?.len() == 0 {
+        return Err("Empty output. No file was replaced.".into());
+    }
+    output
+        .sync_all()
         .map_err(|error| format!("Could not sync temporary output: {error}"))?;
-
-    if overwrite {
+    let existing = if overwrite {
+        match fs::symlink_metadata(destination) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(
+                    "Cannot replace a symbolic link. Choose a regular file or a new name.".into(),
+                )
+            }
+            Ok(meta) if meta.is_file() => Some(meta),
+            Ok(_) => return Err("Destination must be a regular file.".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Could not inspect destination: {error}")),
+        }
+    } else {
+        None
+    };
+    begin_publish()?;
+    #[cfg(unix)]
+    if let Some(meta) = &existing {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        output
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .and_then(|()| output.sync_all())
+            .map_err(|error| format!("Could not preserve file permissions: {error}"))?;
+    }
+    drop(output);
+    if existing.is_some() {
         fs::rename(temp, destination)
     } else {
         publish_new(temp, destination)
@@ -68,7 +133,20 @@ pub(crate) fn commit(temp: &Path, destination: &Path, overwrite: bool) -> Result
         } else {
             format!("Could not publish output: {error}")
         }
-    })
+    })?;
+
+    #[cfg(unix)]
+    {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // The rename has already succeeded. Retrying it could replace a later save.
+        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            warn!(%error, "Output saved but directory sync failed");
+        }
+    }
+    Ok(())
 }
 
 // The existence check and publication must be a single filesystem operation.
@@ -122,6 +200,57 @@ fn publish_new(temp: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_keep_complete_unicode_and_extension() {
+        let stem = "ğ".repeat(125);
+        let suggested = copy_name(OsStr::new(&stem), "_private_10", Some(OsStr::new("jpg")));
+        assert!(suggested.len() <= 255);
+        assert!(suggested.to_str().unwrap().ends_with("_private_10.jpg"));
+        let target = PathBuf::from(format!("{stem}.jpg"));
+        assert!(temporary_path(&target).unwrap().as_os_str().len() < 64);
+    }
+
+    #[test]
+    fn empty_or_cancelled_publication_keeps_original() {
+        let target = temporary_path(&std::env::temp_dir().join("target")).unwrap();
+        let _target = TempFileGuard::reserve(&target).unwrap();
+        fs::write(&target, b"original").unwrap();
+        let temp = temporary_path(&target).unwrap();
+        let _temp = TempFileGuard::reserve(&temp).unwrap();
+        assert!(commit(&temp, &target, true).is_err());
+        fs::write(&temp, b"replacement").unwrap();
+        let result = commit_if(&temp, &target, true, || Err("cancel".into()));
+        assert_eq!(result.unwrap_err(), "cancel");
+        assert_eq!(fs::read(target).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_preserves_mode_and_refuses_symlink_overwrite() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let target = temporary_path(&std::env::temp_dir().join("target")).unwrap();
+        let _target = TempFileGuard::reserve(&target).unwrap();
+        fs::write(&target, b"original").unwrap();
+        let link = temporary_path(&target).unwrap();
+        symlink(&target, &link).unwrap();
+        let _link = TempFileGuard(Some(link.clone()));
+        for mode in [0o600, 0o640] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            let temp = temporary_path(&target).unwrap();
+            let mut guard = TempFileGuard::reserve(&temp).unwrap();
+            assert_eq!(fs::metadata(&temp).unwrap().permissions().mode() & 0o077, 0);
+            fs::write(&temp, b"new").unwrap();
+            assert!(commit(&temp, &link, true).is_err());
+            assert!(link.is_symlink());
+            commit(&temp, &target, true).unwrap();
+            guard.disarm();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+    }
 
     #[test]
     fn reservation_never_claims_or_deletes_an_existing_file() {

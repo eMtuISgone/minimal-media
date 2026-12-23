@@ -444,3 +444,23 @@ at an implicit pointer grab. Leave editor cursors alone.
 
 Select RGB for writable PNM-family and XBM encoders alongside JPEG and BMP.
 Preserve RGBA for unknown loaders to avoid silently losing transparency.
+
+## Protect editing and export sessions
+
+Validate a new library and its selection before asking to discard edits or
+cancel a trim. Rejected opens keep the active session. Confirm before Reset
+clears history. Keep the indexed track controls on backends that expose them.
+
+Reserve short sibling names with owner-only permissions on Unix. Preserve
+ordinary Unix mode bits on replacement, refuse symbolic link destinations,
+and sync the containing directory after publication where supported. A
+directory sync warning occurs after publication and must never trigger a retry.
+
+Require a primary media sample in addition to a nonempty file. The worker
+and the UI compete for a single transition to publication or cancellation
+after data sync. Wait for cleanup before continuing a requested navigation.
+
+Lossless EXIF cleanup copies the source file. For an edited canvas, including
+edits already saved under another name, offer a separate PNG export after
+confirmation. Write only the rendered pixels and disclose the loss of the
+source color profile. Keep undo history and the saved revision unchanged.

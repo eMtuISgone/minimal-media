@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, windows]
+    branches: [main, windows, 'fix/**']
   pull_request:
   workflow_call:
     inputs:
@@ -50,6 +50,14 @@ jobs:
           set -o pipefail
           GTK_A11Y=none xvfb-run -a cargo test --lib app::fullscreen_tests::fullscreen_chrome_lifecycle -- --exact --ignored | tee fullscreen-test.log
           grep -F 'test result: ok. 1 passed' fullscreen-test.log
+
+      - name: Rejected opens and edited private copies
+        run: |
+          set -eo pipefail
+          for test in app::fullscreen_tests::rejected_open_preserves_editor image::edit_view::privacy_tests::private_export_uses_canvas_even_after_save_as; do
+            GTK_A11Y=none xvfb-run -a cargo test --lib "$test" -- --exact --ignored | tee editor-test.log
+            grep -F 'test result: ok. 1 passed' editor-test.log
+          done
 
       - name: Image-only build (no GStreamer)
         run: cargo check --no-default-features

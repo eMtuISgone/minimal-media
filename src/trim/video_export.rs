@@ -22,12 +22,10 @@ use tracing::{debug, info};
 
 use super::export::{
     apply_tags_to_tail, compute_export_progress, handle_bus_message, install_trim_range_probe,
-    resolve_factory, BusOutcome, ExportRequest, FormatExportCapabilities, ModeAvailability,
-    PipelineGuard, BUS_POLL_MS,
+    publish_export, resolve_factory, BusOutcome, ExportControl, ExportRequest,
+    FormatExportCapabilities, MediaSamples, ModeAvailability, PipelineGuard, BUS_POLL_MS,
 };
-use super::model::{
-    commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode,
-};
+use super::model::{temporary_export_path, validate_export_extension, TrimMode};
 use crate::atomic_output::TempFileGuard;
 
 #[derive(Debug, Clone, Copy)]
@@ -181,7 +179,7 @@ pub fn export_video_sync(
 
 pub(super) fn export_video_ranges(
     request: &ExportRequest,
-    cancel: &AtomicBool,
+    cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
 ) -> Result<PathBuf, String> {
@@ -224,10 +222,7 @@ pub(super) fn export_video_ranges(
         progress_bits,
     )?;
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Export cancelled.".into());
-    }
-    commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
+    publish_export(&temp_path, request, cancel)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
 
@@ -243,7 +238,7 @@ fn run_video_accurate_pipeline(
     ranges: &[super::model::TrimRange],
     temp_path: &Path,
     spec: VideoAccurateSpec,
-    cancel: &AtomicBool,
+    cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
 ) -> Result<(), String> {
     let pipeline = gst::Pipeline::with_name("mm-video-export");
@@ -306,11 +301,12 @@ fn run_video_accurate_pipeline(
         .map_err(|error| format!("Could not start video export pipeline: {error:?}"))?;
 
     let mut collected_tags = gst::TagList::new();
+    let samples = MediaSamples::default();
     let mut linked = false;
     let poll_timeout = gst::ClockTime::from_mseconds(BUS_POLL_MS);
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             debug!(source = %request.source.display(), "Video trim export cancelled");
             return Err("Export cancelled.".to_string());
         }
@@ -332,7 +328,7 @@ fn run_video_accurate_pipeline(
                 gst::MessageType::Tag,
             ]) {
                 if handle_bus_message(&extra, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                    return Ok(());
+                    return samples.validate();
                 }
             }
         }
@@ -356,7 +352,7 @@ fn run_video_accurate_pipeline(
                     &["queue", "videoconvert"],
                     spec.video_stages,
                     ranges,
-                    false,
+                    Some(&samples),
                 )?;
                 let video_sink_pad = video_entry
                     .static_pad("sink")
@@ -381,7 +377,7 @@ fn run_video_accurate_pipeline(
                         &["queue", "audioconvert", "audioresample"],
                         spec.audio_stages,
                         ranges,
-                        true,
+                        None,
                     )?;
                     let audio_sink_pad = audio_entry
                         .static_pad("sink")
@@ -441,7 +437,7 @@ fn run_video_accurate_pipeline(
         }
     }
 
-    Ok(())
+    samples.validate()
 }
 
 fn connect_av_discovery(
@@ -508,7 +504,7 @@ fn attach_stream_branch(
     prefix_factories: &[&str],
     stages: &[&[&'static str]],
     ranges: &[super::model::TrimRange],
-    audio: bool,
+    video_samples: Option<&MediaSamples>,
 ) -> Result<gst::Element, String> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(prefix_factories.len() + stages.len());
 
@@ -520,7 +516,7 @@ fn attach_stream_branch(
     }
 
     if !ranges.is_empty() {
-        elements.push(super::join::stage(ranges, audio)?);
+        elements.push(super::join::stage(ranges, video_samples.is_none())?);
     }
     for stage in stages {
         let factory = resolve_factory(stage)
@@ -541,6 +537,13 @@ fn attach_stream_branch(
     let last = elements
         .last()
         .ok_or_else(|| "Stream branch has no elements.".to_string())?;
+    if let Some(samples) = video_samples {
+        samples.watch(
+            &last
+                .static_pad("src")
+                .ok_or("Missing video encoder output")?,
+        )?;
+    }
     last.link(muxer)
         .map_err(|error| format!("Could not link stream branch to muxer: {error}"))?;
 

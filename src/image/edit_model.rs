@@ -8,7 +8,7 @@
 mod object;
 pub(super) use object::ObjectState;
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Minimum allowed width or height (in pixels) for crop operations.
@@ -61,6 +61,9 @@ impl EditColor {
     pub fn from_hex(input: &str) -> Option<Self> {
         let trimmed = input.trim();
         let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
         match hex.len() {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -655,22 +658,11 @@ pub fn dimensions_after_ops(start_width: i32, start_height: i32, ops: &[EditOp])
 /// extension.
 pub fn default_edited_output_path(source: &Path, fallback_extension: Option<&str>) -> PathBuf {
     let parent = source.parent().unwrap_or(Path::new(""));
-    let stem = source
-        .file_stem()
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("image"));
-
-    let mut file_name = stem;
-    file_name.push("_edited");
-    if let Some(ext) = fallback_extension {
-        file_name.push(".");
-        file_name.push(ext);
-    } else if let Some(ext) = source.extension() {
-        file_name.push(".");
-        file_name.push(ext);
-    }
-
-    parent.join(file_name)
+    let stem = source.file_stem().unwrap_or_else(|| OsStr::new("image"));
+    let ext = fallback_extension
+        .map(OsStr::new)
+        .or_else(|| source.extension());
+    parent.join(crate::atomic_output::copy_name(stem, "_edited", ext))
 }
 
 /// Returns a unique temporary file path in the same directory as `destination`
@@ -724,6 +716,13 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_hex_without_slicing_utf8() {
+        for input in ["ğa", "#€123", "aç", "12🟣", "+a", "#+10203"] {
+            assert_eq!(EditColor::from_hex(input), None);
         }
     }
 

@@ -20,6 +20,22 @@ use crate::image::pixels::PackedPixels;
 use crate::image::viewer::copy_surface_to_clipboard;
 
 impl ImageEditorInner {
+    /// The privacy controller holds the editor insensitive throughout this export.
+    /// Exporting a copy must not acknowledge unsaved edits in the document.
+    pub(super) async fn save_private_png(&self, path: PathBuf) -> Result<(), String> {
+        let format = resolve_writable_format(&path)?;
+        let surface = self
+            .rendered_surface
+            .borrow()
+            .clone()
+            .ok_or("No rendered image to export.")?;
+        let pixels = snapshot_pixels(&surface, format.supports_alpha).await?;
+        drop(surface);
+        gio::spawn_blocking(move || encode(pixels, format, &path, false))
+            .await
+            .map_err(|_| "Private image export failed.")?
+    }
+
     pub(super) fn copy_to_clipboard(&self) {
         self.finish_text(true);
         let result = {
@@ -46,9 +62,18 @@ impl ImageEditorInner {
         self.save_dialog(false);
     }
 
+    fn waiting_for_insert(&self) -> bool {
+        if self.insert_task.borrow().is_some() {
+            self.status_label
+                .set_text("Wait for the image to finish loading.");
+            return true;
+        }
+        false
+    }
+
     fn save_dialog(self: &Rc<Self>, close_window: bool) {
         self.finish_text(true);
-        if self.saving.get() {
+        if self.saving.get() || self.waiting_for_insert() {
             return;
         }
         let Some(source) = self.source_path.borrow().clone() else {
@@ -148,7 +173,7 @@ impl ImageEditorInner {
         allow_overwrite: bool,
         close_window: bool,
     ) {
-        if self.saving.get() {
+        if self.saving.get() || self.waiting_for_insert() {
             return;
         }
         let revision = self
@@ -189,6 +214,7 @@ impl ImageEditorInner {
             // Keep editing if another change arrived while encoding.
             if saved
                 && close_window
+                && inner.insert_task.borrow().is_none()
                 && inner.text_preview().is_none()
                 && inner
                     .document
@@ -254,6 +280,9 @@ impl ImageEditorInner {
         if self.saving.get() {
             self.status_label
                 .set_text("Please wait for the save to finish.");
+            return;
+        }
+        if self.waiting_for_insert() {
             return;
         }
         let dirty = self

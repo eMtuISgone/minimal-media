@@ -502,8 +502,18 @@ impl PlaybackSession {
         }
     }
 
+    // playbin3 uses stream collections instead of playbin's indexed tracks.
+    pub(super) fn supports_track_controls(&self) -> bool {
+        ["n-audio", "current-audio", "n-text", "current-text"]
+            .iter()
+            .all(|name| self.pipeline.find_property(name).is_some())
+    }
+
     /// Lists available audio tracks in the current stream.
     pub fn audio_tracks(&self) -> Vec<MediaTrack> {
+        if !self.supports_track_controls() {
+            return Vec::new();
+        }
         let count = self.pipeline.property::<i32>("n-audio").max(0);
         let current = self.pipeline.property::<i32>("current-audio");
         (0..count)
@@ -522,11 +532,16 @@ impl PlaybackSession {
 
     /// Switches the active audio track by 0-based index.
     pub fn set_audio_track(&self, index: i32) {
-        self.pipeline.set_property("current-audio", index);
+        if self.supports_track_controls() {
+            self.pipeline.set_property("current-audio", index);
+        }
     }
 
     /// Lists available embedded or external subtitle tracks.
     pub fn subtitle_tracks(&self) -> Vec<MediaTrack> {
+        if !self.supports_track_controls() {
+            return Vec::new();
+        }
         let count = self.pipeline.property::<i32>("n-text").max(0);
         let current = self.pipeline.property::<i32>("current-text");
         let text_enabled = is_text_flag_enabled(&self.pipeline);
@@ -558,6 +573,9 @@ impl PlaybackSession {
     /// Selects a subtitle track (`Some(index)`), or disables subtitles (`None`)
     /// by unsetting playbin's `text` flag.
     pub fn set_subtitle_track(&self, index: Option<i32>) {
+        if !self.supports_track_controls() {
+            return;
+        }
         match index {
             Some(track_index) => {
                 set_text_flag(&self.pipeline, true);
@@ -572,6 +590,9 @@ impl PlaybackSession {
     /// Loads an external subtitle file (`suburi`) and restores the current
     /// playback position and play/pause state asynchronously on `AsyncDone`.
     pub fn set_external_subtitle(&mut self, subtitle_path: &Path) -> Result<(), String> {
+        if !self.supports_track_controls() {
+            return Err("Track selection requires playbin.".into());
+        }
         let was_playing = self.is_playing();
         let saved_position = self.position().unwrap_or(gst::ClockTime::ZERO);
         let sub_uri = gtk::gio::File::for_path(subtitle_path).uri();

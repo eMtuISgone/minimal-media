@@ -38,11 +38,13 @@ The ZIP and AppImage include Fira Sans. Drop a supported media file onto the win
 > [!IMPORTANT]
 > Keep your originals and export to a new file. Video trims re-encode the picture and may reduce quality. Only the first audio stream encountered is included. Additional audio tracks and subtitles are omitted. Selecting a track for playback does not change export selection.
 >
-> Saving an edited image does not carry over the original EXIF or ICC profile. Replacing a file can change its permissions or replace a symbolic link. Check permissions before sharing sensitive files. Very long filenames can cause a save to fail.
+> Saving an edited image does not carry over the original EXIF or ICC profile. On Linux, new files are private to your account by default. Replacing a regular file preserves its Unix permission bits. Choose a regular file or a new name when the destination is a symbolic link. Check ownership and access rules before sharing sensitive files.
 
 Closing the window with unsaved image edits offers **Save**, **Discard** or
 **Cancel**. Closing the trim panel or the window during export asks before
-cancelling. On Windows, replacing the playing file stops playback first.
+cancelling. Switching files waits for the export worker to finish. You can cancel
+through the data sync. Once the final file replacement starts, the app reports
+that it is finishing the save. On Windows, replacing the playing file stops playback first.
 Wait for audio waveform analysis to finish before replacing the original.
 
 Open a file to browse its folder in natural order. Minimal Media scans the folder in the background and loops back to the first item after the last.
@@ -50,7 +52,7 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 <details>
 <summary><strong>Edit images and remove private EXIF data</strong></summary>
 
-- The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. Confirm to save a separate `_private` copy without recompressing the image. Cancel leaves the folder unchanged.
+- The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. With an untouched image, confirm to save a separate `_private` copy without recompressing it. After editing, the tag offers a PNG of the edited canvas. Cancel leaves the folder unchanged.
 - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
 - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still use full resolution. The editor reuses decoded pixels when available and otherwise loads the original in the background.
 - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
@@ -227,7 +229,13 @@ make install
 
 ### Private EXIF cleanup
 
-The **EXIF** tag lists the categories found before writing a copy. These may include GPS,
+After editing, use **EXIF → Save edited PNG** to export the visible result,
+including applied crops, blur and pixelation. This also works after Save As.
+The new `_private.png` omits source metadata, including the ICC color profile,
+so colors can change. Exporting this copy leaves your editing history and
+unsaved status intact. Check the saved pixels before sharing.
+
+For an untouched image, the **EXIF** tag lists the categories found before writing a copy. These may include GPS,
 timestamps, author and copyright text, device identifiers, comments, software
 history, maker notes and embedded previews. Camera and lens models, orientation,
 color profiles and exposure settings are preserved when stored separately from

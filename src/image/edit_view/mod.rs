@@ -170,7 +170,7 @@ impl ImageEditor {
         let rotate_btn = top_bar_icon_button(TopBarIcon::RotateCw, "Rotate 90° clockwise");
         let privacy_button = Icon::Exif.button(
             "EXIF",
-            "Review private EXIF data and save a cleaned copy (JPEG, PNG, WebP)",
+            "Review EXIF or save edits as a PNG without source metadata",
         );
         let undo_button = top_bar_icon_button(TopBarIcon::Undo, "Undo last edit (Ctrl+Z)");
         let redo_button = top_bar_icon_button(TopBarIcon::Redo, "Redo edit (Ctrl+Shift+Z)");
@@ -449,6 +449,25 @@ impl ImageEditor {
         self.inner.saving.get()
     }
 
+    /// A saved-as revision still differs from the file the EXIF tool would read.
+    /// Never fall back to the source when an edit is visible or in flight.
+    pub(crate) fn prepare_private_copy(&self) -> Result<bool, &'static str> {
+        if self.is_saving() || self.inner.insert_task.borrow().is_some() {
+            return Err("Wait for the current image operation to finish.");
+        }
+        if self.inner.pending_crop.get().is_some() || self.inner.draft.borrow().is_some() {
+            return Err("Finish or cancel the current edit before creating a copy.");
+        }
+        self.inner.finish_text(true);
+        let doc = self.inner.document.borrow();
+        let doc = doc.as_ref().ok_or("No image is open.")?;
+        Ok(doc.has_edits() || doc.is_dirty())
+    }
+
+    pub(crate) async fn save_private_png(&self, path: PathBuf) -> Result<(), String> {
+        self.inner.save_private_png(path).await
+    }
+
     pub fn set_on_saved(&self, callback: impl Fn(&Path) + 'static) {
         *self.inner.on_saved.borrow_mut() = Some(Box::new(callback));
     }
@@ -496,7 +515,8 @@ impl ImageEditor {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.inner.text_preview().is_some()
+        self.inner.insert_task.borrow().is_some()
+            || self.inner.text_preview().is_some()
             || self
                 .inner
                 .document
@@ -651,7 +671,7 @@ impl ImageEditorInner {
         let weak = Rc::downgrade(self);
         self.reset_button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
-                inner.reset();
+                inner.confirm_reset();
             }
         });
 
@@ -931,6 +951,30 @@ impl ImageEditorInner {
         }
     }
 
+    fn confirm_reset(self: &Rc<Self>) {
+        let dialog = gtk::AlertDialog::builder()
+            .message("Discard all edits?")
+            .detail("Reset restores the original image and clears undo and redo history.")
+            .modal(true)
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        dialog.set_buttons(&["Keep Editing", "Reset"]);
+        let parent = self.root.root().and_downcast::<gtk::Window>();
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            parent.as_ref(),
+            None::<&gtk::gio::Cancellable>,
+            move |choice| {
+                if matches!(choice, Ok(1)) {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.reset();
+                    }
+                }
+            },
+        );
+    }
+
     fn reset(&self) {
         self.finish_text(true);
         self.cancel_insert();
@@ -1041,5 +1085,49 @@ impl ImageEditorInner {
         *self.draft.borrow_mut() = None;
         self.refresh_controls();
         self.area.queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn private_export_uses_canvas_even_after_save_as() {
+        gtk::init().unwrap();
+        let editor = ImageEditor::new();
+        let image = ImageSurface::create(gtk::cairo::Format::ARgb32, 9, 6).unwrap();
+        editor
+            .open_surface(PathBuf::from("source.jpg"), image)
+            .unwrap();
+        assert!(!editor.prepare_private_copy().unwrap());
+        editor.inner.push_op(EditOp::Rotate90Cw);
+        assert!(editor.prepare_private_copy().unwrap());
+        editor
+            .inner
+            .document
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .mark_saved();
+        assert!(!editor.is_dirty());
+        assert!(editor.prepare_private_copy().unwrap());
+        let folder = std::env::temp_dir().join(format!("mm-private-test-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("source_private.png");
+        let main = gtk::glib::MainContext::default();
+        main.block_on(editor.save_private_png(path.clone()))
+            .unwrap();
+        let copy = load_original_surface(&path).unwrap();
+        assert_eq!((copy.width(), copy.height()), (6, 9));
+        assert!(main
+            .block_on(editor.save_private_png(path.clone()))
+            .is_err());
+        editor.undo();
+        assert!(editor.is_dirty());
+        assert!(editor.prepare_private_copy().unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 }

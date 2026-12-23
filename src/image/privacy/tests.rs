@@ -124,6 +124,14 @@ fn review_and_save_never_overwrite_and_reject_changes() {
     let second = inspect(&source).unwrap().unwrap().save().unwrap();
     assert_ne!(second, first);
     assert!(inspect(&second).unwrap().is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&second).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     assert_eq!(fs::read(&source).unwrap(), jpeg());
     let plan = inspect(&source).unwrap().unwrap();
     fs::write(&source, b"changed").unwrap();

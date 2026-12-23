@@ -74,7 +74,8 @@ struct TrimPanelInner {
     waveform: RefCell<Option<WaveformData>>,
     waveform_job: RefCell<Option<WaveformJob>>,
     export_job: RefCell<Option<ExportJob>>,
-    close_after_cancel: Cell<Option<bool>>,
+    confirming_cancel: Cell<bool>,
+    after_export: RefCell<Option<Box<dyn FnOnce()>>>,
     #[cfg(windows)]
     reopen_source: Cell<bool>,
     job_poll_source: RefCell<Option<SourceId>>,
@@ -227,7 +228,8 @@ impl TrimPanel {
             waveform: RefCell::new(None),
             waveform_job: RefCell::new(None),
             export_job: RefCell::new(None),
-            close_after_cancel: Cell::new(None),
+            confirming_cancel: Cell::new(false),
+            after_export: RefCell::new(None),
             #[cfg(windows)]
             reopen_source: Cell::new(false),
             job_poll_source: RefCell::new(None),
@@ -259,6 +261,11 @@ impl TrimPanel {
 
     pub(crate) fn request_close(&self, window: bool) {
         self.inner.request_close(window);
+    }
+
+    pub(crate) fn confirm_switch(&self, action: impl FnOnce() + 'static) {
+        self.inner
+            .confirm_cancel("Switching media", "Cancel Export and Switch", action);
     }
 
     pub fn set_chrome_visible(&self, visible: bool) {
@@ -500,41 +507,62 @@ impl TrimPanelInner {
     }
 
     fn request_close(self: &Rc<Self>, window: bool) {
-        if self.close_after_cancel.get().is_some() {
+        let weak = Rc::downgrade(self);
+        self.confirm_cancel("Closing", "Cancel Export and Close", move || {
+            let Some(inner) = weak.upgrade() else { return };
+            if window {
+                if let Some(parent) = inner.root.root().and_downcast::<gtk::Window>() {
+                    parent.close();
+                }
+            } else {
+                inner.close();
+            }
+        });
+    }
+
+    fn confirm_cancel(
+        self: &Rc<Self>,
+        operation: &str,
+        button: &str,
+        action: impl FnOnce() + 'static,
+    ) {
+        if self.confirming_cancel.get() || self.after_export.borrow().is_some() {
             return;
         }
         if self.export_job.borrow().is_none() {
-            self.close();
+            action();
             return;
         }
-        let Some(parent) = self
-            .root
-            .root()
-            .and_then(|w| w.downcast::<gtk::Window>().ok())
-        else {
+        let Some(parent) = self.root.root().and_downcast::<gtk::Window>() else {
             return;
         };
         let dialog = AlertDialog::builder()
             .message("Export in progress")
-            .detail("Closing will cancel the running export.")
+            .detail(format!("{operation} will request cancellation. If the file is already being published, the save will finish first."))
             .modal(true)
             .cancel_button(0)
             .default_button(0)
             .build();
-        dialog.set_buttons(&["Keep Exporting", "Cancel Export and Close"]);
+        dialog.set_buttons(&["Keep Exporting", button]);
+        self.confirming_cancel.set(true);
         let weak = Rc::downgrade(self);
         dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
             let Some(inner) = weak.upgrade() else { return };
-            if matches!(choice, Ok(1)) && inner.export_job.borrow().is_some() {
-                // Let the worker tear down its pipeline and temporary file before exit.
-                inner.close_after_cancel.set(Some(window));
-                inner.cancel_export();
+            inner.confirming_cancel.set(false);
+            if matches!(choice, Ok(1)) {
+                if inner.export_job.borrow().is_some() {
+                    inner.after_export.replace(Some(Box::new(action)));
+                    inner.cancel_export();
+                } else {
+                    // Finished while the user was reading the question.
+                    action();
+                }
             }
         });
     }
 
     fn close(&self) {
-        self.close_after_cancel.set(None);
+        self.after_export.take();
         #[cfg(windows)]
         self.reopen_source.set(false);
         self.stop_jobs_and_timers();
@@ -873,6 +901,7 @@ impl TrimPanelInner {
                 self.progress_bar.set_fraction(0.0);
                 self.progress_bar.set_text(Some("Exporting… 0%"));
                 self.progress_bar.set_visible(true);
+                self.cancel_export_button.set_sensitive(true);
                 self.cancel_export_button.set_visible(true);
                 self.status_label.set_text(match kind {
                     MediaKind::Video => "Exporting trimmed video…",
@@ -905,8 +934,12 @@ impl TrimPanelInner {
 
     fn cancel_export(&self) {
         if let Some(job) = self.export_job.borrow().as_ref() {
-            job.cancel();
-            self.status_label.set_text("Cancelling export…");
+            self.cancel_export_button.set_sensitive(false);
+            self.status_label.set_text(if job.try_cancel() {
+                "Cancelling export…"
+            } else {
+                "Finishing save… It is too late to cancel."
+            });
         }
     }
 
@@ -1001,23 +1034,7 @@ impl TrimPanelInner {
             } else {
                 self.reopen_source.set(false);
             }
-            if let Some(window) = self.close_after_cancel.take() {
-                let weak = Rc::downgrade(self);
-                gtk::glib::idle_add_local_once(move || {
-                    let Some(inner) = weak.upgrade() else { return };
-                    if window {
-                        if let Some(parent) = inner
-                            .root
-                            .root()
-                            .and_then(|w| w.downcast::<gtk::Window>().ok())
-                        {
-                            parent.close();
-                        }
-                    } else {
-                        inner.close();
-                    }
-                });
-            }
+            let after_export = self.after_export.take();
             match outcome {
                 Ok(saved_path) => {
                     let name = saved_path
@@ -1041,6 +1058,11 @@ impl TrimPanelInner {
                     warn!(%error, "Trim export did not complete");
                     self.status_label.set_text(&error);
                 }
+            }
+            // Run only after the worker has torn down the pipeline and removed
+            // its temporary file, and after any successful overwrite reload.
+            if let Some(action) = after_export {
+                gtk::glib::idle_add_local_once(action);
             }
         }
 

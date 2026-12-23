@@ -59,7 +59,9 @@ Electron, or web UI.
 9. **Stop and ask** when a task conflicts with this file or a decision in
    section 5.
 10. **Branch policy.** Do not commit directly to `main` unless the human
-    explicitly instructs you to do so. Never force-push.
+    explicitly instructs you to do so. Never force-push. After merging a work
+   branch into main, verify the merge and remove that branch locally and on
+   origin. Preserve any commits that have not been merged.
 
 ## 3. Verification chain
 
@@ -244,10 +246,12 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
     confirmation. Prepare one output buffer in strips on the GTK thread.
     Encode and publish on a worker, marking only the captured revision saved.
     Insert the saved image into the active folder in natural order.
+    Never snapshot during an outstanding insert. Confirm before clearing history.
 
 - The right-hand tag reviews JPEG, PNG and WebP EXIF only on demand.
-  Keep the source intact, require confirmation and publish a new copy without
-  re-encoding. Explicitly disclose that other metadata can remain.
+  For an untouched source, confirm before lossless cleanup and disclose
+  remaining metadata. When edits exist, offer only an explicitly confirmed
+  private PNG of the rendered canvas. Neither flow may replace an existing file.
 
 ### Playback (`src/playback/`)
 
@@ -303,7 +307,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.
 - Confirm before abandoning image edits or exports, including window close,
-  trim close and Escape. Wait for cancellation before exiting the application.
+  trim close and Escape. Wait for the worker before switching or exiting.
+  Require primary media samples and nonempty output before publication.
+  Cancellation and publication are mutually exclusive after data sync.
   Insert exported clips in the current library without rescanning.
 - Media canvas interactions: drag-and-drop local files, single-click play/pause
   on active audio/video, double-click fullscreen (restoring prior play/pause

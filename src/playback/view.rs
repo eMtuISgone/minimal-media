@@ -466,8 +466,6 @@ impl PlayerViewInner {
         self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
         self.play_pause_button.set_sensitive(true);
-        self.tracks_button
-            .set_visible(item.kind == MediaKind::Video);
         self.reset_seek_bar();
 
         let is_audio = item.kind == MediaKind::Audio;
@@ -504,6 +502,9 @@ impl PlayerViewInner {
             },
         ) {
             Ok(session) => {
+                self.tracks_button.set_visible(
+                    item.kind == MediaKind::Video && session.supports_track_controls(),
+                );
                 *self.session.borrow_mut() = Some(session);
                 self.desired_playing.set(true);
                 self.sync_progress();

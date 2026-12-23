@@ -72,7 +72,7 @@ impl ImageEditorInner {
     }
 
     fn insert_limit(&self) -> Option<i32> {
-        if self.insert_task.borrow().is_some() {
+        if self.insert_task.borrow().is_some() || !self.root.is_sensitive() {
             return None;
         }
         let (w, h) = self.document.borrow().as_ref()?.current_dimensions();

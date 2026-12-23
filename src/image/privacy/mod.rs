@@ -29,17 +29,16 @@ fn stamp(file: &File) -> io::Result<(u64, SystemTime)> {
     Ok((meta.len(), meta.modified()?))
 }
 
-fn destination(path: &Path) -> Result<PathBuf, String> {
-    let mut stem = path.file_stem().ok_or("Missing file name")?.to_owned();
-    stem.push("_private");
+pub(crate) fn destination(path: &Path) -> Result<PathBuf, String> {
+    let stem = path.file_stem().ok_or("Missing file name")?;
     let ext = path.extension().ok_or("Missing extension")?;
     for i in 1..=1000 {
-        let mut name = stem.clone();
-        if i > 1 {
-            name.push(format!("_{i}"));
-        }
-        name.push(".");
-        name.push(ext);
+        let suffix = if i == 1 {
+            "_private".to_owned()
+        } else {
+            format!("_private_{i}")
+        };
+        let name = crate::atomic_output::copy_name(stem, &suffix, Some(ext));
         let candidate = path.with_file_name(name);
         match fs::symlink_metadata(&candidate) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),

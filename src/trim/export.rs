@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,10 +21,7 @@ use gstreamer as gst;
 use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
 
-use super::model::{
-    commit_temporary_export, temporary_export_path, validate_export_extension, TrimMode, TrimRange,
-};
-use super::video_export::export_video_sync;
+use super::model::{temporary_export_path, validate_export_extension, TrimMode, TrimRange};
 use crate::atomic_output::TempFileGuard;
 
 pub(crate) const BUS_POLL_MS: u64 = 25;
@@ -267,12 +264,110 @@ fn probe_mode_spec(spec: ModeSpec) -> ModeAvailability {
     }
 }
 
+/// A UI request and the worker compete for a single transition out of RUNNING.
+/// Synchronous callers retain their existing caller-owned cancellation flag.
+pub(super) trait ExportControl {
+    fn cancelled(&self) -> bool;
+    fn begin_publish(&self) -> bool;
+}
+
+impl ExportControl for AtomicBool {
+    fn cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+    fn begin_publish(&self) -> bool {
+        !self.cancelled()
+    }
+}
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const PUBLISHING: u8 = 2;
+
+#[derive(Default)]
+struct JobState(AtomicU8);
+
+impl JobState {
+    fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            != Err(PUBLISHING)
+    }
+}
+
+impl ExportControl for JobState {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == CANCELLED
+    }
+    fn begin_publish(&self) -> bool {
+        self.0
+            .compare_exchange(RUNNING, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+pub(super) fn publish_export(
+    temp: &Path,
+    request: &ExportRequest,
+    control: &dyn ExportControl,
+) -> Result<(), String> {
+    crate::atomic_output::commit_if(temp, &request.destination, request.allow_overwrite, || {
+        if control.begin_publish() {
+            Ok(())
+        } else {
+            Err("Export cancelled.".into())
+        }
+    })
+}
+
+/// Observe the primary stream before muxing. A container header or audio
+/// track alone must never count as a successful video export.
+#[derive(Default)]
+pub(super) struct MediaSamples(Arc<AtomicBool>);
+
+impl MediaSamples {
+    pub(super) fn watch(&self, pad: &gst::Pad) -> Result<(), String> {
+        let seen = self.0.clone();
+        pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, info| {
+                let sample = |buffer: &gst::BufferRef| {
+                    buffer.size() > 0
+                        && !buffer.flags().contains(gst::BufferFlags::GAP)
+                        && (!buffer.flags().contains(gst::BufferFlags::HEADER)
+                            || (buffer.pts().is_some()
+                                && buffer.duration().is_some_and(|d| d > gst::ClockTime::ZERO)))
+                };
+                if info.buffer().is_some_and(|buf| sample(buf))
+                    || info
+                        .buffer_list()
+                        .is_some_and(|list| list.iter().any(sample))
+                {
+                    seen.store(true, Ordering::Release);
+                    return gst::PadProbeReturn::Remove;
+                }
+                gst::PadProbeReturn::Ok
+            },
+        )
+        .ok_or("Could not monitor exported media")?;
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.0.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("No media samples in the selection.".into())
+        }
+    }
+}
+
 /// Cancellable background audio or video trim export handle.
 ///
 /// Dropping this handle cancels the export, tears down its GStreamer pipeline,
 /// and deletes any incomplete temporary file.
 pub struct ExportJob {
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<JobState>,
     progress_bits: Arc<AtomicU64>,
     result_rx: Receiver<Result<PathBuf, String>>,
 }
@@ -280,12 +375,16 @@ pub struct ExportJob {
 impl ExportJob {
     /// Starts an asynchronous audio export on a single short-lived worker thread.
     pub fn start(request: ExportRequest) -> Result<Self, String> {
-        Self::start_with_worker("mm-audio-export", request, export_audio_sync)
+        Self::start_with_worker("mm-audio-export", request, |r, c, p| {
+            export_audio_ranges(r, c, p, &[])
+        })
     }
 
     /// Starts an asynchronous video export on a single short-lived worker thread.
     pub fn start_video(request: ExportRequest) -> Result<Self, String> {
-        Self::start_with_worker("mm-video-export", request, export_video_sync)
+        Self::start_with_worker("mm-video-export", request, |r, c, p| {
+            super::video_export::export_video_ranges(r, c, p, &[])
+        })
     }
 
     pub(super) fn start_selection(
@@ -319,11 +418,11 @@ impl ExportJob {
     fn start_with_worker(
         thread_name: &str,
         request: ExportRequest,
-        runner: impl FnOnce(&ExportRequest, &AtomicBool, &AtomicU64) -> Result<PathBuf, String>
+        runner: impl FnOnce(&ExportRequest, &dyn ExportControl, &AtomicU64) -> Result<PathBuf, String>
             + Send
             + 'static,
     ) -> Result<Self, String> {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(JobState::default());
         let worker_cancel = Arc::clone(&cancel);
         let progress_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let worker_progress = Arc::clone(&progress_bits);
@@ -332,7 +431,7 @@ impl ExportJob {
         thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                let result = runner(&request, &worker_cancel, &worker_progress)
+                let result = runner(&request, worker_cancel.as_ref(), &worker_progress)
                     .map(|path| crate::library::canonical_media_path(&path).unwrap_or(path));
                 let _ = result_tx.send(result);
             })
@@ -347,7 +446,11 @@ impl ExportJob {
 
     /// Requests cancellation; the worker stops the pipeline and deletes the temp file.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.try_cancel();
+    }
+
+    pub(super) fn try_cancel(&self) -> bool {
+        self.cancel.cancel()
     }
 
     /// Returns the latest export progress in `0.0..=1.0`.
@@ -401,7 +504,7 @@ pub fn export_audio_sync(
 
 pub(super) fn export_audio_ranges(
     request: &ExportRequest,
-    cancel: &AtomicBool,
+    cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
 ) -> Result<PathBuf, String> {
@@ -454,10 +557,7 @@ pub(super) fn export_audio_ranges(
         progress_bits,
     )?;
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Export cancelled.".into());
-    }
-    commit_temporary_export(&temp_path, &request.destination, request.allow_overwrite)?;
+    publish_export(&temp_path, request, cancel)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
 
@@ -474,7 +574,7 @@ fn run_export_pipeline(
     temp_path: &Path,
     stages: &[&[&'static str]],
     output_caps: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
 ) -> Result<(), String> {
     let pipeline = gst::Pipeline::with_name("mm-audio-export");
@@ -526,6 +626,7 @@ fn run_export_pipeline(
         }
     }
 
+    let first_stage = tail_elements.len();
     for stage in stages {
         let factory = resolve_factory(stage)
             .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
@@ -562,6 +663,17 @@ fn run_export_pipeline(
     gst::Element::link_many(&tail_refs)
         .map_err(|error| format!("Could not link export tail elements: {error}"))?;
 
+    // Encoded audio before the tag/container muxer, or input to a direct
+    // remux (including wavenc, which writes its own RIFF header).
+    let samples = MediaSamples::default();
+    let direct =
+        request.mode == TrimMode::FastCut || stages.first().is_some_and(|s| s.contains(&"wavenc"));
+    if !direct {
+        let pad = tail_elements[first_stage]
+            .static_pad("src")
+            .ok_or("Missing audio encoder output")?;
+        samples.watch(&pad)?;
+    }
     let tail_entry = tail_elements
         .first()
         .cloned()
@@ -630,7 +742,7 @@ fn run_export_pipeline(
     let poll_timeout = gst::ClockTime::from_mseconds(BUS_POLL_MS);
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             debug!(source = %request.source.display(), "Audio trim export cancelled");
             return Err("Export cancelled.".to_string());
         }
@@ -653,7 +765,7 @@ fn run_export_pipeline(
                 gst::MessageType::Tag,
             ]) {
                 if handle_bus_message(&extra, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                    return Ok(());
+                    return samples.validate();
                 }
             }
         }
@@ -686,6 +798,10 @@ fn run_export_pipeline(
                         !ranges.is_empty(),
                         Arc::clone(&probe_progress),
                     );
+
+                    if direct {
+                        samples.watch(&sink_pad)?;
+                    }
 
                     pad.link(&sink_pad).map_err(|error| {
                         format!("Could not link audio stream to export pipeline: {error}")
@@ -728,7 +844,7 @@ fn run_export_pipeline(
         }
     }
 
-    Ok(())
+    samples.validate()
 }
 
 /// Guards `pad` against pre-seek data and out-of-range frames while
@@ -1030,6 +1146,41 @@ mod tests {
         }
         let _ = pipeline.set_state(gst::State::Null);
         Some((tags, duration))
+    }
+
+    #[test]
+    fn cancellation_and_publication_are_mutually_exclusive() {
+        use super::{ExportControl, JobState};
+        let cancelled = JobState::default();
+        assert!(cancelled.cancel());
+        assert!(cancelled.cancel());
+        assert!(cancelled.cancelled());
+        assert!(!cancelled.begin_publish());
+        let committed = JobState::default();
+        assert!(committed.begin_publish());
+        assert!(!committed.cancel());
+        assert!(!committed.cancelled());
+    }
+
+    #[test]
+    fn reject_header_only_streams_and_accept_short_samples() {
+        if crate::playback::initialize_gstreamer().is_err() {
+            return;
+        }
+        let pad = gst::Pad::builder(gst::PadDirection::Src).build();
+        pad.set_active(true).unwrap();
+        let samples = super::MediaSamples::default();
+        samples.watch(&pad).unwrap();
+        pad.push_event(gst::event::StreamStart::new("test"));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        pad.push_event(gst::event::Segment::new(&segment));
+        let mut header = gst::Buffer::with_size(256).unwrap();
+        header.make_mut().set_flags(gst::BufferFlags::HEADER);
+        let _ = pad.push(header);
+        assert!(samples.validate().is_err());
+        let _ = pad.push(gst::Buffer::with_size(1).unwrap());
+        assert!(samples.validate().is_ok());
+        pad.set_active(false).unwrap();
     }
 
     #[test]
