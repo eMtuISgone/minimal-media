@@ -329,8 +329,25 @@ impl MediaSamples {
     pub(super) fn watch(&self, pad: &gst::Pad) -> Result<(), String> {
         let seen = self.0.clone();
         pad.add_probe(
-            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-            move |_, info| {
+            gst::PadProbeType::BUFFER
+                | gst::PadProbeType::BUFFER_LIST
+                | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |pad, info| {
+                // The probe removes itself on the first sample. Forwarding EOS
+                // before then makes wavenc emit a RIFF header without a segment.
+                if info
+                    .event()
+                    .is_some_and(|event| event.type_() == gst::EventType::Eos)
+                {
+                    if let Some(parent) = pad.parent_element() {
+                        gst::element_error!(
+                            parent,
+                            gst::StreamError::Failed,
+                            ("No media samples in the selection.")
+                        );
+                        return gst::PadProbeReturn::Drop;
+                    }
+                }
                 let sample = |buffer: &gst::BufferRef| {
                     buffer.size() > 0
                         && !buffer.flags().contains(gst::BufferFlags::GAP)
@@ -1302,6 +1319,39 @@ mod tests {
         assert!(remainder.is_empty());
         let pcm = samples.iter().copied().map(i16::from_le_bytes);
         assert!(pcm.eq((1000..5000).chain(11000..15000)));
+    }
+
+    #[test]
+    fn empty_selection_beyond_real_eof_never_replaces_source() {
+        let dir = TestDir::new();
+        let source = dir.path().join("short.wav");
+        if crate::playback::initialize_gstreamer().is_err()
+            || !probe_audio_export_capabilities(&source)
+                .accurate_cut
+                .supported
+            || gst::ElementFactory::find("wavparse").is_none()
+        {
+            return;
+        }
+        write_test_wav(&source, 8000, &[123i16; 8000]);
+        let original = fs::read(&source).unwrap();
+        let mut range = TrimRange::new(6_000_000_000).unwrap();
+        range.set_start_ns(5_000_000_000);
+        let job = super::ExportJob::start(ExportRequest {
+            source: source.clone(),
+            destination: source.clone(),
+            range,
+            mode: TrimMode::AccurateCut,
+            allow_overwrite: true,
+        })
+        .unwrap();
+        let result = job
+            .result_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
