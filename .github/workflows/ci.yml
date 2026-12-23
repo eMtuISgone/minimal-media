@@ -22,7 +22,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -44,6 +44,9 @@ jobs:
 
       - name: Tests
         run: cargo test
+
+      - name: Fullscreen controls and cursor lifecycle
+        run: GTK_A11Y=none xvfb-run -a cargo test --lib fullscreen_chrome_lifecycle -- --ignored
 
       - name: Image-only build (no GStreamer)
         run: cargo check --no-default-features

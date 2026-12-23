@@ -21,6 +21,12 @@ pub struct WritableImageFormat {
     pub supports_alpha: bool,
 }
 
+// Some systems install extra writable loaders. Keep alpha for unknown
+// formats rather than silently flattening a potentially transparent image.
+fn supports_alpha(format: &str) -> bool {
+    !matches!(format, "jpeg" | "bmp" | "pnm" | "ppm" | "pgm" | "pbm" | "xbm")
+}
+
 /// Queries GdkPixbuf at runtime for image formats that can be saved on this
 /// system (filtered to common viewer extensions).
 pub fn writable_image_formats() -> Vec<WritableImageFormat> {
@@ -41,7 +47,7 @@ pub fn writable_image_formats() -> Vec<WritableImageFormat> {
         if extensions.is_empty() {
             continue;
         }
-        let supports_alpha = !matches!(format_name.as_str(), "jpeg" | "bmp");
+        let supports_alpha = supports_alpha(&format_name);
         result.push(WritableImageFormat {
             format_name,
             extensions,
@@ -175,4 +181,19 @@ pub(in crate::image) fn encode(
         "Saved edited image"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_alpha;
+
+    #[test]
+    fn select_channels_for_writable_loaders() {
+        for format in ["jpeg", "bmp", "pnm", "ppm", "pgm", "pbm", "xbm"] {
+            assert!(!supports_alpha(format));
+        }
+        for format in ["png", "tiff", "webp", "custom"] {
+            assert!(supports_alpha(format));
+        }
+    }
 }

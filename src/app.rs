@@ -267,7 +267,7 @@ struct AppController {
     fullscreen_icon_active: Rc<Cell<bool>>,
     fullscreen_icon_area: DrawingArea,
     chrome_visible: Cell<bool>,
-    suppress_motion_until: Cell<Option<Instant>>,
+    hide_deadline: Cell<Option<Instant>>,
     last_pointer_pos: Cell<Option<(f64, f64)>>,
     #[cfg(feature = "playback")]
     player: PlayerView,
@@ -413,7 +413,7 @@ impl AppController {
             fullscreen_icon_active,
             fullscreen_icon_area,
             chrome_visible: Cell::new(true),
-            suppress_motion_until: Cell::new(None),
+            hide_deadline: Cell::new(None),
             last_pointer_pos: Cell::new(None),
             #[cfg(feature = "playback")]
             player,
@@ -599,7 +599,31 @@ impl AppController {
                 controller.on_pointer_motion(x, y);
             }
         });
-        self.content.add_controller(motion);
+        // Header visibility moves the content origin under a stationary pointer.
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        self.window.add_controller(motion);
+
+        #[cfg(feature = "playback")]
+        {
+            let weak = Rc::downgrade(self);
+            self.player.on_tracks_toggled(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.schedule_fullscreen_hide();
+                }
+            });
+        }
+        #[cfg(feature = "image-edit")]
+        {
+            let weak = Rc::downgrade(self);
+            self.image_stack.connect_visible_child_notify(move |_| {
+                if let Some(controller) = weak.upgrade() {
+                    if controller.is_image_editor_open() && !controller.chrome_visible.get() {
+                        controller.set_fullscreen_chrome_visible(true);
+                    }
+                    controller.schedule_fullscreen_hide();
+                }
+            });
+        }
 
         // Drag-and-drop local files onto the window to open them.
         let drop_target = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
@@ -1061,7 +1085,6 @@ impl AppController {
                     .set_fullscreen_active(self.is_fullscreen());
                 self.image_stack.set_visible_child_name("edit");
                 self.header_bar.set_visible(false);
-                self.content.set_cursor(None);
                 self.update_navigation_buttons();
             }
             Err(error) => {
@@ -1272,70 +1295,92 @@ impl AppController {
     }
 
     fn on_pointer_motion(self: &Rc<Self>, x: f64, y: f64) {
-        if self
-            .suppress_motion_until
-            .get()
-            .is_some_and(|until| Instant::now() < until)
+        if !pointer_moved(&self.last_pointer_pos, x, y)
+            || !self.is_fullscreen()
+            || self.is_image_editor_open()
         {
-            self.last_pointer_pos.set(Some((x, y)));
             return;
         }
-        let moved = match self.last_pointer_pos.get() {
-            Some((prev_x, prev_y)) => (x - prev_x).hypot(y - prev_y) > 2.0,
-            None => true,
-        };
-        self.last_pointer_pos.set(Some((x, y)));
-
-        if !moved || !self.is_fullscreen() || self.is_image_editor_open() {
-            return;
+        if !self.chrome_visible.get() {
+            self.set_fullscreen_chrome_visible(true);
         }
-
-        self.set_fullscreen_chrome_visible(true);
         self.schedule_fullscreen_hide();
     }
 
     fn set_fullscreen_chrome_visible(&self, visible: bool) {
         self.chrome_visible.set(visible);
-        if visible {
-            self.suppress_motion_until.set(None);
-        } else {
-            self.suppress_motion_until
-                .set(Some(Instant::now() + Duration::from_millis(200)));
-        }
         let editing = self.is_image_editor_open();
         self.header_bar.set_visible(visible && !editing);
         self.set_trim_chrome_visible(visible);
         self.set_player_chrome_visible(visible);
         self.update_navigation_buttons();
-        if visible || editing || !self.is_fullscreen() {
-            self.content.set_cursor(None);
-        } else {
-            self.content.set_cursor_from_name(Some("none"));
+        // GTK stops cursor inheritance at the implicit grab during a mouse
+        // press. Cover both stack pages before switching them with Back/Forward.
+        let name = (!visible && !editing && self.is_fullscreen()).then_some("none");
+        self.content.set_cursor_from_name(name);
+        if let Some(column) = self.content.child() {
+            column.set_cursor_from_name(name);
         }
+        #[cfg(feature = "playback")]
+        let media = self.player.stack_widget().clone().upcast::<gtk::Widget>();
+        #[cfg(all(not(feature = "playback"), feature = "image-edit"))]
+        let media = self.image_stack.clone().upcast::<gtk::Widget>();
+        #[cfg(not(any(feature = "playback", feature = "image-edit")))]
+        let media = self.viewer.widget().upcast::<gtk::Widget>();
+        #[cfg(feature = "image-edit")]
+        let editor = Some(self.image_editor.widget().upcast_ref::<gtk::Widget>());
+        #[cfg(not(feature = "image-edit"))]
+        let editor = None;
+        set_media_cursor(&media, editor, name);
+    }
+
+    fn can_hide_chrome(&self) -> bool {
+        self.is_fullscreen()
+            && self.chrome_visible.get()
+            && !self.is_image_editor_open()
+            && !self.is_any_popover_open()
+            && self.info_panel.borrow().is_none()
     }
 
     fn schedule_fullscreen_hide(self: &Rc<Self>) {
-        self.cancel_fullscreen_hide_timer();
+        if !self.can_hide_chrome() {
+            self.cancel_fullscreen_hide_timer();
+            return;
+        }
+        self.hide_deadline
+            .set(Some(Instant::now() + FULLSCREEN_CHROME_HIDE_DELAY));
+        if self.fullscreen_hide_source.borrow().is_none() {
+            self.arm_hide_timer(FULLSCREEN_CHROME_HIDE_DELAY);
+        }
+    }
+
+    fn arm_hide_timer(self: &Rc<Self>, delay: Duration) {
         let weak = Rc::downgrade(self);
-        let source_id = gtk::glib::timeout_add_local(FULLSCREEN_CHROME_HIDE_DELAY, move || {
+        let source_id = gtk::glib::timeout_add_local_once(delay, move || {
             let Some(controller) = weak.upgrade() else {
-                return gtk::glib::ControlFlow::Break;
+                return;
             };
-            if !controller.is_fullscreen() || controller.is_image_editor_open() {
-                *controller.fullscreen_hide_source.borrow_mut() = None;
-                return gtk::glib::ControlFlow::Break;
+            controller.fullscreen_hide_source.take();
+            if !controller.can_hide_chrome() {
+                return;
             }
-            if controller.is_any_popover_open() || controller.info_panel.borrow().is_some() {
-                return gtk::glib::ControlFlow::Continue;
+            // Motion only moves the deadline. Re-arm once for the remainder.
+            let Some(deadline) = controller.hide_deadline.get() else {
+                return;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                controller.hide_deadline.set(None);
+                controller.set_fullscreen_chrome_visible(false);
+            } else {
+                controller.arm_hide_timer(remaining.max(Duration::from_millis(1)));
             }
-            controller.set_fullscreen_chrome_visible(false);
-            *controller.fullscreen_hide_source.borrow_mut() = None;
-            gtk::glib::ControlFlow::Break
         });
-        *self.fullscreen_hide_source.borrow_mut() = Some(source_id);
+        self.fullscreen_hide_source.replace(Some(source_id));
     }
 
     fn cancel_fullscreen_hide_timer(&self) {
+        self.hide_deadline.set(None);
         if let Some(source_id) = self.fullscreen_hide_source.borrow_mut().take() {
             source_id.remove();
         }
@@ -1706,6 +1751,30 @@ impl Drop for AppController {
     }
 }
 
+// Keep the last accepted position so slow motion accumulates without
+// treating small oscillations around the same point as continuous movement.
+fn pointer_moved(anchor: &Cell<Option<(f64, f64)>>, x: f64, y: f64) -> bool {
+    if let Some((px, py)) = anchor.get() {
+        if (x - px).hypot(y - py) <= 2.0 {
+            return false;
+        }
+    }
+    anchor.set(Some((x, y)));
+    true
+}
+
+fn set_media_cursor(widget: &gtk::Widget, editor: Option<&gtk::Widget>, name: Option<&str>) {
+    if Some(widget) == editor {
+        return;
+    }
+    widget.set_cursor_from_name(name);
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        set_media_cursor(&current, editor, name);
+        child = current.next_sibling();
+    }
+}
+
 struct ToolbarButtons {
     open: Button,
     info: Button,
@@ -1925,5 +1994,73 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
             cr.line_to(tip_x - wing, tip_y);
             let _ = cr.stroke();
         }
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn slow_motion_accumulates_and_jitter_does_not_wake_controls() {
+        let anchor = Cell::new(None);
+        assert!(pointer_moved(&anchor, 10., 10.));
+        for x in [11., 9., 10., 11., 12.] {
+            assert!(!pointer_moved(&anchor, x, 10.));
+        }
+        assert!(pointer_moved(&anchor, 13., 10.));
+        assert!(!pointer_moved(&anchor, 13., 10.));
+        assert!(pointer_moved(&anchor, 15., 12.));
+    }
+
+    #[cfg(all(feature = "image-edit", feature = "playback"))]
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn fullscreen_chrome_lifecycle() {
+        gtk::init().expect("GTK display");
+        let app = Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let controller = Rc::new(AppController::new(&app));
+        controller.install_actions();
+        let library = MediaLibrary::from_file("data/screenshots/ss1.png").expect("fixture");
+        controller.library.replace(Some(library));
+        let stack = controller.player.stack_widget();
+        let canvas = controller.viewer.widget().child().expect("canvas");
+        let page = stack.child_by_name("playback").expect("playback page");
+        let picture = page.first_child().expect("picture");
+
+        // Unmapped windows accept fullscreen synchronously without a WM.
+        controller.window.fullscreen();
+        let armed = || controller.fullscreen_hide_source.borrow().is_some();
+        assert!(armed());
+        controller.on_pointer_motion(10., 10.);
+        let context = gtk::glib::MainContext::default();
+        context.block_on(gtk::glib::timeout_future(Duration::from_millis(3300)));
+        assert!(!armed());
+        assert!(!controller.chrome_visible.get());
+        assert!(canvas.cursor().is_some());
+        stack.set_visible_child_name("playback");
+        assert!(picture.cursor().is_some());
+        stack.set_visible_child_name("image");
+        assert!(!controller.chrome_visible.get());
+
+        controller.on_pointer_motion(11., 10.);
+        assert!(!armed());
+        controller.on_pointer_motion(13., 10.);
+        assert!(armed());
+        assert!(canvas.cursor().is_none() && picture.cursor().is_none());
+        controller.toggle_info();
+        assert!(!armed());
+        assert!(controller.close_info());
+        assert!(armed());
+        controller.image_stack.set_visible_child_name("edit");
+        assert!(!armed());
+        controller.image_stack.set_visible_child_name("view");
+        assert!(armed());
+        controller.window.unfullscreen();
+        assert!(!armed());
+        controller.window.destroy();
     }
 }

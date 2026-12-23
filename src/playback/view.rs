@@ -343,6 +343,10 @@ impl PlayerView {
         self.inner.desired_playing.get() && !self.inner.is_scrubbing.get() && self.is_active()
     }
 
+    pub(crate) fn on_tracks_toggled(&self, callback: impl Fn() + 'static) {
+        self.inner.tracks_button.connect_toggled(move |_| callback());
+    }
+
     pub fn is_popover_open(&self) -> bool {
         self.inner.tracks_button.is_active()
     }

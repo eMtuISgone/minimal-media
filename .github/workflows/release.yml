@@ -203,10 +203,11 @@ jobs:
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
             ## What's new in ${{ github.ref_name }}
-            - Images open faster on x86-64 systems with AVX2. Minimal Media detects support at runtime and keeps the portable path for other processors.
-            - Blur processes rows more efficiently, with the largest gains at low strength. Pixelate retains Cairo sampling.
-            - Saving and copying images now prepare RGB and RGBA pixels in batches. Transparent areas keep the same rounding as before.
-            - See the [Linux and Windows benchmark results](https://github.com/eMtuISgone/minimal-media/blob/v1.2.0/docs/pixel-benchmarks.md) for timings and test conditions.
+            - Fullscreen controls respond to slow mouse movement and resume auto-hide after closing the editor or panels. Image and playback pages now share the hidden cursor during mouse navigation.
+            - The Linux AppImage includes a DMA-BUF capable GTK sink and fixes bundled codec discovery. The actual playback path depends on your hardware and drivers.
+            - New violet desktop icon on Linux and in the portable Windows executables.
+            - RGB output for additional writable PNM-family and XBM loaders.
+            - Both portable packages now undergo H.264 playback tests. See [playback measurements](https://github.com/eMtuISgone/minimal-media/blob/v1.3.0/docs/playback-benchmarks.md) and [viewer measurements](https://github.com/eMtuISgone/minimal-media/blob/v1.3.0/docs/viewer-benchmarks.md).
 
             **SHA256SUMS.txt** contains checksums for all three packages.
           files: |

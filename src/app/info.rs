@@ -178,7 +178,7 @@ impl AppController {
         text.set_markup(&markup(&rows));
         if self.is_fullscreen() && !self.is_image_editor_open() {
             self.set_fullscreen_chrome_visible(true);
-            self.schedule_fullscreen_hide();
+            self.cancel_fullscreen_hide_timer();
         }
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let arrow = gtk::DrawingArea::builder().content_height(10).build();
@@ -201,6 +201,15 @@ impl AppController {
         root.append(&arrow);
         root.append(&widget);
         self.content.add_overlay(&root);
+        // All dismissal paths detach the panel, including navigation and Esc.
+        let weak = Rc::downgrade(self);
+        root.connect_parent_notify(move |panel| {
+            if panel.parent().is_none() {
+                if let Some(controller) = weak.upgrade() {
+                    controller.schedule_fullscreen_hide();
+                }
+            }
+        });
         let label = text.clone();
         let weak = Rc::downgrade(self);
         let task = glib::MainContext::default().spawn_local(async move {

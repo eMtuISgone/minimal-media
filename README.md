@@ -241,6 +241,7 @@ identify people or places. Review these separately before sharing.
 - **Navigation & Window:**
   - `Left` / `Right`: Previous / next media item in the folder
   - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
+  - In fullscreen, controls and the pointer hide after three seconds of inactivity. Move the pointer to show them. Closing Info, Tracks or the image editor restarts the delay.
   - `I` or the small circled `i` in the header toggles a media information panel below the button. It stays open when another app or a screenshot tool takes focus. Click elsewhere in the window, press `Esc` or switch files to close it.
   - Drag across rows to select labels and values together. With the panel open, `Ctrl+A` selects all details and `Ctrl+C` copies the selection, or all details if nothing is selected. The copy icon always copies all details as plain text.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.

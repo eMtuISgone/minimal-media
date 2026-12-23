@@ -433,3 +433,14 @@ Use the high-contrast violet menu SVG for desktop installation, AppImage
 and the README. Export the same artwork at 16, 20, 24, 32, 40, 48, 64, 96,
 128 and 256 pixels as PNG entries in the Windows ICO. Link the icon resource
 into the portable launcher and viewer during packaging.
+
+## Fullscreen controls and save formats
+
+Measure displacement from the last accepted position in window coordinates.
+Keep one pending timeout and move its deadline on motion. Suspend it during
+editing and while Info or Tracks is open. Restart on dismissal. Apply the
+hidden cursor across both media pages because GTK can stop cursor inheritance
+at an implicit pointer grab. Leave editor cursors alone.
+
+Select RGB for writable PNM-family and XBM encoders alongside JPEG and BMP.
+Preserve RGBA for unknown loaders to avoid silently losing transparency.
