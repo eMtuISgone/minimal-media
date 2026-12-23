@@ -3,14 +3,14 @@
   <h1>Minimal Media</h1>
   <p>Browse a folder, annotate images and trim audio or video in one lightweight desktop app.</p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.2.0/MinimalMedia-v1.2.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/MinimalMedia-v1.3.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
     &nbsp;
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.2.0/MinimalMedia-v1.2.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/MinimalMedia-v1.3.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
   </p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.2.0">v1.2.0</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.2.0/minimal-media-v1.2.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.2.0/SHA256SUMS.txt">SHA-256</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.3.0">v1.3.0</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/minimal-media-v1.3.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/SHA256SUMS.txt">SHA-256</a> ·
     <a href="https://github.com/eMtuISgone/minimal-media/releases/latest">Latest release</a>
   </p>
 </div>
@@ -28,12 +28,17 @@
 | Package | Getting started |
 | --- | --- |
 | **Windows ZIP** (experimental) | Extract the entire archive and open **Minimal Media.exe**. Keep all subfolders together. The portable build is unsigned. Use a local NTFS folder for exports. |
-| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.2.0-x86_64.AppImage` in the download folder, then open the file. |
+| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.3.0-x86_64.AppImage` in the download folder, then open the file. |
 | **Linux tar.gz** | Extract the archive and run `./target/release/mm`. This smaller package uses system fonts, GTK4 and [GStreamer plugins](#linux-prerequisites). |
 
-The ZIP and AppImage include Fira Sans. Drop a file or folder onto the window to begin.
+The ZIP and AppImage include Fira Sans. Drop a supported media file onto the window to browse its folder.
 
 ## Features
+
+> [!IMPORTANT]
+> Keep your originals and export to a new file. Video trims re-encode the picture and may reduce quality. Only the first audio stream encountered is included. Additional audio tracks and subtitles are omitted. Selecting a track for playback does not change export selection.
+>
+> Saving an edited image does not carry over the original EXIF or ICC profile. Replacing a file can change its permissions or replace a symbolic link. Check permissions before sharing sensitive files. Very long filenames can cause a save to fail.
 
 Closing the window with unsaved image edits offers **Save**, **Discard** or
 **Cancel**. Closing the trim panel or the window during export asks before
@@ -83,7 +88,7 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click inside another kept range on the timeline to select it. **−** removes the active range. **Reset** restores the whole file.
 - **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
 - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
-- **Fast Cut** mode trims at keyframe/frame boundaries without re-encoding, while **Accurate Cut** performs frame-exact re-encoding with atomic file output.
+- **Fast Cut** is available for supported single-range audio exports. Video uses **Accurate Cut** and is always re-encoded.
 - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
 
 </details>
@@ -234,7 +239,7 @@ review warns when it detects these alongside fields selected for removal.
 
 This is a targeted EXIF tool. Other metadata such as standalone XMP, IPTC,
 PNG text, custom fields, the filename and visible image content can still
-identify people or places. Review these separately before sharing.
+identify people or places. XMP can contain GPS coordinates. Review these separately before sharing.
 
 ## Controls and shortcuts
 
