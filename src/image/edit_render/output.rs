@@ -24,7 +24,10 @@ pub struct WritableImageFormat {
 // Some systems install extra writable loaders. Keep alpha for unknown
 // formats rather than silently flattening a potentially transparent image.
 fn supports_alpha(format: &str) -> bool {
-    !matches!(format, "jpeg" | "bmp" | "pnm" | "ppm" | "pgm" | "pbm" | "xbm")
+    !matches!(
+        format,
+        "jpeg" | "bmp" | "pnm" | "ppm" | "pgm" | "pbm" | "xbm"
+    )
 }
 
 /// Queries GdkPixbuf at runtime for image formats that can be saved on this

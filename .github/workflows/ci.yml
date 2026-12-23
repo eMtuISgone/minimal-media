@@ -46,7 +46,10 @@ jobs:
         run: cargo test
 
       - name: Fullscreen controls and cursor lifecycle
-        run: GTK_A11Y=none xvfb-run -a cargo test --lib fullscreen_chrome_lifecycle -- --ignored
+        run: |
+          set -o pipefail
+          GTK_A11Y=none xvfb-run -a cargo test --lib app::fullscreen_tests::fullscreen_chrome_lifecycle -- --exact --ignored | tee fullscreen-test.log
+          grep -F 'test result: ok. 1 passed' fullscreen-test.log
 
       - name: Image-only build (no GStreamer)
         run: cargo check --no-default-features
