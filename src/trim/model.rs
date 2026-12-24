@@ -291,7 +291,7 @@ pub fn commit_temporary_export(
 
 /// Formats a nanosecond timestamp as `m:ss.d` (or `h:mm:ss.d` for >= 1 hour).
 pub fn format_timestamp_tenths(ns: u64) -> String {
-    let total_tenths = ns / 100_000_000;
+    let total_tenths = ns.saturating_add(50_000_000) / 100_000_000;
     let tenths = total_tenths % 10;
     let total_seconds = total_tenths / 10;
     let seconds = total_seconds % 60;
@@ -474,6 +474,8 @@ mod tests {
     #[test]
     fn formats_timestamps_with_tenths_of_a_second() {
         assert_eq!(format_timestamp_tenths(0), "0:00.0");
+        assert_eq!(format_timestamp_tenths(59_949_999_999), "0:59.9");
+        assert_eq!(format_timestamp_tenths(59_950_000_000), "1:00.0");
         assert_eq!(format_timestamp_tenths(65_400_000_000), "1:05.4");
         assert_eq!(format_timestamp_tenths(3_723_900_000_000), "1:02:03.9");
     }

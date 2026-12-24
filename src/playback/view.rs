@@ -414,6 +414,15 @@ impl PlayerView {
         rows
     }
 
+    #[cfg(feature = "trim")]
+    pub(crate) fn has_subtitles(&self) -> bool {
+        self.inner
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| !session.subtitle_tracks().is_empty())
+    }
+
     pub fn duration_ns(&self) -> Option<u64> {
         self.inner
             .session

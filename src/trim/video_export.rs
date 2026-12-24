@@ -162,6 +162,13 @@ fn probe_accurate_spec(spec: VideoAccurateSpec) -> ModeAvailability {
     ModeAvailability::available(spec.note)
 }
 
+#[derive(Default)]
+struct Streams {
+    video: Option<PendingStreamPad>,
+    audio: Vec<PendingStreamPad>,
+    error: Option<&'static str>,
+}
+
 struct PendingStreamPad {
     pad: gst::Pad,
     probe_id: gst::PadProbeId,
@@ -272,22 +279,10 @@ fn run_video_accurate_pipeline(
         .link(&filesink)
         .map_err(|error| format!("Could not link {muxer_factory} to filesink: {error}"))?;
 
-    let pending_video: Arc<Mutex<Option<PendingStreamPad>>> = Arc::new(Mutex::new(None));
-    let pending_audio: Arc<Mutex<Option<PendingStreamPad>>> = Arc::new(Mutex::new(None));
-    let video_seen = Arc::new(AtomicBool::new(false));
-    let audio_seen = Arc::new(AtomicBool::new(false));
+    let pending = Arc::new(Mutex::new(Streams::default()));
     let discovery_done = Arc::new(AtomicBool::new(false));
-    let video_progress = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
-    let audio_progress = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
-
-    connect_av_discovery(
-        &uridecodebin,
-        &pending_video,
-        &pending_audio,
-        &video_seen,
-        &audio_seen,
-        &discovery_done,
-    );
+    let video_progress = Arc::new(AtomicU64::new(0));
+    connect_av_discovery(&uridecodebin, &pending, &discovery_done);
 
     let guard = PipelineGuard(pipeline);
     let bus = guard
@@ -339,11 +334,14 @@ fn run_video_accurate_pipeline(
                     let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
                 }
 
-                let video_pending = pending_video.lock().ok().and_then(|mut slot| slot.take());
-                let Some(video_pending) = video_pending else {
-                    return Err("No supported video stream was found in this file.".to_string());
-                };
-                let audio_pending = pending_audio.lock().ok().and_then(|mut slot| slot.take());
+                let streams =
+                    std::mem::take(&mut *pending.lock().map_err(|_| "Video discovery failed.")?);
+                if let Some(reason) = streams.error {
+                    return Err(reason.into());
+                }
+                let video_pending = streams
+                    .video
+                    .ok_or("No supported video stream was found in this file.")?;
 
                 let filter_pre_seek = !request.range.is_full_duration();
                 let video_entry = attach_stream_branch(
@@ -370,7 +368,7 @@ fn run_video_accurate_pipeline(
                     format!("Could not link video stream to export pipeline: {error}")
                 })?;
 
-                let linked_audio = if let Some(audio_pending) = audio_pending {
+                for audio_pending in &streams.audio {
                     let audio_entry = attach_stream_branch(
                         &guard.0,
                         &muxer,
@@ -387,22 +385,19 @@ fn run_video_accurate_pipeline(
                         request.range,
                         filter_pre_seek,
                         !ranges.is_empty(),
-                        Arc::clone(&audio_progress),
+                        Arc::new(AtomicU64::new(0)),
                     );
                     audio_pending.pad.link(&audio_sink_pad).map_err(|error| {
                         format!("Could not link audio stream to export pipeline: {error}")
                     })?;
-                    Some(audio_pending)
-                } else {
-                    None
-                };
+                }
 
                 if collected_tags.n_tags() > 0 {
                     apply_tags_to_tail(std::slice::from_ref(&muxer), &collected_tags);
                 }
 
                 video_pending.pad.remove_probe(video_pending.probe_id);
-                if let Some(audio_pending) = linked_audio {
+                for audio_pending in streams.audio {
                     audio_pending.pad.remove_probe(audio_pending.probe_id);
                 }
 
@@ -442,51 +437,50 @@ fn run_video_accurate_pipeline(
 
 fn connect_av_discovery(
     source: &gst::Element,
-    pending_video: &Arc<Mutex<Option<PendingStreamPad>>>,
-    pending_audio: &Arc<Mutex<Option<PendingStreamPad>>>,
-    video_seen: &Arc<AtomicBool>,
-    audio_seen: &Arc<AtomicBool>,
+    pending: &Arc<Mutex<Streams>>,
     discovery_done: &Arc<AtomicBool>,
 ) {
-    let pending_video_cb = Arc::clone(pending_video);
-    let pending_audio_cb = Arc::clone(pending_audio);
-    let video_seen_cb = Arc::clone(video_seen);
-    let audio_seen_cb = Arc::clone(audio_seen);
-    source.connect_pad_added(move |_src, src_pad| {
-        let caps_name = src_pad
-            .current_caps()
-            .or_else(|| Some(src_pad.query_caps(None)))
-            .and_then(|caps| caps.structure(0).map(|s| s.name().to_string()));
-        let Some(caps_name) = caps_name else {
+    let streams = Arc::clone(pending);
+    source.connect("unknown-type", false, move |args| {
+        if let Ok(caps) = args[2].get::<gst::Caps>() {
+            if caps.structure(0).is_some_and(|s| s.name().starts_with("audio/") || s.name().starts_with("video/")) {
+                if let Ok(mut streams) = streams.lock() {
+                    streams.error = Some("Missing decoder for a video or audio track. Export stopped to avoid losing it.");
+                }
+            }
+        }
+        None
+    });
+    let pending = Arc::clone(pending);
+    source.connect_pad_added(move |_, pad| {
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let Some(s) = caps.structure(0) else { return };
+        let Ok(mut streams) = pending.lock() else {
             return;
         };
-
-        if caps_name.starts_with("video/") && !video_seen_cb.swap(true, Ordering::AcqRel) {
-            if let Some(probe_id) = src_pad
-                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
-                    gst::PadProbeReturn::Ok
-                })
-            {
-                if let Ok(mut slot) = pending_video_cb.lock() {
-                    *slot = Some(PendingStreamPad {
-                        pad: src_pad.clone(),
-                        probe_id,
-                    });
-                }
+        let audio = match s.name().as_str() {
+            "audio/x-raw" => true,
+            "video/x-raw" if streams.video.is_none() => false,
+            name if name.starts_with("video/") || name.starts_with("audio/") => {
+                streams.error = Some("Cannot export all video and audio tracks in this file.");
+                return;
             }
-        } else if caps_name.starts_with("audio/") && !audio_seen_cb.swap(true, Ordering::AcqRel) {
-            if let Some(probe_id) = src_pad
-                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
-                    gst::PadProbeReturn::Ok
-                })
-            {
-                if let Ok(mut slot) = pending_audio_cb.lock() {
-                    *slot = Some(PendingStreamPad {
-                        pad: src_pad.clone(),
-                        probe_id,
-                    });
-                }
-            }
+            _ => return, // Subtitle omission is disclosed before export.
+        };
+        let Some(probe_id) = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+            gst::PadProbeReturn::Ok
+        }) else {
+            streams.error = Some("Could not prepare all tracks for export.");
+            return;
+        };
+        let stream = PendingStreamPad {
+            pad: pad.clone(),
+            probe_id,
+        };
+        if audio {
+            streams.audio.push(stream);
+        } else {
+            streams.video = Some(stream);
         }
     });
 
@@ -494,6 +488,29 @@ fn connect_av_discovery(
     source.connect_no_more_pads(move |_src| {
         discovery_for_nmp.store(true, Ordering::Release);
     });
+}
+
+fn encoding_stage(factory: &str) -> Result<gst::Element, String> {
+    let builder = gst::ElementFactory::make(factory);
+    // Prefer quality-based encoding. In qual mode x264 still applies the
+    // bitrate as a VBV ceiling (kbit/s), not a target file size.
+    let builder = match factory {
+        "x264enc" => builder
+            .property_from_str("pass", "qual")
+            .property("quantizer", 20u32)
+            .property("bitrate", 100_000u32)
+            .property("rc-lookahead", 16i32),
+        "avenc_mpeg4" => builder
+            .property_from_str("pass", "quant")
+            .property("quantizer", 3.0f32),
+        // OpenH264 uses bit/s, VA uses kbit/s.
+        "openh264enc" => builder.property("bitrate", 8_000_000u32),
+        "vah264enc" => builder.property("bitrate", 8_000u32),
+        _ => builder,
+    };
+    builder
+        .build()
+        .map_err(|error| format!("Could not create {factory}: {error}"))
 }
 
 /// Builds a stream encoding branch (`prefix_elements... -> stages... -> muxer`),
@@ -512,6 +529,12 @@ fn attach_stream_branch(
         let element = gst::ElementFactory::make(factory)
             .build()
             .map_err(|error| format!("Could not create {factory}: {error}"))?;
+        // Allow audio to get ahead during encoder lookahead. Retain the
+        // byte limit on each queue, even for high channel counts.
+        if factory == "queue" && video_samples.is_none() {
+            element.set_property("max-size-time", 6_000_000_000u64);
+            element.set_property("max-size-buffers", 0u32);
+        }
         elements.push(element);
     }
 
@@ -521,10 +544,7 @@ fn attach_stream_branch(
     for stage in stages {
         let factory = resolve_factory(stage)
             .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
-        let element = gst::ElementFactory::make(factory)
-            .build()
-            .map_err(|error| format!("Could not create {factory}: {error}"))?;
-        elements.push(element);
+        elements.push(encoding_stage(factory)?);
     }
 
     let refs: Vec<&gst::Element> = elements.iter().collect();
@@ -537,13 +557,10 @@ fn attach_stream_branch(
     let last = elements
         .last()
         .ok_or_else(|| "Stream branch has no elements.".to_string())?;
-    if let Some(samples) = video_samples {
-        samples.watch(
-            &last
-                .static_pad("src")
-                .ok_or("Missing video encoder output")?,
-        )?;
-    }
+    // Every linked track must actually produce encoded media before EOS.
+    video_samples
+        .unwrap_or(&MediaSamples::default())
+        .watch(&last.static_pad("src").ok_or("Missing encoder output")?)?;
     last.link(muxer)
         .map_err(|error| format!("Could not link stream branch to muxer: {error}"))?;
 
@@ -597,14 +614,16 @@ mod tests {
     }
 
     fn inspect_media_duration_ns(path: &Path) -> Option<u64> {
-        inspect_streams(path).map(|(duration, _, _)| duration)
+        inspect_streams(path).map(|(duration, ..)| duration)
     }
 
-    fn inspect_streams(path: &Path) -> Option<(u64, u64, u64)> {
+    fn inspect_streams(path: &Path) -> Option<(u64, u64, u64, u64)> {
         use std::sync::Arc;
         let audio = Arc::new(AtomicU64::new(0));
         let video = Arc::new(AtomicU64::new(0));
         let tracks = [video.clone(), audio.clone()];
+        let count = Arc::new(AtomicU64::new(0));
+        let audio_count = count.clone();
         let uri = gtk::gio::File::for_path(path).uri();
         let pipeline = gst::Pipeline::with_name("mm-video-inspect");
         let decode = gst::ElementFactory::make("uridecodebin")
@@ -620,6 +639,9 @@ mod tests {
                 c.structure(0)
                     .is_some_and(|s| s.name().starts_with("audio/"))
             });
+            if is_audio {
+                audio_count.fetch_add(1, Ordering::Relaxed);
+            }
             let decoded = tracks[usize::from(is_audio)].clone();
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(t) = info.buffer().and_then(|b| b.duration()) {
@@ -663,10 +685,11 @@ mod tests {
             duration?,
             video.load(Ordering::Relaxed),
             audio.load(Ordering::Relaxed),
+            count.load(Ordering::Relaxed),
         ))
     }
 
-    fn generate_test_video(path: &Path, muxer_name: &str, with_audio: bool, num_frames: i32) {
+    fn generate_test_video(path: &Path, muxer_name: &str, audio_tracks: usize, num_frames: i32) {
         let gen = gst::Pipeline::with_name("mm-gen-video");
         let vsrc = gst::ElementFactory::make("videotestsrc")
             .property("num-buffers", num_frames)
@@ -703,10 +726,11 @@ mod tests {
             .expect("link video gen branch");
         mux.link(&sink).expect("link muxer to filesink");
 
-        if with_audio {
+        for _ in 0..audio_tracks {
             // At 44.1 kHz / 1024 samples per buffer, ~44 buffers per second.
             let audio_buffers = (num_frames * 44) / 15;
             let asrc = gst::ElementFactory::make("audiotestsrc")
+                .property_from_str("wave", "silence")
                 .property("num-buffers", audio_buffers)
                 .build()
                 .expect("audiotestsrc");
@@ -795,7 +819,7 @@ mod tests {
             return;
         }
 
-        generate_test_video(&source, "matroskamux", false, 30);
+        generate_test_video(&source, "matroskamux", 0, 30);
 
         let destination = dir.path().join("silent_trimmed.mkv");
         let mut range = TrimRange::new(2_000_000_000).expect("2s range");
@@ -829,6 +853,75 @@ mod tests {
     }
 
     #[test]
+    fn configures_quality_for_installed_encoders() {
+        if crate::playback::initialize_gstreamer().is_err() {
+            return;
+        }
+        for factory in ["x264enc", "avenc_mpeg4", "openh264enc", "vah264enc"] {
+            if gst::ElementFactory::find(factory).is_none() {
+                continue;
+            }
+            let encoder = super::encoding_stage(factory).unwrap();
+            match factory {
+                "x264enc" => {
+                    assert_eq!(encoder.property::<u32>("quantizer"), 20);
+                    assert_eq!(encoder.property::<u32>("bitrate"), 100_000);
+                }
+                "avenc_mpeg4" => assert_eq!(encoder.property::<f32>("quantizer"), 3.0),
+                "openh264enc" => assert_eq!(encoder.property::<u32>("bitrate"), 8_000_000),
+                _ => assert_eq!(encoder.property::<u32>("bitrate"), 8_000),
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_two_audio_tracks_when_trimming_mkv() {
+        if crate::playback::initialize_gstreamer().is_err()
+            || [
+                "matroskamux",
+                "matroskademux",
+                "x264enc",
+                "avdec_h264",
+                "h264parse",
+                "avenc_aac",
+                "aacparse",
+                "avdec_aac",
+                "opusenc",
+                "opusdec",
+                "audiotestsrc",
+                "videotestsrc",
+            ]
+            .iter()
+            .any(|f| gst::ElementFactory::find(f).is_none())
+        {
+            return;
+        }
+        let dir = TestDir::new();
+        let source = dir.path().join("dual.mkv");
+        generate_test_video(&source, "matroskamux", 2, 60);
+        let destination = dir.path().join("trimmed.mkv");
+        let mut range = TrimRange::new(4_000_000_000).unwrap();
+        range.set_start_ns(500_000_000);
+        range.set_end_ns(2_500_000_000);
+        export_video_sync(
+            &ExportRequest {
+                source,
+                destination: destination.clone(),
+                range,
+                mode: TrimMode::AccurateCut,
+                allow_overwrite: false,
+            },
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+        )
+        .unwrap();
+        let (_, video, audio, count) = inspect_streams(&destination).unwrap();
+        assert_eq!(count, 2);
+        assert!(video.abs_diff(2_000_000_000) < 100_000_000, "{video}");
+        assert!(audio.abs_diff(4_000_000_000) < 150_000_000, "{audio}");
+    }
+
+    #[test]
     fn joins_video_and_audio_when_plugins_exist() {
         if gst::init().is_err() {
             return;
@@ -852,7 +945,7 @@ mod tests {
             {
                 continue;
             }
-            generate_test_video(&source, mux, audio, 60);
+            generate_test_video(&source, mux, usize::from(audio), 60);
             let destination = dir.path().join(format!("joined.{ext}"));
             let mut selection = crate::trim::model::Selection::default();
             selection.reset(Some(4_000_000_000));
@@ -875,7 +968,7 @@ mod tests {
                 &selection.ranges,
             )
             .unwrap();
-            let (ns, v, a) = inspect_streams(&destination).unwrap();
+            let (ns, v, a, _) = inspect_streams(&destination).unwrap();
             // Decoding both tracks catches clipped frames hidden by the longer track.
             assert!(v.abs_diff(1_600_000_000) < 100_000_000);
             if audio {
@@ -924,7 +1017,7 @@ mod tests {
             return;
         }
 
-        generate_test_video(&source, "mp4mux", true, 30);
+        generate_test_video(&source, "mp4mux", 1, 30);
 
         let destination = dir.path().join("av_trimmed.mp4");
         let mut range = TrimRange::new(2_000_000_000).expect("2s range");

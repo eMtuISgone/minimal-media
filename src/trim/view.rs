@@ -639,12 +639,17 @@ impl TrimPanelInner {
                 .set_sensitive(!exporting && !multi && caps.fast_cut.supported);
             self.accurate_mode_button
                 .set_sensitive(!exporting && caps.accurate_cut.supported);
-            self.mode_note_label
-                .set_text(if multi && caps.accurate_cut.supported {
-                    "Multiple ranges use Accurate Cut."
-                } else {
-                    &caps.for_mode(self.selected_mode.get()).reason
-                });
+            let note = if multi && caps.accurate_cut.supported {
+                "Multiple ranges use Accurate Cut."
+            } else {
+                &caps.for_mode(self.selected_mode.get()).reason
+            };
+            if self.source_kind.get() == MediaKind::Video {
+                self.mode_note_label
+                    .set_text(&format!("{note} Subtitles are omitted."));
+            } else {
+                self.mode_note_label.set_text(note);
+            }
         }
         let mode_supported = self
             .capabilities
@@ -822,21 +827,35 @@ impl TrimPanelInner {
             return;
         }
 
-        if fs::symlink_metadata(&destination).is_ok() {
-            let file_name = destination
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| destination.display().to_string());
+        let overwrite = fs::symlink_metadata(&destination).is_ok();
+        let video = self.source_kind.get() == MediaKind::Video;
+        if overwrite || (video && self.player.has_subtitles()) {
+            let mut detail = String::new();
+            if overwrite {
+                let name = destination
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                detail = format!("\"{name}\" already exists. Replacing it cannot be undone.");
+            }
+            if video {
+                if overwrite {
+                    detail.push_str("\n\n");
+                }
+                detail.push_str("Video and audio will be re-encoded. Quality may change. Subtitles will not be included. Keep the original if you need them.");
+            }
             let alert = AlertDialog::builder()
-                .message("Overwrite existing file?")
-                .detail(format!(
-                    "\"{file_name}\" already exists. Replacing it cannot be undone."
-                ))
+                .message(if overwrite {
+                    "Overwrite existing file?"
+                } else {
+                    "Export without subtitles?"
+                })
+                .detail(detail)
                 .modal(true)
                 .cancel_button(0)
                 .default_button(0)
                 .build();
-            alert.set_buttons(&["Cancel", "Overwrite"]);
+            alert.set_buttons(&["Cancel", if overwrite { "Overwrite" } else { "Export" }]);
 
             let parent_window = self
                 .root
@@ -849,7 +868,7 @@ impl TrimPanelInner {
                 move |choice| {
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.start_export(destination, true);
+                            inner.start_export(destination, overwrite);
                         }
                     }
                 },

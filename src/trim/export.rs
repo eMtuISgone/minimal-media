@@ -886,7 +886,7 @@ pub(crate) fn install_trim_range_probe(
     // before checking the kept intervals on the source timeline.
     let filter_bounds = filter_pre_seek && !joining;
     let flush_completed = AtomicBool::new(!filter_pre_seek);
-    let segment_seen = AtomicBool::new(!filter_pre_seek);
+    let segment = Mutex::new((!filter_pre_seek).then(gst::FormattedSegment::<gst::ClockTime>::new));
     let accumulated_ns = AtomicU64::new(0);
     let start_ns = range.start_ns();
     let end_ns = range.end_ns();
@@ -915,63 +915,78 @@ pub(crate) fn install_trim_range_probe(
             };
         }
 
-        match &info.data {
-            Some(gst::PadProbeData::Event(event)) => {
-                if matches!(event.view(), gst::EventView::Segment(..)) {
-                    segment_seen.store(true, Ordering::Release);
-                }
+        let Ok(mut current) = segment.lock() else {
+            return gst::PadProbeReturn::Drop;
+        };
+        if let Some(event) = info.event() {
+            if let gst::EventView::Segment(s) = event.view() {
+                *current = s.segment().downcast_ref::<gst::ClockTime>().cloned();
             }
-            Some(gst::PadProbeData::Buffer(buffer)) => {
-                if !segment_seen.load(Ordering::Acquire) {
-                    return gst::PadProbeReturn::Drop;
-                }
-                if filter_bounds && is_buffer_out_of_range(buffer, start_ns, end_ns) {
-                    return gst::PadProbeReturn::Drop;
-                }
-                record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(segment) = current.as_ref() else {
+            return gst::PadProbeReturn::Drop;
+        };
+        let keep = |buffer: &gst::BufferRef| {
+            if filter_bounds && is_buffer_out_of_range(buffer, segment, start_ns, end_ns) {
+                return false;
             }
-            Some(gst::PadProbeData::BufferList(list)) => {
-                if !segment_seen.load(Ordering::Acquire) {
-                    return gst::PadProbeReturn::Drop;
-                }
-                let mut saw_any = false;
-                let mut any_kept = false;
-                for buffer in list.iter() {
-                    saw_any = true;
-                    if !filter_bounds || !is_buffer_out_of_range(buffer, start_ns, end_ns) {
-                        any_kept = true;
-                        record_buffer_progress(buffer, range, &accumulated_ns, &probe_progress);
-                    }
-                }
-                if filter_pre_seek && saw_any && !any_kept {
-                    return gst::PadProbeReturn::Drop;
-                }
+            record_buffer_progress(buffer, segment, range, &accumulated_ns, &probe_progress);
+            true
+        };
+        if let Some(buffer) = info.buffer() {
+            if !keep(buffer) {
+                return gst::PadProbeReturn::Drop;
             }
-            _ => {}
+        } else if let Some(list) = info.buffer_list_mut() {
+            if !filter_list(list, keep) {
+                return gst::PadProbeReturn::Drop;
+            }
         }
 
         gst::PadProbeReturn::Ok
     });
 }
 
-fn is_buffer_out_of_range(buffer: &gst::BufferRef, start_ns: u64, end_ns: u64) -> bool {
+fn filter_list(list: &mut gst::BufferList, keep: impl Fn(&gst::BufferRef) -> bool) -> bool {
+    let mut filtered = gst::BufferList::new();
+    for buffer in list.iter_owned().filter(|b| keep(b)) {
+        filtered.make_mut().add(buffer);
+    }
+    *list = filtered;
+    !list.is_empty()
+}
+
+fn is_buffer_out_of_range(
+    buffer: &gst::BufferRef,
+    segment: &gst::FormattedSegment<gst::ClockTime>,
+    start_ns: u64,
+    end_ns: u64,
+) -> bool {
     if buffer.flags().contains(gst::BufferFlags::HEADER) {
         return false;
     }
     let Some(pts) = buffer.pts() else {
         return false;
     };
-    let pts_ns = pts.nseconds();
-    if pts_ns >= end_ns {
-        return true;
-    }
-    buffer
-        .duration()
-        .is_some_and(|dur| pts_ns.saturating_add(dur.nseconds()) <= start_ns)
+    // Include frames straddling either edge. Container PTS may be offset
+    // and preroll may even precede stream time zero.
+    let Some(time) = segment.to_stream_time_full(pts) else {
+        return false;
+    };
+    let start = match time {
+        gst::Signed::Positive(t) => i128::from(t.nseconds()),
+        gst::Signed::Negative(t) => -i128::from(t.nseconds()),
+    };
+    start >= i128::from(end_ns)
+        || buffer
+            .duration()
+            .is_some_and(|d| start + i128::from(d.nseconds()) <= i128::from(start_ns))
 }
 
 fn record_buffer_progress(
     buffer: &gst::BufferRef,
+    segment: &gst::FormattedSegment<gst::ClockTime>,
     range: TrimRange,
     accumulated_ns: &AtomicU64,
     progress_bits: &AtomicU64,
@@ -985,6 +1000,7 @@ fn record_buffer_progress(
         .saturating_add(dur_ns);
     let pts_elapsed = buffer
         .pts()
+        .and_then(|t| segment.to_stream_time(t))
         .map(|pts| {
             pts.nseconds()
                 .saturating_add(dur_ns)
@@ -1240,6 +1256,9 @@ mod tests {
         let start = 5_000_000_000;
         let end = 10_000_000_000;
 
+        let segment = gst::FormattedSegment::new();
+        let is_buffer_out_of_range =
+            |buf: &gst::Buffer, a, b| super::is_buffer_out_of_range(buf, &segment, a, b);
         let mut header_buf = gst::Buffer::new();
         {
             let buf_mut = header_buf.get_mut().expect("mutable header buffer");
@@ -1272,6 +1291,34 @@ mod tests {
             buf_mut.set_duration(gst::ClockTime::from_mseconds(20));
         }
         assert!(is_buffer_out_of_range(&after_buf, start, end));
+    }
+
+    #[test]
+    fn filters_mixed_lists_on_the_stream_timeline() {
+        if crate::playback::initialize_gstreamer().is_err() {
+            return;
+        }
+        let mut segment = gst::FormattedSegment::new();
+        segment.set_start(gst::ClockTime::from_seconds(105));
+        segment.set_time(gst::ClockTime::from_seconds(5));
+        let mut list = gst::BufferList::new();
+        for ms in [104_000, 104_990, 105_500, 106_000] {
+            let mut b = gst::Buffer::new();
+            b.make_mut().set_pts(gst::ClockTime::from_mseconds(ms));
+            b.make_mut().set_duration(gst::ClockTime::from_mseconds(20));
+            list.make_mut().add(b);
+        }
+        assert!(super::filter_list(&mut list, |b| !is_buffer_out_of_range(
+            b,
+            &segment,
+            5_000_000_000,
+            6_000_000_000
+        )));
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list.get(0).unwrap().pts(),
+            Some(gst::ClockTime::from_mseconds(104_990))
+        );
     }
 
     #[test]
