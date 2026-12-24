@@ -226,11 +226,11 @@ jobs:
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
             ## What's new in ${{ github.ref_name }}
-            - Fullscreen controls respond to slow mouse movement and resume auto-hide after closing the editor or panels. Image and playback pages now share the hidden cursor during mouse navigation.
-            - The Linux AppImage includes a DMA-BUF capable GTK sink and fixes bundled codec discovery. The actual playback path depends on your hardware and drivers.
-            - New violet desktop icon on Linux and in the portable Windows executables.
-            - RGB output for additional writable PNM-family and XBM loaders.
-            - Both portable packages now undergo H.264 playback tests. See [playback measurements](https://github.com/eMtuISgone/minimal-media/blob/v1.3.0/docs/playback-benchmarks.md) and [viewer measurements](https://github.com/eMtuISgone/minimal-media/blob/v1.3.0/docs/viewer-benchmarks.md).
+            - Large WebP images can open faster in the editor by reusing recently decoded pixels. The editor shares the original until the first edit. See [editor measurements](https://github.com/eMtuISgone/minimal-media/blob/${{ github.ref_name }}/docs/editor-performance.md).
+            - A failed file open preserves the active image edit. Private copies use the edited canvas when changes are present.
+            - Trim exports handle multiple audio tracks and report stream errors more reliably. Cancelled or failed saves protect the existing destination.
+            - Linux desktop launches open each selected file separately. The AppImage now bundles a WebP loader.
+            - Both portable packages are tested for H.264 playback, image decoding, PNG pixel preservation and audio and video export on clean runners.
 
             **SHA256SUMS.txt** contains checksums for all three packages.
           files: |

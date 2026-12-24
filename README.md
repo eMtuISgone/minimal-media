@@ -3,14 +3,14 @@
   <h1>Minimal Media</h1>
   <p>Browse a folder, annotate images and trim audio or video in one lightweight desktop app.</p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/MinimalMedia-v1.3.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/MinimalMedia-v1.4.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
     &nbsp;
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/MinimalMedia-v1.3.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/MinimalMedia-v1.4.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
   </p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.3.0">v1.3.0</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/minimal-media-v1.3.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.3.0/SHA256SUMS.txt">SHA-256</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.4.0">v1.4.0</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/minimal-media-v1.4.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/SHA256SUMS.txt">SHA-256</a> ·
     <a href="https://github.com/eMtuISgone/minimal-media/releases/latest">Latest release</a>
   </p>
 </div>
@@ -28,7 +28,7 @@
 | Package | Getting started |
 | --- | --- |
 | **Windows ZIP** (experimental) | Extract the entire archive and open **Minimal Media.exe**. Keep all subfolders together. The portable build is unsigned. Use a local NTFS folder for exports. |
-| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.3.0-x86_64.AppImage` in the download folder, then open the file. |
+| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.4.0-x86_64.AppImage` in the download folder, then open the file. |
 | **Linux tar.gz** | Extract the archive and run `./target/release/mm`. This smaller package uses system fonts, GTK4 and [GStreamer plugins](#linux-prerequisites). |
 
 The ZIP and AppImage include Fira Sans. Drop a supported media file onto the window to browse its folder.
