@@ -7,7 +7,7 @@ use std::time::Instant;
 fn timed(request: &DecodeRequest, portable: bool) -> (RawImage, u128) {
     FORCE_PORTABLE.set(portable);
     let start = Instant::now();
-    let image = decode_image(request, || false).unwrap().unwrap();
+    let image = decode_image(request, || false, &mut None).unwrap().unwrap();
     let elapsed = start.elapsed().as_nanos();
     FORCE_PORTABLE.set(false);
     (image, elapsed)

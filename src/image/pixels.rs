@@ -23,9 +23,18 @@ pub(super) fn pixbuf_to_cairo(image: &Pixbuf) -> Result<(Vec<u8>, i32), String> 
         image.n_channels(),
         image.has_alpha(),
     );
-    // SAFETY: callers own the local pixbuf. No pixbuf method is called
-    // while the borrowed pixel slice is being converted.
-    let source = unsafe { image.pixels() };
+    use gtk::glib::translate::ToGlibPtr;
+    let len = image.byte_length();
+    // SAFETY: the local pixbuf owns these bytes throughout conversion.
+    // No other pixbuf calls or writes occur while the slice is borrowed.
+    // Unlike pixels(), read_pixels never detaches immutable decoder memory.
+    let source = unsafe {
+        let ptr = gtk::gdk_pixbuf::ffi::gdk_pixbuf_read_pixels(image.to_glib_none().0);
+        if ptr.is_null() || len > isize::MAX as usize {
+            return Err("Invalid decoded pixel buffer.".into());
+        }
+        std::slice::from_raw_parts(ptr, len)
+    };
     to_cairo_pixels(source, width, height, stride, channels, alpha)
 }
 

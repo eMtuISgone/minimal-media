@@ -12,6 +12,7 @@ mod save;
 mod selection;
 mod size_control;
 mod text;
+mod viewport;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -137,6 +138,7 @@ pub(super) struct ImageEditorInner {
     pub(super) color: Cell<EditColor>,
     pub(super) source_path: RefCell<Option<PathBuf>>,
     original_surface: RefCell<Option<ImageSurface>>,
+    background: RefCell<Option<(viewport::Viewport, ImageSurface)>>,
     pub(super) rendered_surface: RefCell<Option<ImageSurface>>,
     pub(super) document: RefCell<Option<EditDocument>>,
     pub(super) pending_crop: Cell<Option<CropRect>>,
@@ -420,6 +422,7 @@ impl ImageEditor {
             color: Cell::new(EditColor::RED),
             source_path: RefCell::new(None),
             original_surface: RefCell::new(None),
+            background: RefCell::new(None),
             rendered_surface: RefCell::new(None),
             document: RefCell::new(None),
             pending_crop: Cell::new(None),
@@ -755,8 +758,10 @@ impl ImageEditorInner {
         let width = original.width();
         let height = original.height();
         let doc = EditDocument::new(width, height);
-        let rendered = render_operations(&original, doc.ops())?;
+        // The untouched document is read-only. Detach before the first write.
+        let rendered = original.clone();
 
+        self.background.take();
         *self.source_path.borrow_mut() = Some(path.clone());
         *self.original_surface.borrow_mut() = Some(original);
         *self.rendered_surface.borrow_mut() = Some(rendered);
@@ -788,6 +793,7 @@ impl ImageEditorInner {
     }
 
     pub(super) fn clear_state(&self) {
+        self.background.take();
         *self.source_path.borrow_mut() = None;
         *self.original_surface.borrow_mut() = None;
         *self.rendered_surface.borrow_mut() = None;
@@ -871,9 +877,28 @@ impl ImageEditorInner {
         self.render_last_op();
     }
 
+    fn shares_original(&self) -> bool {
+        let source = self.original_surface.borrow();
+        let current = self.rendered_surface.borrow();
+        matches!((source.as_ref(), current.as_ref()), (Some(a), Some(b)) if a.to_raw_none() == b.to_raw_none())
+    }
+
     // Push and redo both advance by one operation. Keep the previous surface
     // as input, including for crops and rotations, without replaying history.
     fn render_last_op(&self) {
+        if self.shares_original() {
+            if matches!(
+                self.document
+                    .borrow()
+                    .as_ref()
+                    .and_then(|doc| doc.ops().last()),
+                Some(EditOp::Rotate90Cw | EditOp::Crop(_))
+            ) {
+                self.reset_view_preserving_pointer();
+            }
+            self.rebuild_rendered_surface();
+            return;
+        }
         let (geometry, result) = {
             let document = self.document.borrow();
             let Some(op) = document.as_ref().and_then(|doc| doc.ops().last()) else {
@@ -1009,6 +1034,7 @@ impl ImageEditorInner {
             let orig_ref = self.original_surface.borrow();
             let doc_ref = self.document.borrow();
             match (orig_ref.as_ref(), doc_ref.as_ref()) {
+                (Some(orig), Some(doc)) if doc.ops().is_empty() => Some(Ok(orig.clone())),
                 (Some(orig), Some(doc)) => Some(render_operations(orig, doc.ops())),
                 _ => None,
             }
@@ -1104,6 +1130,39 @@ impl ImageEditorInner {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn first_stroke_detaches_from_viewer() {
+        gtk::init().unwrap();
+        let editor = ImageEditor::new();
+        let image = ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 48).unwrap();
+        editor
+            .open_surface(PathBuf::from("shared.webp"), image.clone())
+            .unwrap();
+        assert!(editor.inner.shares_original());
+        let mut shared = image.clone();
+        assert!(super::super::edit_render::sample_surface_color(&mut shared, 0, 0).is_some());
+        editor.inner.push_op(EditOp::Rect {
+            x: 5.,
+            y: 6.,
+            width: 15.,
+            height: 10.,
+            color: EditColor::RED,
+            line_width: 3.,
+        });
+        assert!(!editor.inner.shares_original());
+        image
+            .with_data(|data| assert!(data.iter().all(|&b| b == 0)))
+            .unwrap();
+        editor.undo();
+        assert!(editor.inner.shares_original());
+        editor.redo();
+        assert!(!editor.inner.shares_original());
+        image
+            .with_data(|data| assert!(data.iter().all(|&b| b == 0)))
+            .unwrap();
+    }
 
     #[test]
     #[ignore = "requires a private display and GTK main thread"]

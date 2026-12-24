@@ -50,6 +50,7 @@ struct RawImage {
 }
 
 struct DecodeResponse {
+    preview: bool,
     path: PathBuf,
     generation: u64,
     is_prefetch: bool,
@@ -346,8 +347,19 @@ impl ImageViewer {
         inner.status.set_visible(true);
         // A zoom request already in flight can supply the very same pixels.
         if inner.full_res_requested_for.borrow().as_ref() != Some(&path) {
-            inner.generation.set(inner.generation.get().wrapping_add(1));
-            inner.clear_pending_decodes();
+            // Keep the same generation so a WebP preview in flight can
+            // finish and hand its original to the next foreground request.
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+            {
+                if let Ok(mut queue) = inner.worker_queue.0.lock() {
+                    queue.prefetch = None;
+                }
+            } else {
+                inner.generation.set(inner.generation.get().wrapping_add(1));
+                inner.clear_pending_decodes();
+            }
             *inner.full_res_requested_for.borrow_mut() = Some(path.clone());
             if !inner.enqueue_decode(DecodeRequest {
                 path,
@@ -637,6 +649,7 @@ impl ImageViewerInner {
         self.edit_ready.take();
         if let Ok(mut queue) = self.worker_queue.0.lock() {
             queue.clear_pending(self.generation.get());
+            self.worker_queue.1.notify_one();
         }
     }
 
@@ -702,11 +715,15 @@ impl ImageViewerInner {
             return;
         }
 
-        if is_current && !response.is_prefetch {
+        let waiting_for_full = response.preview && self.full_res_requested_for.borrow().is_some();
+        if response.is_prefetch && self.full_res_requested_for.borrow().is_some() {
+            return;
+        }
+        if is_current && !response.is_prefetch && !waiting_for_full {
             self.full_res_requested_for.take();
         }
         #[cfg(feature = "image-edit")]
-        let ready = if is_current && !response.is_prefetch {
+        let ready = if is_current && !response.is_prefetch && !waiting_for_full {
             self.edit_ready.take()
         } else {
             None
@@ -742,13 +759,15 @@ impl ImageViewerInner {
                 #[cfg(feature = "image-edit")]
                 let edit = ready.map(|callback| (callback, surface.clone()));
                 #[cfg(feature = "image-edit")]
-                if raw
-                    .path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-                    && self.current_image.borrow().is_some()
+                if self.current_image.borrow().is_some()
+                    && (self.view.borrow().zoom < FULL_RESOLUTION_ZOOM_THRESHOLD
+                        || raw
+                            .path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("svg")))
                 {
-                    // Keep the viewer's independently scaled SVG preview.
+                    // Keep the viewer's preview and transform. Only the editor
+                    // owns the large original, so closing releases it.
                     if let Some((callback, original)) = edit {
                         self.status.set_visible(false);
                         callback(original);
@@ -774,6 +793,10 @@ impl ImageViewerInner {
                         }
                     }
                     *self.current_image.borrow_mut() = Some(cached);
+                    if waiting_for_full {
+                        self.area.queue_draw();
+                        return;
+                    }
                     self.status.set_visible(false);
                     self.area.queue_draw();
                     #[cfg(feature = "image-edit")]
@@ -836,12 +859,13 @@ pub(crate) fn copy_surface_to_clipboard(surface: &mut ImageSurface) -> Result<()
     let height = surface.height();
     let src_stride = surface.stride();
 
-    let (pixels, dst_stride) = {
-        let data = surface
-            .data()
-            .map_err(|error| format!("Could not read image pixels: {error}"))?;
-        cairo_argb32_to_rgba_bytes(&data, width, height, src_stride)?
-    };
+    let mut converted = Err("No clipboard pixels.".to_string());
+    surface
+        .with_data(|data| {
+            converted = cairo_argb32_to_rgba_bytes(data, width, height, src_stride);
+        })
+        .map_err(|error| format!("Could not read image pixels: {error}"))?;
+    let (pixels, dst_stride) = converted?;
 
     let bytes = gtk::glib::Bytes::from_owned(pixels);
     let texture = gdk::MemoryTexture::new(
@@ -894,12 +918,27 @@ fn cairo_argb32_to_rgba_bytes(
 
 fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>) {
     let (lock, condvar) = &*shared;
+    let mut native: Option<decode::Native> = None;
     loop {
         let request = {
             let Ok(mut queue) = lock.lock() else {
                 break;
             };
             while !queue.closed && queue.foreground.is_none() && queue.prefetch.is_none() {
+                if let Some(n) = &native {
+                    let left = n
+                        .expires
+                        .saturating_duration_since(std::time::Instant::now());
+                    if queue.cancelled(n.generation) || left.is_zero() {
+                        native = None;
+                        continue;
+                    }
+                    let Ok((guard, _)) = condvar.wait_timeout(queue, left) else {
+                        return;
+                    };
+                    queue = guard;
+                    continue;
+                }
                 let Ok(guard) = condvar.wait(queue) else {
                     return;
                 };
@@ -921,7 +960,12 @@ fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>) {
             lock.lock()
                 .map_or(true, |queue| queue.cancelled(request.generation))
         };
-        let result = decode_image(&request, cancelled).transpose();
+        if native.as_ref().is_some_and(|n| {
+            n.generation != request.generation || n.expires <= std::time::Instant::now()
+        }) {
+            native = None;
+        }
+        let result = decode_image(&request, cancelled, &mut native).transpose();
         let Ok(mut queue) = lock.lock() else {
             break;
         };
@@ -939,6 +983,7 @@ fn decode_worker(shared: Arc<(Mutex<WorkerQueue>, Condvar)>) {
         }
         if let Some(result) = result {
             let response = DecodeResponse {
+                preview: request.max_size.is_some(),
                 path: request.path,
                 generation: request.generation,
                 is_prefetch: request.is_prefetch,

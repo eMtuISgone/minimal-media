@@ -51,20 +51,20 @@ pub fn sample_surface_color(surface: &mut ImageSurface, x: i32, y: i32) -> Optio
         return None;
     }
     let stride = usize::try_from(surface.stride()).ok()?;
-    let data = surface.data().ok()?;
+
     let offset = (y as usize)
         .checked_mul(stride)?
         .checked_add((x as usize).checked_mul(4)?)?;
-    if offset + 4 > data.len() {
-        return None;
-    }
-
-    let pixel = u32::from_ne_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ]);
+    let end = offset.checked_add(4)?;
+    let mut bytes = None;
+    surface
+        .with_data(|data| {
+            bytes = data
+                .get(offset..end)
+                .and_then(|pixel| pixel.try_into().ok());
+        })
+        .ok()?;
+    let pixel = u32::from_ne_bytes(bytes?);
     let a = ((pixel >> 24) & 0xff) as u8;
     let r = ((pixel >> 16) & 0xff) as u8;
     let g = ((pixel >> 8) & 0xff) as u8;

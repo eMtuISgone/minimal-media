@@ -538,6 +538,7 @@ impl ImageEditorInner {
         let cx = f64::from(viewport_width) / 2.0 + view.pan_x;
         let cy = f64::from(viewport_height) / 2.0 + view.pan_y;
 
+        let widget_matrix = cr.matrix();
         cr.save().ok();
         cr.translate(cx, cy);
         cr.scale(zoom, zoom);
@@ -545,16 +546,40 @@ impl ImageEditorInner {
 
         let draft = self.text_preview();
         let replacement = draft.as_ref().and_then(|(i, _, op)| Some(((*i)?, op)));
-        if !self.paint_preview(cr, sw, sh, replacement)
-            && cr.set_source_surface(surface, 0.0, 0.0).is_ok()
-        {
-            let filter = if view.drag_start_pan.is_some() {
-                Filter::Bilinear
+        if !self.paint_preview(cr, sw, sh, replacement) {
+            let panning = view.drag_start_pan.is_some();
+            let background = if panning {
+                None
             } else {
-                Filter::Good
+                self.document.borrow().as_ref().and_then(|doc| {
+                    super::viewport::Viewport {
+                        revision: doc.current_revision(),
+                        width: viewport_width,
+                        height: viewport_height,
+                        scale: self.area.scale_factor(),
+                        zoom,
+                        x: cx,
+                        y: cy,
+                    }
+                    .background(surface, &mut self.background.borrow_mut())
+                })
             };
-            cr.source().set_filter(filter);
-            let _ = cr.paint();
+            cr.save().ok();
+            if let Some(frame) = background {
+                cr.set_matrix(widget_matrix);
+                if cr.set_source_surface(&frame, 0., 0.).is_ok() {
+                    let _ = cr.paint();
+                }
+            } else if cr.set_source_surface(surface, 0., 0.).is_ok() {
+                let interactive = panning || self.draft.borrow().is_some();
+                cr.source().set_filter(if interactive {
+                    Filter::Bilinear
+                } else {
+                    Filter::Good
+                });
+                let _ = cr.paint();
+            }
+            cr.restore().ok();
         }
 
         if let Some((index, frame, op)) = draft {

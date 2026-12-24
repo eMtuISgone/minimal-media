@@ -454,6 +454,16 @@ impl ImageEditorInner {
     }
 
     pub(super) fn repaint_objects(&self) {
+        if self.shares_original()
+            || self
+                .document
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.ops().is_empty())
+        {
+            self.rebuild_rendered_surface();
+            return;
+        }
         let success = {
             let rendered = self.rendered_surface.borrow();
             rendered
@@ -491,6 +501,9 @@ impl ImageEditorInner {
         cr.transform(matrices[0]);
         cr.set_source_surface(original, 0., 0.)
             .map_err(|e| e.to_string())?;
+        if preview.is_some() && self.drag_origin_widget.get().is_some() {
+            cr.source().set_filter(gtk::cairo::Filter::Bilinear);
+        }
         cr.paint().map_err(|e| e.to_string())?;
         cr.set_operator(gtk::cairo::Operator::Over);
         for (i, op) in ops.iter().enumerate() {
