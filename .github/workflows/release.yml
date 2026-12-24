@@ -189,7 +189,10 @@ jobs:
           export MM_FIXTURES="$PWD/fixtures" GST_REGISTRY_1_0="$RUNNER_TEMP/probe.bin"
           unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0
           set -o pipefail
-          xvfb-run -a squashfs-root/AppRun --ignored --nocapture | tee codecs.log
+          # The injected test binary lacks the RPATH linuxdeploy sets on mm.
+          export APPDIR="$PWD/squashfs-root"
+          xvfb-run -a env LD_LIBRARY_PATH="$APPDIR/usr/lib" \
+            "$APPDIR/AppRun" --ignored --nocapture | tee codecs.log
           grep -F 'test result: ok. 1 passed' codecs.log
 
   publish:
