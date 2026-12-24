@@ -1022,11 +1022,8 @@ pub(crate) fn handle_bus_message(
 ) -> Result<Option<BusOutcome>, String> {
     match message.view() {
         gst::MessageView::Error(error) => {
-            let detail = error
-                .debug()
-                .map(|debug| format!("\n{debug}"))
-                .unwrap_or_default();
-            Err(format!("Export failed: {}{detail}", error.error()))
+            warn!(error = %error.error(), debug = ?error.debug(), "GStreamer export error");
+            Err(format!("Export failed: {}", error.error()))
         }
         gst::MessageView::Eos(..) => Ok(Some(BusOutcome::Eos)),
         gst::MessageView::Tag(tag_msg) => {

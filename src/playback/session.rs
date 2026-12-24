@@ -175,12 +175,8 @@ impl PlaybackSession {
 
                 match message.view() {
                     MessageView::Error(error) => {
-                        let detail = error
-                            .debug()
-                            .map(|debug| format!("\n{debug}"))
-                            .unwrap_or_default();
-                        let message = format!("Playback error: {}{detail}", error.error());
-                        warn!(message = %message, "GStreamer playback error");
+                        let message = format!("Playback error: {}", error.error());
+                        warn!(message = %message, debug = ?error.debug(), "GStreamer playback error");
                         pending_subtitle_for_bus.set(None);
                         pending_segment_for_bus.set(None);
                         segment_active_for_bus.set(false);

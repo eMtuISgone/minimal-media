@@ -711,6 +711,10 @@ impl ImageViewerInner {
         } else {
             None
         };
+        #[cfg(feature = "image-edit")]
+        let editing = ready.is_some();
+        #[cfg(not(feature = "image-edit"))]
+        let editing = false;
         match response.result {
             Ok(raw) => {
                 let surface = match ImageSurface::create_for_data(
@@ -724,7 +728,11 @@ impl ImageViewerInner {
                     Err(error) => {
                         warn!(path = %raw.path.display(), %error, "Could not create Cairo surface");
                         if is_current {
-                            self.status.set_text("Could not display decoded image.");
+                            self.status.set_text(if editing {
+                                "Could not open the full-resolution image in the editor."
+                            } else {
+                                "Could not display decoded image."
+                            });
                             self.status.set_visible(true);
                         }
                         return;
@@ -779,8 +787,12 @@ impl ImageViewerInner {
             Err(error) => {
                 if is_current {
                     warn!(path = %response.path.display(), %error, "Image decode failed");
-                    self.status
-                        .set_text(&format!("Could not decode image.\n{error}"));
+                    let message = if editing {
+                        "Could not open the editor. The full-resolution image could not be decoded."
+                    } else {
+                        "Could not decode image."
+                    };
+                    self.status.set_text(&format!("{message}\n{error}"));
                     self.status.set_visible(true);
                     self.area.queue_draw();
                 }

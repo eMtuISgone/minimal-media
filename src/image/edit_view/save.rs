@@ -72,6 +72,9 @@ impl ImageEditorInner {
     }
 
     fn save_dialog(self: &Rc<Self>, close_window: bool) {
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         self.finish_text(true);
         if self.saving.get() || self.waiting_for_insert() {
             return;
@@ -104,6 +107,7 @@ impl ImageEditorInner {
             parent_window.as_ref(),
             None::<&gio::Cancellable>,
             move |result| {
+                drop(guard);
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
@@ -114,7 +118,10 @@ impl ImageEditorInner {
                             .status_label
                             .set_text("Only local destination files are supported."),
                     },
-                    Err(error) => info!(%error, "Save edited image dialog cancelled or failed"),
+                    Err(error) if crate::app::dialog_cancelled(&error) => {}
+                    Err(error) => inner
+                        .status_label
+                        .set_text(&format!("Could not choose where to save: {error}")),
                 }
             },
         );
@@ -130,6 +137,9 @@ impl ImageEditorInner {
         };
 
         if fs::symlink_metadata(&destination).is_ok() {
+            let Some(guard) = self.dialog.begin() else {
+                return;
+            };
             let file_name = destination
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -154,6 +164,7 @@ impl ImageEditorInner {
                 parent_window.as_ref(),
                 None::<&gio::Cancellable>,
                 move |choice| {
+                    drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
                             inner.perform_save(destination, format, true, close_window);
@@ -276,6 +287,9 @@ impl ImageEditorInner {
     }
 
     pub(super) fn confirm_close(self: &Rc<Self>, close_window: bool) {
+        if self.dialog.active() {
+            return;
+        }
         self.finish_text(true);
         if self.saving.get() {
             self.status_label
@@ -298,6 +312,9 @@ impl ImageEditorInner {
             return;
         }
 
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         let alert = AlertDialog::builder()
             .message("Unsaved edits")
             .detail("Closing the editor will discard changes that have not been saved.")
@@ -320,6 +337,7 @@ impl ImageEditorInner {
             parent_window.as_ref(),
             None::<&gio::Cancellable>,
             move |choice| {
+                drop(guard);
                 let Some(inner) = weak.upgrade() else { return };
                 match choice {
                     Ok(1) => {

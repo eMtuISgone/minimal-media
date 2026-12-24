@@ -270,6 +270,9 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   in Capture phase for scrub-pause. Volume uses a cubic curve (`v³`), defaults
   to `0.7` (70%), persists across tracks, and supports mouse-wheel scroll over
   the playback view.
+- Track callbacks must not own their buttons. Cancel pending subtitle
+  selection when the session ends. Trim duration follows playback timing
+  notifications. Poll only while waveform or export work is pending.
 - Selection preview (`play_segment`) uses a stop-bounded `FLUSH | ACCURATE`
   seek (without `SEGMENT`) so sinks drain cleanly to `end` before `Eos`.
 - `Drop` sets the pipeline to `NULL` before releasing the bus watch.
@@ -286,10 +289,14 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `BufferFlags::HEADER`, progress tracking, and `TagSetter` metadata/cover-art
   preservation.
 - `video_export.rs`: `VIDEO_EXPORT_TABLE` (`mp4`, `mkv`, `mov`, `avi`) with
-  Accurate Cut for A/V and silent clips. Video Fast Cut is intentionally
+  Accurate Cut for A/V and silent clips. Give each decoded audio stream
+  its own branch and verify encoded samples. Use quality-based x264 and
+  MPEG-4 settings. Disclose subtitle omission before export.
+  Video Fast Cut is intentionally
   disabled (unreliable GStreamer remuxing).
 - `join.rs`: multi-range Accurate Cut maps decoded timestamps to stream time
-  and removes gaps before encoding. Preserve unknown VFR durations and round
+  and removes gaps before encoding. Filter single-cut buffer lists per
+  buffer using segment stream time. Preserve unknown VFR durations and round
   cumulative PCM sample times. Clip PCM on sample boundaries. Single
   ranges keep the existing fast/accurate paths. Advance queued preview
   ranges only on SegmentDone, clearing them on user interruption.
@@ -306,6 +313,8 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `Next`, `Zoom Out`, `Zoom In`, `Fit`, `Rotate`), ellipsized `filename (i/n)`
   title, `Fullscreen`, and one contextual `Edit` button (`ImageEditor` for
   images, `TrimPanel` for audio/video). Hidden while `ImageEditor` is open.
+- Keep the modal dialog guard until completion. Release it before starting
+  a chained confirmation and distinguish cancellation from picker errors.
 - Confirm before abandoning image edits or exports, including window close,
   trim close and Escape. Wait for the worker before switching or exiting.
   Require primary media samples and nonempty output before publication.

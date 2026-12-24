@@ -72,7 +72,8 @@ impl ImageEditorInner {
     }
 
     fn insert_limit(&self) -> Option<i32> {
-        if self.insert_task.borrow().is_some() || !self.root.is_sensitive() {
+        if self.dialog.active() || self.insert_task.borrow().is_some() || !self.root.is_sensitive()
+        {
             return None;
         }
         let (w, h) = self.document.borrow().as_ref()?.current_dimensions();
@@ -98,6 +99,9 @@ impl ImageEditorInner {
         let Some(edge) = self.insert_limit() else {
             return;
         };
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         let dialog = gtk::FileDialog::builder().title("Insert image").build();
         if let Some(dir) = self.source_path.borrow().as_ref().and_then(|p| p.parent()) {
             dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
@@ -106,19 +110,16 @@ impl ImageEditorInner {
         let pick = dialog.open_future(parent.as_ref());
         let weak = Rc::downgrade(self);
         self.start_insert(async move {
-            match pick.await {
+            let result = pick.await;
+            drop(guard);
+            match result {
                 Ok(file) => {
                     if let Some(inner) = weak.upgrade() {
                         inner.status_label.set_text("Loading image…");
                     }
                     decode(file, edge).await.map(Some)
                 }
-                Err(e)
-                    if e.matches(gtk::DialogError::Dismissed)
-                        || e.matches(gtk::DialogError::Cancelled) =>
-                {
-                    Ok(None)
-                }
+                Err(e) if crate::app::dialog_cancelled(&e) => Ok(None),
                 Err(e) => Err(e.to_string()),
             }
         });

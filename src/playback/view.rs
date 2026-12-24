@@ -14,7 +14,7 @@ use gtk::{
     Button, CheckButton, EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags,
     FileFilter, Label, Orientation, PropagationPhase, Scale, Separator, ToggleButton,
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::session::{MediaTrack, PlaybackSession, PlaybackStopReason};
 use crate::library::{MediaItem, MediaKind};
@@ -370,6 +370,10 @@ impl PlayerView {
         self.inner
             .tracks_button
             .connect_toggled(move |_| callback());
+    }
+
+    pub(crate) fn selecting_subtitle(&self) -> bool {
+        self.inner.subtitle_request.borrow().is_some()
     }
 
     pub fn is_popover_open(&self) -> bool {
@@ -930,7 +934,10 @@ impl PlayerViewInner {
                             .status
                             .set_text("Only local subtitle files are supported."),
                     },
-                    Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
+                    Err(error) if crate::app::dialog_cancelled(&error) => {}
+                    Err(error) => inner
+                        .status
+                        .set_text(&format!("Could not select subtitles: {error}")),
                 }
             }
         });

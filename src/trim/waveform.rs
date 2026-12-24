@@ -243,11 +243,8 @@ pub fn extract_waveform_sync(
         if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {
             match message.view() {
                 gst::MessageView::Error(error) => {
-                    let detail = error
-                        .debug()
-                        .map(|debug| format!("\n{debug}"))
-                        .unwrap_or_default();
-                    return Err(format!("Waveform decode error: {}{detail}", error.error()));
+                    warn!(error = %error.error(), debug = ?error.debug(), "GStreamer waveform error");
+                    return Err(format!("Waveform decode error: {}", error.error()));
                 }
                 gst::MessageView::Eos(..) => {
                     drain_available_samples(&appsink, &mut reducer);

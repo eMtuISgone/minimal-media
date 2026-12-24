@@ -119,6 +119,7 @@ pub(super) struct ImageEditorInner {
     fullscreen_icon_active: Rc<Cell<bool>>,
     fullscreen_icon_area: DrawingArea,
     save_button: Button,
+    dialog: crate::app::DialogState,
     saving: Cell<bool>,
     brushes: brushes::Brushes,
     eraser_width: SizeControl,
@@ -401,6 +402,7 @@ impl ImageEditor {
             fullscreen_icon_active,
             fullscreen_icon_area,
             save_button,
+            dialog: Default::default(),
             saving: Cell::new(false),
             brushes,
             eraser_width,
@@ -445,6 +447,10 @@ impl ImageEditor {
         &self.inner.root
     }
 
+    pub(crate) fn dialog_active(&self) -> bool {
+        self.inner.dialog.active()
+    }
+
     pub fn is_saving(&self) -> bool {
         self.inner.saving.get()
     }
@@ -452,7 +458,7 @@ impl ImageEditor {
     /// A saved-as revision still differs from the file the EXIF tool would read.
     /// Never fall back to the source when an edit is visible or in flight.
     pub(crate) fn prepare_private_copy(&self) -> Result<bool, &'static str> {
-        if self.is_saving() || self.inner.insert_task.borrow().is_some() {
+        if self.dialog_active() || self.is_saving() || self.inner.insert_task.borrow().is_some() {
             return Err("Wait for the current image operation to finish.");
         }
         if self.inner.pending_crop.get().is_some() || self.inner.draft.borrow().is_some() {
@@ -952,6 +958,12 @@ impl ImageEditorInner {
     }
 
     fn confirm_reset(self: &Rc<Self>) {
+        if self.saving.get() {
+            return;
+        }
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         let dialog = gtk::AlertDialog::builder()
             .message("Discard all edits?")
             .detail("Reset restores the original image and clears undo and redo history.")
@@ -966,6 +978,7 @@ impl ImageEditorInner {
             parent.as_ref(),
             None::<&gtk::gio::Cancellable>,
             move |choice| {
+                drop(guard);
                 if matches!(choice, Ok(1)) {
                     if let Some(inner) = weak.upgrade() {
                         inner.reset();

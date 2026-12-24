@@ -239,7 +239,37 @@ fn load_application_css() {
     );
 }
 
+/// Keep at most one pending modal operation for a view. The callback
+/// releases the guard before opening the next step (e.g. Save → Overwrite).
+#[derive(Default)]
+pub(crate) struct DialogState(Rc<Cell<bool>>);
+
+pub(crate) struct DialogGuard(Rc<Cell<bool>>);
+
+impl DialogState {
+    pub(crate) fn active(&self) -> bool {
+        self.0.get()
+    }
+
+    pub(crate) fn begin(&self) -> Option<DialogGuard> {
+        (!self.0.replace(true)).then(|| DialogGuard(self.0.clone()))
+    }
+}
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+pub(crate) fn dialog_cancelled(error: &gtk::glib::Error) -> bool {
+    error.matches(gtk::DialogError::Dismissed)
+        || error.matches(gtk::DialogError::Cancelled)
+        || error.matches(gio::IOErrorEnum::Cancelled)
+}
+
 struct AppController {
+    dialog: DialogState,
     window: ApplicationWindow,
     header_bar: HeaderBar,
     #[cfg(feature = "image-edit")]
@@ -378,6 +408,7 @@ impl AppController {
         window.set_titlebar(Some(&empty_titlebar));
 
         let controller = Self {
+            dialog: DialogState::default(),
             window,
             header_bar,
             #[cfg(feature = "image-edit")]
@@ -420,7 +451,26 @@ impl AppController {
         controller
     }
 
+    fn dialog_active(&self) -> bool {
+        #[cfg(feature = "image-edit")]
+        if self.image_editor.dialog_active() || self.cleaning.get() {
+            return true;
+        }
+        #[cfg(feature = "trim")]
+        if self.trim_panel.dialog_active() {
+            return true;
+        }
+        #[cfg(feature = "playback")]
+        if self.player.selecting_subtitle() {
+            return true;
+        }
+        self.dialog.active()
+    }
+
     fn shortcuts_blocked(&self) -> bool {
+        if self.dialog_active() {
+            return true;
+        }
         // GTK entries delegate focus to an internal Text widget.
         self.is_any_popover_open()
             || gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|focus| {
@@ -466,8 +516,11 @@ impl AppController {
         let weak = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
             if let Some(controller) = weak.upgrade() {
+                if controller.dialog_active() {
+                    return gtk::glib::Propagation::Stop;
+                }
                 #[cfg(feature = "image-edit")]
-                if controller.image_editor.is_saving() || controller.cleaning.get() {
+                if controller.image_editor.is_saving() {
                     return gtk::glib::Propagation::Stop;
                 }
                 #[cfg(feature = "image-edit")]
@@ -916,12 +969,16 @@ impl AppController {
             .default_button(0)
             .build();
         alert.set_buttons(&["Cancel", "Move to Trash"]);
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
 
         let weak = Rc::downgrade(self);
         alert.choose(
             Some(&self.window),
             None::<&gio::Cancellable>,
             move |choice| {
+                drop(guard);
                 if matches!(choice, Ok(1)) {
                     if let Some(controller) = weak.upgrade() {
                         controller.trash_media_file(path);
@@ -1077,7 +1134,7 @@ impl AppController {
 
     #[cfg(feature = "image-edit")]
     fn toggle_image_editor(self: &Rc<Self>) {
-        if self.cleaning.get() {
+        if self.dialog_active() {
             return;
         }
         if self.is_image_editor_open() {
@@ -1163,6 +1220,9 @@ impl AppController {
 
     #[cfg(feature = "trim")]
     fn toggle_trim_panel(&self) {
+        if self.dialog_active() {
+            return;
+        }
         if self.trim_panel.is_open() {
             self.trim_panel.request_close(false);
             return;
@@ -1224,8 +1284,11 @@ impl AppController {
         self: &Rc<Self>,
         on_confirmed: impl FnOnce(&Rc<Self>) + 'static,
     ) {
+        if self.dialog_active() {
+            return;
+        }
         #[cfg(feature = "image-edit")]
-        if self.image_editor.is_saving() || self.cleaning.get() {
+        if self.image_editor.is_saving() {
             return;
         }
         #[cfg(feature = "image-edit")]
@@ -1238,12 +1301,16 @@ impl AppController {
                 .default_button(0)
                 .build();
             alert.set_buttons(&["Keep Editing", "Discard"]);
+            let Some(guard) = self.dialog.begin() else {
+                return;
+            };
 
             let weak = Rc::downgrade(self);
             alert.choose(
                 Some(&self.window),
                 None::<&gio::Cancellable>,
                 move |choice| {
+                    drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(controller) = weak.upgrade() {
                             on_confirmed(&controller);
@@ -1399,16 +1466,32 @@ impl AppController {
     }
 
     fn open_dialog(self: &Rc<Self>) {
+        if self.dialog_active() {
+            return;
+        }
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         let dialog = gtk::FileDialog::builder().title("Open media").build();
         let weak = Rc::downgrade(self);
         dialog.open(
             Some(&self.window),
             None::<&gio::Cancellable>,
             move |result| {
+                drop(guard);
                 if let Some(controller) = weak.upgrade() {
                     match result {
                         Ok(file) => controller.open_file(&file),
-                        Err(error) => info!(%error, "File selection was cancelled or failed"),
+                        Err(error) if dialog_cancelled(&error) => {}
+                        Err(error) => {
+                            warn!(%error, "File selection failed");
+                            gtk::AlertDialog::builder()
+                                .message("Could not select a file")
+                                .detail(error.to_string())
+                                .modal(true)
+                                .build()
+                                .show(Some(&controller.window));
+                        }
                     }
                 }
             },
@@ -1443,6 +1526,9 @@ impl AppController {
     }
 
     fn open_file(self: &Rc<Self>, file: &gio::File) {
+        if self.dialog_active() {
+            return;
+        }
         match file.path() {
             Some(path) => self.open_path(path),
             None => {
@@ -1457,8 +1543,11 @@ impl AppController {
     }
 
     fn open_path(self: &Rc<Self>, path: PathBuf) {
+        if self.dialog_active() {
+            return;
+        }
         #[cfg(feature = "image-edit")]
-        if self.image_editor.is_saving() || self.cleaning.get() {
+        if self.image_editor.is_saving() {
             return;
         }
         info!(path = %path.display(), "Opening media file");
@@ -2021,6 +2110,27 @@ fn draw_header_icon(cr: &Context, kind: HeaderIcon, w: f64, h: f64) {
 #[cfg(test)]
 mod fullscreen_tests {
     use super::*;
+
+    #[test]
+    fn dialog_guard_rejects_duplicates_and_releases_before_next_step() {
+        let state = DialogState::default();
+        let save = state.begin().unwrap();
+        assert!(state.begin().is_none());
+        assert!(state.active());
+        drop(save);
+        let overwrite = state.begin().unwrap();
+        assert!(state.begin().is_none());
+        drop(overwrite);
+        assert!(!state.active());
+        assert!(dialog_cancelled(&gtk::glib::Error::new(
+            gtk::DialogError::Dismissed,
+            "cancel"
+        )));
+        assert!(!dialog_cancelled(&gtk::glib::Error::new(
+            gio::IOErrorEnum::Failed,
+            "error"
+        )));
+    }
 
     #[test]
     fn slow_motion_accumulates_and_jitter_does_not_wake_controls() {

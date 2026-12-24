@@ -464,3 +464,23 @@ Lossless EXIF cleanup copies the source file. For an edited canvas, including
 edits already saved under another name, offer a separate PNG export after
 confirmation. Write only the rendered pixels and disclose the loss of the
 source color profile. Keep undo history and the saved revision unchanged.
+
+## Video export, playback lifetime and modal operations
+
+Use x264 quality mode at 20 with a 100,000 kbit/s VBV ceiling, or MPEG-4
+constant quantizer 3 for AVI. OpenH264 and VA H.264 use an 8 Mbit/s bitrate
+setting in their respective units. These codecs are lossy. File size alone
+does not measure picture quality.
+
+Link all decoded audio tracks before releasing the blocked pads. Reject
+unsupported A/V streams and empty encoded branches before publication.
+Disclose subtitle omission in the panel and confirm when playback exposes
+subtitles or the user replaces a video. Filter each buffer by stream time,
+including mixed lists and presentation timestamps with a container offset.
+
+Use weak track controls and cancel the subtitle picker with its session.
+Learn duration from playback events, including paused preroll, and stop
+the trim job timer when waveform extraction and export have finished.
+Guard modal operations through completion. Release the guard before handing
+off to another dialog, keep cancellation quiet and log GStreamer debug
+details separately from user-facing errors.

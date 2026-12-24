@@ -36,7 +36,7 @@ The ZIP and AppImage include Fira Sans. Drop a supported media file onto the win
 ## Features
 
 > [!IMPORTANT]
-> Keep your originals and export to a new file. Video trims re-encode the picture and may reduce quality. Only the first audio stream encountered is included. Additional audio tracks and subtitles are omitted. Selecting a track for playback does not change export selection.
+> Keep your originals and export to a new file. Video trims re-encode the picture and audio, so quality and file size can change. The exporter includes all decoded audio tracks, regardless of the playback selection. It stops if a required track cannot be encoded or linked. Subtitles are omitted. The trim panel shows a reminder and asks for confirmation when the player detects subtitles or you replace an existing video.
 >
 > Saving an edited image does not carry over the original EXIF or ICC profile. On Linux, new files are private to your account by default. Replacing a regular file preserves its Unix permission bits. Choose a regular file or a new name when the destination is a symbolic link. Check ownership and access rules before sharing sensitive files.
 

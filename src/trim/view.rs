@@ -16,7 +16,7 @@ use gtk::{
     AlertDialog, Button, DrawingArea, FileDialog, GestureDrag, Label, Orientation, ProgressBar,
     ToggleButton,
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::export::{
     probe_audio_export_capabilities, ExportJob, ExportRequest, FormatExportCapabilities,
@@ -74,7 +74,7 @@ struct TrimPanelInner {
     waveform: RefCell<Option<WaveformData>>,
     waveform_job: RefCell<Option<WaveformJob>>,
     export_job: RefCell<Option<ExportJob>>,
-    confirming_cancel: Cell<bool>,
+    dialog: crate::app::DialogState,
     after_export: RefCell<Option<Box<dyn FnOnce()>>>,
     #[cfg(windows)]
     reopen_source: Cell<bool>,
@@ -189,6 +189,9 @@ impl TrimPanel {
         let status_label = Label::new(None);
         status_label.add_css_class("trim-status");
         status_label.set_halign(gtk::Align::End);
+        status_label.set_wrap(true);
+        status_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        status_label.set_max_width_chars(60);
 
         footer_row.append(&mode_note_label);
         footer_row.append(&status_label);
@@ -228,7 +231,7 @@ impl TrimPanel {
             waveform: RefCell::new(None),
             waveform_job: RefCell::new(None),
             export_job: RefCell::new(None),
-            confirming_cancel: Cell::new(false),
+            dialog: Default::default(),
             after_export: RefCell::new(None),
             #[cfg(windows)]
             reopen_source: Cell::new(false),
@@ -253,6 +256,10 @@ impl TrimPanel {
 
     pub fn is_open(&self) -> bool {
         self.inner.open.get()
+    }
+
+    pub(crate) fn dialog_active(&self) -> bool {
+        self.inner.dialog.active()
     }
 
     pub fn is_exporting(&self) -> bool {
@@ -529,7 +536,7 @@ impl TrimPanelInner {
         button: &str,
         action: impl FnOnce() + 'static,
     ) {
-        if self.confirming_cancel.get() || self.after_export.borrow().is_some() {
+        if self.dialog.active() || self.after_export.borrow().is_some() {
             return;
         }
         if self.export_job.borrow().is_none() {
@@ -547,11 +554,13 @@ impl TrimPanelInner {
             .default_button(0)
             .build();
         dialog.set_buttons(&["Keep Exporting", button]);
-        self.confirming_cancel.set(true);
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         let weak = Rc::downgrade(self);
         dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
             let Some(inner) = weak.upgrade() else { return };
-            inner.confirming_cancel.set(false);
+            drop(guard);
             if matches!(choice, Ok(1)) {
                 if inner.export_job.borrow().is_some() {
                     inner.after_export.replace(Some(Box::new(action)));
@@ -768,6 +777,9 @@ impl TrimPanelInner {
     }
 
     fn open_export_dialog(self: &Rc<Self>) {
+        let Some(guard) = self.dialog.begin() else {
+            return;
+        };
         if self.export_job.borrow().is_some() {
             return;
         }
@@ -805,6 +817,7 @@ impl TrimPanelInner {
             parent_window.as_ref(),
             None::<&gio::Cancellable>,
             move |result| {
+                drop(guard);
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
@@ -815,7 +828,10 @@ impl TrimPanelInner {
                             .status_label
                             .set_text("Only local destination files are supported."),
                     },
-                    Err(error) => info!(%error, "Trim export dialog cancelled or failed"),
+                    Err(error) if crate::app::dialog_cancelled(&error) => {}
+                    Err(error) => inner
+                        .status_label
+                        .set_text(&format!("Could not select an export file: {error}")),
                 }
             },
         );
@@ -833,6 +849,9 @@ impl TrimPanelInner {
         let overwrite = fs::symlink_metadata(&destination).is_ok();
         let video = self.source_kind.get() == MediaKind::Video;
         if overwrite || (video && self.player.has_subtitles()) {
+            let Some(guard) = self.dialog.begin() else {
+                return;
+            };
             let mut detail = String::new();
             if overwrite {
                 let name = destination
@@ -869,6 +888,7 @@ impl TrimPanelInner {
                 parent_window.as_ref(),
                 None::<&gio::Cancellable>,
                 move |choice| {
+                    drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
                             inner.start_export(destination, overwrite);
