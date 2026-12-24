@@ -412,7 +412,16 @@ impl TrimPanelInner {
     }
 
     fn on_playback_changed(self: &Rc<Self>) {
-        if !self.open.get() || !self.root.is_visible() {
+        if !self.open.get() {
+            return;
+        }
+        if self.selection.borrow().current().is_none() {
+            if let Some(duration_ns) = self.player.duration_ns() {
+                self.selection.borrow_mut().reset(Some(duration_ns));
+                self.refresh_range_labels_and_controls();
+            }
+        }
+        if !self.root.is_visible() {
             return;
         }
         self.waveform_area.queue_draw();
@@ -488,17 +497,11 @@ impl TrimPanelInner {
                 Err(error) => {
                     warn!(%error, "Could not start waveform extraction");
                     self.status_label.set_text(&error);
-                    if self.selection.borrow().current().is_none() && self.player.is_active() {
-                        self.ensure_job_poll_timer();
-                    }
                 }
             }
         } else {
             self.status_label
                 .set_text("Left-click/drag sets start, right-click/drag sets end.");
-            if self.selection.borrow().current().is_none() && self.player.is_active() {
-                self.ensure_job_poll_timer();
-            }
         }
 
         if self.player.is_playing() && self.root.is_visible() {
@@ -986,14 +989,6 @@ impl TrimPanelInner {
             return false;
         }
 
-        if self.selection.borrow().current().is_none() {
-            if let Some(duration_ns) = self.player.duration_ns() {
-                self.selection.borrow_mut().reset(Some(duration_ns));
-                self.refresh_range_labels_and_controls();
-                self.waveform_area.queue_draw();
-            }
-        }
-
         let waveform_outcome = self
             .waveform_job
             .borrow()
@@ -1085,9 +1080,7 @@ impl TrimPanelInner {
             }
         }
 
-        self.waveform_job.borrow().is_some()
-            || self.export_job.borrow().is_some()
-            || (self.selection.borrow().current().is_none() && self.player.is_active())
+        self.waveform_job.borrow().is_some() || self.export_job.borrow().is_some()
     }
 
     fn ensure_playhead_timer(self: &Rc<Self>) {

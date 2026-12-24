@@ -16,7 +16,7 @@ use gtk::{
 };
 use tracing::{info, warn};
 
-use super::session::{PlaybackSession, PlaybackStopReason};
+use super::session::{MediaTrack, PlaybackSession, PlaybackStopReason};
 use crate::library::{MediaItem, MediaKind};
 
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -24,6 +24,27 @@ const UNKNOWN_PROGRESS_TEXT: &str = "0:00 / --:--";
 const DEFAULT_VOLUME: f64 = 0.7;
 const DEFAULT_UNMUTE_VOLUME: f64 = 0.5;
 const SCROLL_VOLUME_STEP: f64 = 0.05;
+
+// Signal handlers live on the buttons. Holding a strong group here would
+// keep every previous Tracks menu alive after the next rebuild.
+type TrackButtons = Rc<RefCell<Vec<gtk::glib::WeakRef<CheckButton>>>>;
+
+fn restore_track(buttons: &TrackButtons, target: gtk::glib::WeakRef<CheckButton>) {
+    let buttons = buttons.clone();
+    gtk::glib::idle_add_local_once(move || {
+        let Some(target) = target.upgrade().filter(|b| b.parent().is_some()) else {
+            return;
+        };
+        let selected = buttons
+            .borrow()
+            .iter()
+            .filter_map(|b| b.upgrade())
+            .any(|b| b.is_active());
+        if !selected {
+            target.set_active(true);
+        }
+    });
+}
 
 type PlaybackChangeCallback = Box<dyn Fn()>;
 
@@ -52,6 +73,7 @@ struct PlayerViewInner {
     resume_after_scrub: Cell<bool>,
     scrub_target_secs: Cell<Option<f64>>,
     chrome_allowed: Cell<bool>,
+    subtitle_request: RefCell<Option<gio::Cancellable>>,
     known_duration: Cell<Option<gst::ClockTime>>,
     seek_scale_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
@@ -204,6 +226,7 @@ impl PlayerView {
             resume_after_scrub: Cell::new(false),
             scrub_target_secs: Cell::new(None),
             chrome_allowed: Cell::new(true),
+            subtitle_request: RefCell::new(None),
             known_duration: Cell::new(None),
             seek_scale_duration: Cell::new(None),
             last_known_position: Cell::new(None),
@@ -497,13 +520,20 @@ impl PlayerViewInner {
         });
 
         let weak = Rc::downgrade(self);
+        let timing = weak.clone();
         match PlaybackSession::open(
             &item.path,
             item.kind,
             &self.picture,
             &self.status,
-            ui_volume_to_linear(self.volume.get()),
-            self.muted.get(),
+            (ui_volume_to_linear(self.volume.get()), self.muted.get()),
+            move || {
+                if let Some(inner) = timing.upgrade() {
+                    if !inner.is_scrubbing.get() && inner.known_duration.get().is_none() {
+                        inner.sync_progress();
+                    }
+                }
+            },
             move |reason| {
                 if let Some(inner) = weak.upgrade() {
                     inner.handle_bus_stopped(reason);
@@ -679,6 +709,9 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        self.cancel_subtitle_request();
+        self.tracks_button.set_active(false);
+        self.clear_tracks();
         self.preview_queue.borrow_mut().clear();
         self.is_scrubbing.set(false);
         self.resume_after_scrub.set(false);
@@ -723,10 +756,14 @@ impl PlayerViewInner {
         self.notify_playback_change();
     }
 
-    fn rebuild_tracks_popover(self: &Rc<Self>) {
+    fn clear_tracks(&self) {
         while let Some(child) = self.tracks_box.first_child() {
             self.tracks_box.remove(&child);
         }
+    }
+
+    fn rebuild_tracks_popover(self: &Rc<Self>) {
+        self.clear_tracks();
 
         let (audio_tracks, subtitle_tracks) = {
             let session = self.session.borrow();
@@ -736,13 +773,21 @@ impl PlayerViewInner {
             (session.audio_tracks(), session.subtitle_tracks())
         };
 
+        self.populate_tracks(&audio_tracks, &subtitle_tracks);
+    }
+
+    fn populate_tracks(
+        self: &Rc<Self>,
+        audio_tracks: &[MediaTrack],
+        subtitle_tracks: &[MediaTrack],
+    ) {
         if !audio_tracks.is_empty() {
             let audio_header = Label::new(Some("Audio"));
             audio_header.set_halign(gtk::Align::Start);
             audio_header.add_css_class("tracks-section-title");
             self.tracks_box.append(&audio_header);
 
-            let audio_buttons: Rc<RefCell<Vec<CheckButton>>> = Rc::new(RefCell::new(Vec::new()));
+            let audio_buttons: TrackButtons = Rc::new(RefCell::new(Vec::new()));
             let mut audio_group: Option<CheckButton> = None;
             for track in audio_tracks {
                 let button = CheckButton::with_label(&track.label);
@@ -752,7 +797,7 @@ impl PlayerViewInner {
                 } else {
                     audio_group = Some(button.clone());
                 }
-                audio_buttons.borrow_mut().push(button.clone());
+                audio_buttons.borrow_mut().push(button.downgrade());
 
                 let weak = Rc::downgrade(self);
                 let buttons_ref = Rc::clone(&audio_buttons);
@@ -767,13 +812,7 @@ impl PlayerViewInner {
                     } else {
                         // Clicking the active radio CheckButton in GTK4 toggles it off;
                         // keep the selected audio stream checked unless another track took over.
-                        let btn_clone = btn.clone();
-                        let buttons_clone = Rc::clone(&buttons_ref);
-                        gtk::glib::idle_add_local_once(move || {
-                            if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
-                                btn_clone.set_active(true);
-                            }
-                        });
+                        restore_track(&buttons_ref, btn.downgrade());
                     }
                 });
                 self.tracks_box.append(&button);
@@ -791,8 +830,7 @@ impl PlayerViewInner {
         let any_sub_active = subtitle_tracks.iter().any(|track| track.active);
         let off_button = CheckButton::with_label("Off");
         off_button.set_active(!any_sub_active);
-        let subtitle_buttons: Rc<RefCell<Vec<CheckButton>>> =
-            Rc::new(RefCell::new(vec![off_button.clone()]));
+        let subtitle_buttons: TrackButtons = Rc::new(RefCell::new(vec![off_button.downgrade()]));
 
         let weak_off = Rc::downgrade(self);
         let off_buttons_ref = Rc::clone(&subtitle_buttons);
@@ -804,13 +842,7 @@ impl PlayerViewInner {
                     }
                 }
             } else {
-                let btn_clone = btn.clone();
-                let buttons_clone = Rc::clone(&off_buttons_ref);
-                gtk::glib::idle_add_local_once(move || {
-                    if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
-                        btn_clone.set_active(true);
-                    }
-                });
+                restore_track(&off_buttons_ref, btn.downgrade());
             }
         });
         self.tracks_box.append(&off_button);
@@ -819,10 +851,10 @@ impl PlayerViewInner {
             let button = CheckButton::with_label(&track.label);
             button.set_group(Some(&off_button));
             button.set_active(track.active);
-            subtitle_buttons.borrow_mut().push(button.clone());
+            subtitle_buttons.borrow_mut().push(button.downgrade());
 
             let weak = Rc::downgrade(self);
-            let off_clone = off_button.clone();
+            let off_clone = off_button.downgrade();
             let buttons_ref = Rc::clone(&subtitle_buttons);
             let index = track.index;
             button.connect_toggled(move |btn| {
@@ -834,13 +866,7 @@ impl PlayerViewInner {
                     }
                 } else {
                     // If the user unchecked the active subtitle directly, fall back to "Off".
-                    let off_target = off_clone.clone();
-                    let buttons_clone = Rc::clone(&buttons_ref);
-                    gtk::glib::idle_add_local_once(move || {
-                        if !buttons_clone.borrow().iter().any(CheckButton::is_active) {
-                            off_target.set_active(true);
-                        }
-                    });
+                    restore_track(&buttons_ref, off_clone.clone());
                 }
             });
             self.tracks_box.append(&button);
@@ -858,7 +884,20 @@ impl PlayerViewInner {
         self.tracks_box.append(&open_sub_button);
     }
 
+    fn cancel_subtitle_request(&self) {
+        let pending = self.subtitle_request.take();
+        if let Some(request) = pending {
+            request.cancel();
+        }
+    }
+
     fn open_subtitle_dialog(self: &Rc<Self>) {
+        if self.subtitle_request.borrow().is_some() || self.session.borrow().is_none() {
+            return;
+        }
+        let request = gio::Cancellable::new();
+        self.subtitle_request.replace(Some(request.clone()));
+        let guard = request.clone();
         let filter = FileFilter::new();
         filter.set_name(Some("Subtitle files (*.srt, *.ass, *.vtt)"));
         for pattern in ["*.srt", "*.ass", "*.ssa", "*.vtt", "*.sub", "*.smi"] {
@@ -878,23 +917,23 @@ impl PlayerViewInner {
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
         let weak = Rc::downgrade(self);
-        dialog.open(
-            parent_window.as_ref(),
-            None::<&gio::Cancellable>,
-            move |result| {
-                if let Some(inner) = weak.upgrade() {
-                    match result {
-                        Ok(file) => match file.path() {
-                            Some(path) => inner.load_external_subtitle(path),
-                            None => inner
-                                .status
-                                .set_text("Only local subtitle files are supported."),
-                        },
-                        Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
-                    }
+        dialog.open(parent_window.as_ref(), Some(&request), move |result| {
+            if guard.is_cancelled() {
+                return;
+            }
+            if let Some(inner) = weak.upgrade() {
+                inner.subtitle_request.take();
+                match result {
+                    Ok(file) => match file.path() {
+                        Some(path) => inner.load_external_subtitle(path),
+                        None => inner
+                            .status
+                            .set_text("Only local subtitle files are supported."),
+                    },
+                    Err(error) => info!(%error, "Subtitle selection was cancelled or failed"),
                 }
-            },
-        );
+            }
+        });
     }
 
     fn load_external_subtitle(self: &Rc<Self>, subtitle_path: PathBuf) {
@@ -981,9 +1020,9 @@ impl PlayerViewInner {
             (session.position(), session.duration())
         };
 
-        if let Some(duration) = queried_duration.filter(|&d| d > gst::ClockTime::ZERO) {
-            self.known_duration.set(Some(duration));
-        }
+        let first_duration = queried_duration
+            .filter(|&d| d > gst::ClockTime::ZERO)
+            .is_some_and(|duration| self.known_duration.replace(Some(duration)).is_none());
         if let Some(position) = queried_position {
             self.last_known_position.set(Some(position));
         }
@@ -991,6 +1030,9 @@ impl PlayerViewInner {
         let effective_duration = self.known_duration.get();
         let effective_position = queried_position.or_else(|| self.last_known_position.get());
         self.apply_progress(effective_position, effective_duration);
+        if first_duration {
+            self.notify_playback_change();
+        }
     }
 
     fn sync_progress_to_end(&self) {
@@ -1162,6 +1204,7 @@ impl PlayerViewInner {
 
 impl Drop for PlayerViewInner {
     fn drop(&mut self) {
+        self.cancel_subtitle_request();
         self.stop_progress_timer();
     }
 }
@@ -1249,6 +1292,37 @@ mod tests {
         format_seconds, ui_volume_to_linear, DEFAULT_VOLUME,
     };
     use gstreamer as gst;
+
+    #[test]
+    #[ignore = "Requires an isolated GTK display"]
+    fn track_widgets_are_released_on_rebuild() {
+        use gtk::prelude::*;
+        gtk::init().unwrap();
+        let view = super::PlayerView::new(&gtk::Label::new(None));
+        let tracks = [true, false].map(|active| super::MediaTrack {
+            index: i32::from(!active),
+            label: "Track".into(),
+            active,
+        });
+        for _ in 0..10 {
+            view.inner.populate_tracks(&tracks, &tracks);
+            let mut buttons = Vec::new();
+            let mut next = view.inner.tracks_box.first_child();
+            while let Some(child) = next {
+                next = child.next_sibling();
+                if let Ok(button) = child.downcast::<gtk::CheckButton>() {
+                    buttons.push(button.downgrade());
+                    if button.is_active() {
+                        button.set_active(false);
+                    }
+                }
+            }
+            assert_eq!(buttons.len(), 5);
+            view.inner.clear_tracks();
+            assert!(buttons.iter().all(|b| b.upgrade().is_none()));
+            while gtk::glib::MainContext::default().iteration(false) {}
+        }
+    }
 
     #[test]
     fn formats_timestamps_as_minutes_and_padded_seconds() {

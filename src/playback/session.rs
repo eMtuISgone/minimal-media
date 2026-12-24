@@ -78,8 +78,8 @@ impl PlaybackSession {
         kind: MediaKind,
         picture: &gtk::Picture,
         status: &gtk::Label,
-        initial_volume: f64,
-        initial_muted: bool,
+        (initial_volume, initial_muted): (f64, bool),
+        on_timing_changed: impl Fn() + 'static,
         on_stopped: impl Fn(PlaybackStopReason) + 'static,
     ) -> Result<Self, String> {
         initialize_gstreamer()?;
@@ -215,7 +215,10 @@ impl PlaybackSession {
                             on_stopped(PlaybackStopReason::Eos);
                         }
                     }
+                    MessageView::DurationChanged(..) => on_timing_changed(),
                     MessageView::AsyncDone(..) => {
+                        // Preroll can finish after the user has already paused.
+                        on_timing_changed();
                         if let Some(restore) = pending_subtitle_for_bus.take() {
                             if let Some(pipeline) = weak_pipeline.upgrade() {
                                 set_text_flag(&pipeline, true);

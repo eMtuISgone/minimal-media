@@ -22,7 +22,12 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth
+          sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+          for plugin in matroskamux matroskademux x264enc avdec_h264 h264parse avenc_aac aacparse avdec_aac opusenc opusdec audiotestsrc videotestsrc; do
+            gst-inspect-1.0 "$plugin" > /dev/null
+          done
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -51,10 +56,10 @@ jobs:
           GTK_A11Y=none xvfb-run -a cargo test --lib app::fullscreen_tests::fullscreen_chrome_lifecycle -- --exact --ignored | tee fullscreen-test.log
           grep -F 'test result: ok. 1 passed' fullscreen-test.log
 
-      - name: Rejected opens and edited private copies
+      - name: GTK tracks, rejected opens and edited private copies
         run: |
           set -eo pipefail
-          for test in app::fullscreen_tests::rejected_open_preserves_editor image::edit_view::privacy_tests::private_export_uses_canvas_even_after_save_as; do
+          for test in playback::view::tests::track_widgets_are_released_on_rebuild app::fullscreen_tests::rejected_open_preserves_editor image::edit_view::privacy_tests::private_export_uses_canvas_even_after_save_as; do
             GTK_A11Y=none xvfb-run -a cargo test --lib "$test" -- --exact --ignored | tee editor-test.log
             grep -F 'test result: ok. 1 passed' editor-test.log
           done
