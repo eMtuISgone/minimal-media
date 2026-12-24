@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev build-essential pkg-config file desktop-file-utils \
+            libgtk-4-dev webp-pixbuf-loader build-essential pkg-config file desktop-file-utils \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
@@ -134,6 +134,7 @@ jobs:
             ./linuxdeploy --appdir AppDir --output appimage
 
           env -u APPIMAGE_EXTRACT_AND_RUN ./MinimalMedia-*.AppImage --appimage-extract > /dev/null
+          grep -i webp squashfs-root/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
           test -s squashfs-root/usr/share/fonts/minimal-media/FiraSans-Regular.ttf
           test -s "minimal-media-${VERSION}-linux-x86_64.tar.gz"
 

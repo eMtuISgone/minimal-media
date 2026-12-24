@@ -26,6 +26,10 @@ duration by decoding the result. Keep an unavailable export mode disabled.
 
 ## Package checks
 
+Both portable jobs require PNG, JPEG and WebP decode with a PNG pixel round trip.
+The AppImage build installs webp-pixbuf-loader and checks the packaged cache.
+The Linux tarball still uses the host loaders.
+
 - Linux tar.gz uses system plugins. The AppImage workflow copies the build
   runner's GStreamer plugins, a GTK sink and scanner. Test the extracted
   package on a fresh runner using its own plugin path. Check loader failures

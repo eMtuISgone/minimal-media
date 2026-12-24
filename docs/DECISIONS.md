@@ -521,3 +521,9 @@ Use a single-file desktop field code to match startup behavior. Exercise GIO
 in a temporary prefix. Run codec probes against relocated package libraries
 on fresh runners. Report missing optional fixtures separately from passed
 checks. Keep library refresh and the extension list unchanged.
+
+## AppImage WebP
+
+The clean Linux runner could play H.264 but could not open a WebP image.
+Bundle the GdkPixbuf WebP loader with the AppImage and require a real decode
+on both portable runners. Keep the Linux tarball on system loaders.

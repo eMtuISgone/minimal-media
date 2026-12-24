@@ -90,6 +90,7 @@ Notes:
   Keep executable Linux packaging tools pinned and verify their SHA-256 hashes.
   Release tags run CI and package Linux and Windows before publishing.
   Test both portable packages through H.264 playback on fresh runners.
+  Require WebP decode and PNG pixel round trips on both clean runners.
   Run scripts/test-install.sh in an isolated prefix. Generate codec fixtures
   and tests/portable.rs on build runners only. Keep test files out of packages. Keep the AppImage scanner
   and its dynamically loaded codecs on the bundled library path.

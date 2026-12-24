@@ -14,14 +14,8 @@ fn packaged_codecs() {
     let dir = PathBuf::from(std::env::var_os("MM_FIXTURES").expect("fixture directory"));
     for ext in ["png", "jpg", "webp"] {
         let input = dir.join(format!("input.{ext}"));
-        let mut surface = match load_original_surface(&input) {
-            Ok(image) => image,
-            Err(error) if ext == "webp" && cfg!(target_os = "linux") => {
-                println!("::warning::AppImage WebP loader unavailable: {error}");
-                continue;
-            }
-            Err(error) => panic!("{ext} decode: {error}"),
-        };
+        let mut surface =
+            load_original_surface(&input).unwrap_or_else(|error| panic!("{ext} decode: {error}"));
         assert_eq!((surface.width(), surface.height()), (160, 96));
         let output = dir.join(format!("copy-{ext}.png"));
         save_surface_atomic(&mut surface, &output, false).unwrap();
