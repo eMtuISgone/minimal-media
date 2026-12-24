@@ -267,15 +267,7 @@ impl MediaLibrary {
     }
 
     pub fn can_go_next(&self) -> bool {
-        let Some(index) = self.current_index else {
-            return false;
-        };
-
-        if self.looping {
-            self.items.len() > 1
-        } else {
-            index + 1 < self.items.len()
-        }
+        self.next_index().is_some()
     }
 
     /// Selects and returns the previous item. Returns `None` at the first
@@ -294,19 +286,22 @@ impl MediaLibrary {
         self.current()
     }
 
-    /// Selects and returns the next item. Returns `None` at the last item
-    /// unless looping is enabled.
-    pub fn next_item(&mut self) -> Option<&MediaItem> {
+    fn next_index(&self) -> Option<usize> {
         let index = self.current_index?;
-        let next_index = if index + 1 < self.items.len() {
-            index + 1
-        } else if self.looping && self.items.len() > 1 {
-            0
+        if index + 1 < self.items.len() {
+            Some(index + 1)
         } else {
-            return None;
-        };
+            (self.looping && self.items.len() > 1).then_some(0)
+        }
+    }
 
-        self.current_index = Some(next_index);
+    pub(crate) fn peek_next(&self) -> Option<&MediaItem> {
+        self.items.get(self.next_index()?)
+    }
+
+    /// Advance with the same wrapping rules used for prefetch.
+    pub fn next_item(&mut self) -> Option<&MediaItem> {
+        self.current_index = Some(self.next_index()?);
         self.current()
     }
 
@@ -675,6 +670,11 @@ mod tests {
                 .previous_item()
                 .and_then(|item| item.path.file_name()),
             Some(std::ffi::OsStr::new("track3.mp3"))
+        );
+        assert!(library.is_last());
+        assert_eq!(
+            library.peek_next().unwrap().path.file_name().unwrap(),
+            "track1.mp3"
         );
         assert!(library.is_last());
         assert_eq!(
