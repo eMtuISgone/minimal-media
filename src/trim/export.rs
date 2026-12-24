@@ -17,12 +17,10 @@ use std::thread;
 
 use gst::prelude::*;
 use gstreamer as gst;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::model::{TrimMode, TrimRange};
-use super::pipeline;
-
-pub(crate) const BUS_POLL_MS: u64 = 25;
+use super::pipeline::{self, PendingStreamPad, PipelineGuard};
 
 /// Availability status and explanation for one trim mode (`FastCut` / `AccurateCut`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,22 +475,6 @@ impl Drop for ExportJob {
     }
 }
 
-/// Ensures the export pipeline is always set to `NULL` before dropping.
-pub(crate) struct PipelineGuard(pub(crate) gst::Pipeline);
-
-impl Drop for PipelineGuard {
-    fn drop(&mut self) {
-        if let Err(error) = self.0.set_state(gst::State::Null) {
-            warn!(error = ?error, "Could not set export pipeline to NULL during teardown");
-        }
-    }
-}
-
-struct PendingAudioPad {
-    pad: gst::Pad,
-    probe_id: gst::PadProbeId,
-}
-
 /// Runs a synchronous audio trim export to a sibling temp file, then atomically
 /// renames it into `request.destination` after EOS succeeds.
 pub fn export_audio_sync(
@@ -650,7 +632,7 @@ fn run_export_pipeline(
     // Block the first discovered audio pad before linking to `tail_entry` so
     // the worker thread can seek `[start_ns, end_ns]` without ever pushing
     // pre-trim buffers or FLUSH events into encoders/muxers/filesink.
-    let pending_pad: Arc<Mutex<Option<PendingAudioPad>>> = Arc::new(Mutex::new(None));
+    let pending_pad: Arc<Mutex<Option<PendingStreamPad>>> = Arc::new(Mutex::new(None));
     let audio_seen = Arc::new(AtomicBool::new(false));
     let pad_blocked = Arc::new(AtomicBool::new(false));
     let no_audio_stream = Arc::new(AtomicBool::new(false));
@@ -676,13 +658,17 @@ fn run_export_pipeline(
                 gst::PadProbeReturn::Ok
             });
 
-        if let Some(probe_id) = probe_id {
-            if let Ok(mut slot) = pending_for_cb.lock() {
-                *slot = Some(PendingAudioPad {
-                    pad: src_pad.clone(),
-                    probe_id,
-                });
-            }
+        if let (Some(probe_id), Ok(mut slot)) = (probe_id, pending_for_cb.lock()) {
+            *slot = Some(PendingStreamPad {
+                pad: src_pad.clone(),
+                probe_id,
+            });
+        } else if let Some(parent) = src_pad.parent_element() {
+            gst::element_error!(
+                parent,
+                gst::StreamError::Failed,
+                ("Could not prepare the audio track for export.")
+            );
         }
     });
 
@@ -707,7 +693,6 @@ fn run_export_pipeline(
 
     let mut collected_tags = gst::TagList::new();
     let mut linked = false;
-    let poll_timeout = gst::ClockTime::from_mseconds(BUS_POLL_MS);
 
     loop {
         if cancel.cancelled() {
@@ -715,27 +700,8 @@ fn run_export_pipeline(
             return Err("Export cancelled.".to_string());
         }
 
-        if let Some(message) = bus.timed_pop_filtered(
-            Some(poll_timeout),
-            &[
-                gst::MessageType::Error,
-                gst::MessageType::Eos,
-                gst::MessageType::Tag,
-            ],
-        ) {
-            if handle_bus_message(&message, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                break;
-            }
-            // Drain any additional queued bus messages right away.
-            while let Some(extra) = bus.pop_filtered(&[
-                gst::MessageType::Error,
-                gst::MessageType::Eos,
-                gst::MessageType::Tag,
-            ]) {
-                if handle_bus_message(&extra, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                    return samples.validate();
-                }
-            }
+        if pipeline::reached_eos(&bus, &mut collected_tags, gst::ClockTime::from_mseconds(25))? {
+            break;
         }
 
         if !linked {
@@ -746,12 +712,11 @@ fn run_export_pipeline(
             if pad_blocked.load(Ordering::Acquire) {
                 let pending = pending_pad.lock().ok().and_then(|mut slot| slot.take());
 
-                if let Some(PendingAudioPad { pad, probe_id }) = pending {
+                if let Some(PendingStreamPad { pad, probe_id }) = pending {
                     // Drain any tags posted during header parsing before linking.
-                    while let Some(tag_msg) = bus.pop_filtered(&[gst::MessageType::Tag]) {
-                        let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
+                    if pipeline::reached_eos(&bus, &mut collected_tags, gst::ClockTime::ZERO)? {
+                        break;
                     }
-
                     let sink_pad = tail_entry
                         .static_pad("sink")
                         .or_else(|| tail_entry.compatible_pad(&pad, None))
@@ -782,33 +747,13 @@ fn run_export_pipeline(
                     pad.remove_probe(probe_id);
 
                     if !request.range.is_full_duration() {
-                        let seek_event = gst::event::Seek::new(
-                            1.0,
-                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                            gst::SeekType::Set,
-                            gst::ClockTime::from_nseconds(request.range.start_ns()),
-                            gst::SeekType::Set,
-                            gst::ClockTime::from_nseconds(request.range.end_ns()),
-                        );
-                        if !pad.send_event(seek_event) {
-                            return Err("Could not seek source audio to the selected trim range."
-                                .to_string());
-                        }
+                        pipeline::seek_range(&pad, request.range)?;
                     }
-
                     linked = true;
                 }
             }
         } else {
-            let probe_fraction =
-                f64::from_bits(probe_progress.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-            let query_fraction = guard
-                .0
-                .query_position::<gst::ClockTime>()
-                .map(|pos| compute_export_progress(pos.nseconds(), request.range))
-                .unwrap_or(0.0);
-            let fraction = probe_fraction.max(query_fraction);
-            progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
+            pipeline::update_progress(&guard.0, &probe_progress, request.range, progress_bits);
         }
     }
 
@@ -960,29 +905,6 @@ fn record_buffer_progress(
         .unwrap_or(0);
     let fraction = compute_export_progress_elapsed(pts_elapsed.max(acc_ns), range);
     progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BusOutcome {
-    Eos,
-}
-
-pub(crate) fn handle_bus_message(
-    message: &gst::Message,
-    collected_tags: &mut gst::TagList,
-) -> Result<Option<BusOutcome>, String> {
-    match message.view() {
-        gst::MessageView::Error(error) => {
-            warn!(error = %error.error(), debug = ?error.debug(), "GStreamer export error");
-            Err(format!("Export failed: {}", error.error()))
-        }
-        gst::MessageView::Eos(..) => Ok(Some(BusOutcome::Eos)),
-        gst::MessageView::Tag(tag_msg) => {
-            *collected_tags = collected_tags.merge(&tag_msg.tags(), gst::TagMergeMode::Keep);
-            Ok(None)
-        }
-        _ => Ok(None),
-    }
 }
 
 pub(crate) fn apply_tags_to_tail(tail_elements: &[gst::Element], tags: &gst::TagList) {

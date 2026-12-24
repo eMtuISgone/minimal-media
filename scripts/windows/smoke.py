@@ -9,6 +9,7 @@ import subprocess
 import time
 import zipfile
 
+fixtures = Path("fixtures").resolve()
 base = Path(os.environ["RUNNER_TEMP"]) / "Taşınabilir test"
 with zipfile.ZipFile("Minimal-Media-Windows-x64.zip") as archive:
     archive.extractall(base)
@@ -101,3 +102,16 @@ with os.add_dll_directory(str(root / "bin")):
         if not gst.gst_element_factory_find(element.encode()):
             raise RuntimeError(f"Missing GStreamer element {element}")
         print("Found", element)
+
+# The check executable is a CI artifact only. Windows loads the same DLLs
+# as mm.exe from this bin directory, without MSYS2 or system plugins.
+check = root / "bin/check.exe"
+shutil.copyfile(fixtures / "check.exe", check)
+env = dict(os.environ, MM_FIXTURES=str(fixtures), GST_PLUGIN_PATH_1_0="",
+           GST_REGISTRY_1_0=str(base / "check-registry.bin"))
+result = subprocess.run([check, "--ignored", "--nocapture"], env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+print(result.stdout.decode("utf8", errors="replace"))
+result.check_returncode()
+if b"test result: ok. 1 passed" not in result.stdout:
+    raise RuntimeError("Missing portable codec test result")

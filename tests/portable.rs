@@ -1,0 +1,79 @@
+//! Test-only executable. The package jobs run it against the relocated runtime.
+#![cfg(all(feature = "image-edit", feature = "trim"))]
+
+use minimal_media::image::edit_render::{load_original_surface, save_surface_atomic};
+use minimal_media::trim::{
+    export_audio_sync, export_video_sync, extract_waveform_sync, ExportRequest, TrimMode, TrimRange,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+#[test]
+#[ignore = "requires generated package fixtures and a private output directory"]
+fn packaged_codecs() {
+    let dir = PathBuf::from(std::env::var_os("MM_FIXTURES").expect("fixture directory"));
+    for ext in ["png", "jpg", "webp"] {
+        let input = dir.join(format!("input.{ext}"));
+        let mut surface = match load_original_surface(&input) {
+            Ok(image) => image,
+            Err(error) if ext == "webp" && cfg!(target_os = "linux") => {
+                println!("::warning::AppImage WebP loader unavailable: {error}");
+                continue;
+            }
+            Err(error) => panic!("{ext} decode: {error}"),
+        };
+        assert_eq!((surface.width(), surface.height()), (160, 96));
+        let output = dir.join(format!("copy-{ext}.png"));
+        save_surface_atomic(&mut surface, &output, false).unwrap();
+        let copy = load_original_surface(&output).unwrap();
+        surface
+            .with_data(|original| {
+                copy.with_data(|pixels| assert_eq!(original, pixels))
+                    .unwrap()
+            })
+            .unwrap();
+        println!("{ext}: decoded and verified PNG pixels");
+    }
+
+    let cancel = AtomicBool::new(false);
+    let progress = AtomicU64::new(0);
+    let mut range = TrimRange::new(2_000_000_000).unwrap();
+    range.set_start_ns(250_000_000);
+    range.set_end_ns(1_250_000_000);
+    for ext in ["wav", "flac", "mp3", "ogg", "aac"] {
+        let request = ExportRequest {
+            source: dir.join(format!("input.{ext}")),
+            destination: dir.join(format!("cut.{ext}")),
+            range,
+            mode: TrimMode::AccurateCut,
+            allow_overwrite: false,
+        };
+        let cut = export_audio_sync(&request, &cancel, &progress)
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+        let waveform = extract_waveform_sync(&cut, 32, None, &cancel).unwrap();
+        assert!(
+            (3000..=5200).contains(&waveform.total_samples),
+            "{ext}: {} samples at 4 kHz",
+            waveform.total_samples
+        );
+        println!("{ext}: decoded, trimmed and decoded again");
+    }
+    for name in ["h264.mp4", "vp9.mkv", "hevc.mkv", "av1.mkv"] {
+        let source = dir.join(name);
+        if !source.is_file() && matches!(name, "hevc.mkv" | "av1.mkv") {
+            println!("::warning::No build-side encoder for {name}");
+            continue;
+        }
+        let request = ExportRequest {
+            source,
+            destination: dir.join(format!("cut-{name}")),
+            range,
+            mode: TrimMode::AccurateCut,
+            allow_overwrite: false,
+        };
+        let cut = export_video_sync(&request, &cancel, &progress)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(cut.metadata().unwrap().len() > 0);
+        println!("{name}: decoded and re-encoded");
+    }
+}

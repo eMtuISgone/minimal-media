@@ -41,13 +41,9 @@ duration by decoding the result. Keep an unavailable export mode disabled.
 
 ## Desktop and refresh
 
-The installer reads MIME types from the desktop file. Keep aliases aligned
-with actual extension handling. The desktop advertises image/apng but the
-scanner accepts .png and skips .apng. Verify static-frame behavior before
-advertising a separate extension. The desktop passes %F while the application
-accepts the first path only. Evaluate single-file %f launches with the target
-file manager before changing multi-selection behavior. desktop-file-validate
-also flags multiple main categories as a possible duplicate menu entry.
+The installed desktop entry uses %f because the application opens one path.
+GIO launches each selected file separately. The scanner accepts .png but
+skips .apng, so the installer omits image/apng. Test with bash scripts/test-install.sh.
 
 MediaLibrary::refresh already rescans synchronously, preserves looping and
 selects the same path if it survives. Removing that path clears selection.

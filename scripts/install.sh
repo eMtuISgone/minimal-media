@@ -93,8 +93,8 @@ if [[ ! -f "target/release/$BIN_NAME" ]]; then
 fi
 
 echo "Installing to $PREFIX..."
-install -Dm755 "target/release/$BIN_NAME" "$BIN_DST"
-install -Dm644 "data/icons/$APP_ID.svg" "$ICON_DST"
+install -DTm755 "target/release/$BIN_NAME" "$BIN_DST"
+install -DTm644 "data/icons/$APP_ID.svg" "$ICON_DST"
 
 mkdir -p "$APP_DIR"
 # Escape the quoted Exec argument first, then desktop-entry string escapes.
@@ -105,14 +105,18 @@ exec_path=${exec_path//\$/\\\$}
 exec_path=${exec_path//\`/\\\`}
 exec_path=${exec_path//%/%%}
 exec_path=${exec_path//\\/\\\\}
+desktop_tmp=$(mktemp "$APP_DIR/.$APP_ID.XXXXXX")
+trap 'rm -f "$desktop_tmp"' EXIT
 while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == 'Exec=mm %F' ]]; then
-        printf 'Exec="%s" %%F\n' "$exec_path"
+    if [[ "$line" == 'Exec=mm %f' ]]; then
+        printf 'Exec="%s" %%f\n' "$exec_path"
     else
         printf '%s\n' "$line"
     fi
-done < "data/$APP_ID.desktop" > "$DESKTOP_DST"
-chmod 644 "$DESKTOP_DST"
+done < "data/$APP_ID.desktop" > "$desktop_tmp"
+chmod 644 "$desktop_tmp"
+mv -fT "$desktop_tmp" "$DESKTOP_DST"
+trap - EXIT
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" 2>/dev/null || true

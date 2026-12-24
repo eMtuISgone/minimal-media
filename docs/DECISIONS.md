@@ -509,3 +509,15 @@ decoder and sink construction and guarded file publication. Keep their stream
 discovery, encoder selection and sample checks specific to each pipeline.
 Review formats by container, codecs, metadata and packaged runtime before
 expanding the extension list. See docs/format-review.md.
+
+## 1.4.0 stability checks
+
+Share pad blocking, seek, progress, cleanup and terminal message handling
+across trim pipelines. Filtering only for tags could discard errors or EOS.
+Keep encoder choice and stream routing local. Check that closing the editor
+releases the original surface, including after undo and redo.
+
+Use a single-file desktop field code to match startup behavior. Exercise GIO
+in a temporary prefix. Run codec probes against relocated package libraries
+on fresh runners. Report missing optional fixtures separately from passed
+checks. Keep library refresh and the extension list unchanged.

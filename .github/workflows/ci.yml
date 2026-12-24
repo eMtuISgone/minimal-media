@@ -24,9 +24,12 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=2 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
-            libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth \
+            desktop-file-utils libglib2.0-bin libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+
+      - name: Desktop integration
+        run: bash scripts/test-install.sh
 
       - name: Verify multi-track trim plugins
         timeout-minutes: 2
@@ -66,7 +69,7 @@ jobs:
       - name: GTK tracks, rejected opens and edited private copies
         run: |
           set -eo pipefail
-          for test in playback::view::tests::track_widgets_are_released_on_rebuild app::fullscreen_tests::rejected_open_preserves_editor image::edit_view::privacy_tests::private_export_uses_canvas_even_after_save_as; do
+          for test in playback::view::tests::track_widgets_are_released_on_rebuild app::fullscreen_tests::rejected_open_preserves_editor image::edit_view::privacy_tests::private_export_uses_canvas_even_after_save_as image::edit_view::privacy_tests::first_stroke_detaches_from_viewer; do
             GTK_A11Y=none xvfb-run -a cargo test --lib "$test" -- --exact --ignored | tee editor-test.log
             grep -F 'test result: ok. 1 passed' editor-test.log
           done
@@ -145,7 +148,7 @@ jobs:
           retention-days: 14
 
       - name: Compile portable binaries
-        if: &portable github.event_name == 'push' && (github.ref == 'refs/heads/windows' || github.ref == 'refs/heads/perf/1.3.0' || startsWith(github.ref, 'refs/tags/v'))
+        if: &portable github.event_name == 'push' && (github.ref == 'refs/heads/fix/1.4.0' || github.ref == 'refs/heads/windows' || github.ref == 'refs/heads/perf/1.3.0' || startsWith(github.ref, 'refs/tags/v'))
         run: |
           echo '1 ICON "data/icons/app.minimalmedia.viewer.ico"' > target/icon.rc
           windres -i target/icon.rc -O coff -o target/icon.o
@@ -156,14 +159,22 @@ jobs:
           done
           pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/packages.txt
           echo "UCRT_ROOT=$(cygpath -w /ucrt64)" >> "$GITHUB_ENV"
-      - name: Generate H.264 playback fixture
+      - name: Locate runner Python for Cargo artifact metadata
         if: *portable
-        run: bash scripts/playback-fixture.sh
+        shell: pwsh
+        run: '"RUNNER_PYTHON=$((Get-Command python).Source)" >> $env:GITHUB_ENV'
+      - name: Generate playback and codec fixtures
+        if: *portable
+        run: |
+          bash scripts/playback-fixture.sh
+          bash scripts/package-fixtures.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: *portable
         with:
           name: windows-playback-fixture
-          path: probe.mp4
+          path: |
+            probe.mp4
+            fixtures/
           if-no-files-found: error
           retention-days: 1
       - name: Collect runtime and fonts
@@ -191,5 +202,6 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-playback-fixture
-      - name: Open an image and play H.264 on a fresh Windows runner
+      - name: Check playback, image codecs and export in the relocated ZIP
+        timeout-minutes: 5
         run: python -X utf8 scripts/windows/smoke.py

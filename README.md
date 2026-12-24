@@ -100,6 +100,7 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 <summary><strong>Integrate with the Linux desktop</strong></summary>
 
 - Ships with a scalable SVG icon, Wayland `app_id` (`app.minimalmedia.viewer`), `.desktop` entry, and one-command default MIME registration.
+- The Linux desktop entry opens each selected file separately. Use `--no-mime` during installation to keep your current defaults.
 
 </details>
 

@@ -11,10 +11,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
+use super::pipeline::{self, PipelineGuard};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use gtk::gio::prelude::*;
 use tracing::{debug, info, warn};
 
 /// Default number of horizontal min/max peak buckets rendered in the timeline.
@@ -118,18 +118,6 @@ impl Drop for WaveformJob {
     }
 }
 
-/// Ensures the waveform GStreamer pipeline is always moved to `NULL` before
-/// dropping, regardless of whether extraction succeeded, failed, or cancelled.
-struct PipelineGuard(gst::Pipeline);
-
-impl Drop for PipelineGuard {
-    fn drop(&mut self) {
-        if let Err(error) = self.0.set_state(gst::State::Null) {
-            warn!(error = ?error, "Could not set waveform pipeline to NULL during teardown");
-        }
-    }
-}
-
 /// Runs a dedicated `uridecodebin -> audioconvert -> audioresample -> appsink`
 /// pipeline (`sync=false`) to reduce `path` into bounded min/max peaks.
 pub fn extract_waveform_sync(
@@ -141,13 +129,8 @@ pub fn extract_waveform_sync(
     crate::playback::initialize_gstreamer()?;
 
     let target_buckets = target_buckets.max(1);
-    let uri = gtk::gio::File::for_path(path).uri();
-
     let pipeline = gst::Pipeline::with_name("mm-waveform");
-    let uridecodebin = gst::ElementFactory::make("uridecodebin")
-        .property("uri", uri.as_str())
-        .build()
-        .map_err(|error| format!("Could not create uridecodebin for waveform: {error}"))?;
+    let uridecodebin = pipeline::decoder(path)?;
     let convert = gst::ElementFactory::make("audioconvert")
         .build()
         .map_err(|error| format!("Could not create audioconvert for waveform: {error}"))?;

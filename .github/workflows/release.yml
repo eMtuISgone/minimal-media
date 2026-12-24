@@ -2,11 +2,13 @@ name: Release
 
 on:
   push:
-    branches: [main, windows, perf/1.3.0]
+    branches: [main, windows, perf/1.3.0, fix/1.4.0]
     paths:
       - '.github/workflows/release.yml'
       - '.github/workflows/ci.yml'
       - 'scripts/playback-fixture.sh'
+      - 'scripts/package-fixtures.sh'
+      - 'tests/portable.rs'
       - 'scripts/linux/smoke.sh'
       - 'scripts/windows/smoke.py'
       - 'src/playback/session.rs'
@@ -136,11 +138,15 @@ jobs:
           test -s "minimal-media-${VERSION}-linux-x86_64.tar.gz"
 
       - name: Generate a three-second H.264 playback fixture
-        run: bash scripts/playback-fixture.sh
+        run: |
+          bash scripts/playback-fixture.sh
+          bash scripts/package-fixtures.sh --release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playback-fixture
-          path: probe.mp4
+          path: |
+            probe.mp4
+            fixtures/
           if-no-files-found: error
           retention-days: 1
 
@@ -166,12 +172,25 @@ jobs:
         with:
           name: playback-fixture
       - name: Play H.264 on a fresh runner without installing codecs
+        timeout-minutes: 10
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth libegl1 libgles2 libgl1-mesa-dri libwayland-egl1 libx11-xcb1
           chmod +x MinimalMedia-*.AppImage
           bash scripts/linux/smoke.sh ./MinimalMedia-*.AppImage "$PWD/probe.mp4"
+
+      - name: Verify codecs and export with the extracted AppImage runtime
+        timeout-minutes: 4
+        run: |
+          ./MinimalMedia-*.AppImage --appimage-extract >/dev/null
+          # Only change the disposable extraction after testing the actual launcher.
+          install -m755 fixtures/check squashfs-root/usr/bin/mm
+          export MM_FIXTURES="$PWD/fixtures" GST_REGISTRY_1_0="$RUNNER_TEMP/probe.bin"
+          unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0
+          set -o pipefail
+          xvfb-run -a squashfs-root/AppRun --ignored --nocapture | tee codecs.log
+          grep -F 'test result: ok. 1 passed' codecs.log
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

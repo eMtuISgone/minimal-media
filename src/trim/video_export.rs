@@ -19,12 +19,11 @@ use gstreamer as gst;
 use tracing::debug;
 
 use super::export::{
-    apply_tags_to_tail, compute_export_progress, handle_bus_message, install_trim_range_probe,
-    resolve_factory, BusOutcome, ExportControl, ExportRequest, FormatExportCapabilities,
-    MediaSamples, ModeAvailability, PipelineGuard, BUS_POLL_MS,
+    apply_tags_to_tail, install_trim_range_probe, resolve_factory, ExportControl, ExportRequest,
+    FormatExportCapabilities, MediaSamples, ModeAvailability,
 };
 use super::model::TrimMode;
-use super::pipeline;
+use super::pipeline::{self, PendingStreamPad, PipelineGuard};
 
 #[derive(Debug, Clone, Copy)]
 struct VideoAccurateSpec {
@@ -167,11 +166,6 @@ struct Streams {
     error: Option<&'static str>,
 }
 
-struct PendingStreamPad {
-    pad: gst::Pad,
-    probe_id: gst::PadProbeId,
-}
-
 /// Runs a synchronous video trim export to a sibling temp file, then atomically
 /// renames it into `request.destination` after EOS succeeds.
 pub fn export_video_sync(
@@ -263,7 +257,6 @@ fn run_video_accurate_pipeline(
     let mut collected_tags = gst::TagList::new();
     let samples = MediaSamples::default();
     let mut linked = false;
-    let poll_timeout = gst::ClockTime::from_mseconds(BUS_POLL_MS);
 
     loop {
         if cancel.cancelled() {
@@ -271,34 +264,15 @@ fn run_video_accurate_pipeline(
             return Err("Export cancelled.".to_string());
         }
 
-        if let Some(message) = bus.timed_pop_filtered(
-            Some(poll_timeout),
-            &[
-                gst::MessageType::Error,
-                gst::MessageType::Eos,
-                gst::MessageType::Tag,
-            ],
-        ) {
-            if handle_bus_message(&message, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                break;
-            }
-            while let Some(extra) = bus.pop_filtered(&[
-                gst::MessageType::Error,
-                gst::MessageType::Eos,
-                gst::MessageType::Tag,
-            ]) {
-                if handle_bus_message(&extra, &mut collected_tags)? == Some(BusOutcome::Eos) {
-                    return samples.validate();
-                }
-            }
+        if pipeline::reached_eos(&bus, &mut collected_tags, gst::ClockTime::from_mseconds(25))? {
+            break;
         }
 
         if !linked {
             if discovery_done.load(Ordering::Acquire) {
-                while let Some(tag_msg) = bus.pop_filtered(&[gst::MessageType::Tag]) {
-                    let _ = handle_bus_message(&tag_msg, &mut collected_tags)?;
+                if pipeline::reached_eos(&bus, &mut collected_tags, gst::ClockTime::ZERO)? {
+                    break;
                 }
-
                 let streams =
                     std::mem::take(&mut *pending.lock().map_err(|_| "Video discovery failed.")?);
                 if let Some(reason) = streams.error {
@@ -367,33 +341,12 @@ fn run_video_accurate_pipeline(
                 }
 
                 if filter_pre_seek {
-                    let seek_event = gst::event::Seek::new(
-                        1.0,
-                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                        gst::SeekType::Set,
-                        gst::ClockTime::from_nseconds(request.range.start_ns()),
-                        gst::SeekType::Set,
-                        gst::ClockTime::from_nseconds(request.range.end_ns()),
-                    );
-                    if !video_pending.pad.send_event(seek_event) {
-                        return Err(
-                            "Could not seek source video to the selected trim range.".to_string()
-                        );
-                    }
+                    pipeline::seek_range(&video_pending.pad, request.range)?;
                 }
-
                 linked = true;
             }
         } else {
-            let probe_fraction =
-                f64::from_bits(video_progress.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-            let query_fraction = guard
-                .0
-                .query_position::<gst::ClockTime>()
-                .map(|pos| compute_export_progress(pos.nseconds(), request.range))
-                .unwrap_or(0.0);
-            let fraction = probe_fraction.max(query_fraction);
-            progress_bits.store(fraction.to_bits(), Ordering::Relaxed);
+            pipeline::update_progress(&guard.0, &video_progress, request.range, progress_bits);
         }
     }
 

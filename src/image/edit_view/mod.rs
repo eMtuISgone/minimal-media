@@ -1136,7 +1136,7 @@ mod privacy_tests {
     fn first_stroke_detaches_from_viewer() {
         gtk::init().unwrap();
         let editor = ImageEditor::new();
-        let image = ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 48).unwrap();
+        let mut image = ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 48).unwrap();
         editor
             .open_surface(PathBuf::from("shared.webp"), image.clone())
             .unwrap();
@@ -1162,6 +1162,16 @@ mod privacy_tests {
         image
             .with_data(|data| assert!(data.iter().all(|&b| b == 0)))
             .unwrap();
+        drop(shared);
+        editor.close_and_clear();
+        assert!(image.data().is_ok());
+        for _ in 0..100 {
+            editor
+                .open_surface(PathBuf::from("shared.webp"), image.clone())
+                .unwrap();
+            editor.close_and_clear();
+            assert!(image.data().is_ok(), "editor retained the original surface");
+        }
     }
 
     #[test]

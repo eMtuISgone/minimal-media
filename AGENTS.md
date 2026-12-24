@@ -83,14 +83,15 @@ Notes:
 - `.github/workflows/ci.yml` runs this verification chain on push and pull
   request (with `cargo fmt --check` informational). Windows CI checks the
   GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
-  Pushes to windows also produce a portable test ZIP using scripts/windows/
+  Pushes to windows and fix/1.4.0 also produce a portable test ZIP using scripts/windows/
   and verify it on a separate runner. Keep bundled fonts private to the app.
   Keep the Windows ICO (16–256 px) in sync with the desktop SVG in data/icons.
   Embed it in both portable executables.
   Keep executable Linux packaging tools pinned and verify their SHA-256 hashes.
   Release tags run CI and package Linux and Windows before publishing.
   Test both portable packages through H.264 playback on fresh runners.
-  Generate the fixture on the build runners only. Keep the AppImage scanner
+  Run scripts/test-install.sh in an isolated prefix. Generate codec fixtures
+  and tests/portable.rs on build runners only. Keep test files out of packages. Keep the AppImage scanner
   and its dynamically loaded codecs on the bundled library path.
   Bundle Fira Sans in AppImage and ZIP only. Keep tar.gz on system fonts.
 
