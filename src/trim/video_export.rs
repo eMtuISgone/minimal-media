@@ -10,23 +10,21 @@
 //! after EOS succeeds and the pipeline reaches `NULL`.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gst::prelude::*;
 use gstreamer as gst;
-use gtk::gio::prelude::*;
-use tracing::{debug, info};
+use tracing::debug;
 
 use super::export::{
     apply_tags_to_tail, compute_export_progress, handle_bus_message, install_trim_range_probe,
-    publish_export, resolve_factory, BusOutcome, ExportControl, ExportRequest,
-    FormatExportCapabilities, MediaSamples, ModeAvailability, PipelineGuard, BUS_POLL_MS,
+    resolve_factory, BusOutcome, ExportControl, ExportRequest, FormatExportCapabilities,
+    MediaSamples, ModeAvailability, PipelineGuard, BUS_POLL_MS,
 };
-use super::model::{temporary_export_path, validate_export_extension, TrimMode};
-use crate::atomic_output::TempFileGuard;
+use super::model::TrimMode;
+use super::pipeline;
 
 #[derive(Debug, Clone, Copy)]
 struct VideoAccurateSpec {
@@ -190,11 +188,7 @@ pub(super) fn export_video_ranges(
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
 ) -> Result<PathBuf, String> {
-    validate_export_extension(&request.source, &request.destination)?;
-    if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
-        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
-    }
-
+    pipeline::validate_destination(request)?;
     let entry = lookup_video_entry(&request.source)
         .ok_or_else(|| "Video export is not supported for this file format.".to_string())?;
     crate::playback::initialize_gstreamer()?;
@@ -208,36 +202,16 @@ pub(super) fn export_video_ranges(
         return Err(availability.reason);
     }
 
-    let temp_path = temporary_export_path(&request.destination)?;
-    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
-
-    info!(
-        source = %request.source.display(),
-        destination = %request.destination.display(),
-        mode = ?request.mode,
-        start_ns = request.range.start_ns(),
-        end_ns = request.range.end_ns(),
-        "Starting video trim export"
-    );
-
-    run_video_accurate_pipeline(
-        request,
-        ranges,
-        &temp_path,
-        entry.accurate_cut,
-        cancel,
-        progress_bits,
-    )?;
-
-    publish_export(&temp_path, request, cancel)?;
-    temp_guard.disarm();
-    progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
-
-    info!(
-        destination = %request.destination.display(),
-        "Completed video trim export"
-    );
-    Ok(request.destination.clone())
+    pipeline::write_export(request, cancel, progress_bits, |temp_path| {
+        run_video_accurate_pipeline(
+            request,
+            ranges,
+            temp_path,
+            entry.accurate_cut,
+            cancel,
+            progress_bits,
+        )
+    })
 }
 
 fn run_video_accurate_pipeline(
@@ -249,11 +223,7 @@ fn run_video_accurate_pipeline(
     progress_bits: &AtomicU64,
 ) -> Result<(), String> {
     let pipeline = gst::Pipeline::with_name("mm-video-export");
-    let uri = gtk::gio::File::for_path(&request.source).uri();
-    let uridecodebin = gst::ElementFactory::make("uridecodebin")
-        .property("uri", uri.as_str())
-        .build()
-        .map_err(|error| format!("Could not create uridecodebin: {error}"))?;
+    let uridecodebin = pipeline::decoder(&request.source)?;
 
     let muxer_factory = resolve_factory(spec.muxers).ok_or_else(|| {
         format!(
@@ -265,12 +235,7 @@ fn run_video_accurate_pipeline(
         .build()
         .map_err(|error| format!("Could not create {muxer_factory}: {error}"))?;
 
-    let filesink = gst::ElementFactory::make("filesink")
-        .property("location", temp_path)
-        .property("sync", false)
-        .property("async", false)
-        .build()
-        .map_err(|error| format!("Could not create filesink: {error}"))?;
+    let filesink = pipeline::output_sink(temp_path)?;
 
     pipeline
         .add_many([&uridecodebin, &muxer, &filesink])

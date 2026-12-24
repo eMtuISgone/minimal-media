@@ -3,6 +3,7 @@
 mod export;
 mod join;
 mod model;
+mod pipeline;
 mod video_export;
 mod view;
 mod waveform;

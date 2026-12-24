@@ -8,7 +8,6 @@
 //! place only after EOS succeeds and the pipeline has reached `NULL`.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -18,11 +17,10 @@ use std::thread;
 
 use gst::prelude::*;
 use gstreamer as gst;
-use gtk::gio::prelude::*;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use super::model::{temporary_export_path, validate_export_extension, TrimMode, TrimRange};
-use crate::atomic_output::TempFileGuard;
+use super::model::{TrimMode, TrimRange};
+use super::pipeline;
 
 pub(crate) const BUS_POLL_MS: u64 = 25;
 
@@ -306,20 +304,6 @@ impl ExportControl for JobState {
     }
 }
 
-pub(super) fn publish_export(
-    temp: &Path,
-    request: &ExportRequest,
-    control: &dyn ExportControl,
-) -> Result<(), String> {
-    crate::atomic_output::commit_if(temp, &request.destination, request.allow_overwrite, || {
-        if control.begin_publish() {
-            Ok(())
-        } else {
-            Err("Export cancelled.".into())
-        }
-    })
-}
-
 /// Observe the primary stream before muxing. A container header or audio
 /// track alone must never count as a successful video export.
 #[derive(Default)]
@@ -525,11 +509,7 @@ pub(super) fn export_audio_ranges(
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
 ) -> Result<PathBuf, String> {
-    validate_export_extension(&request.source, &request.destination)?;
-    if !request.allow_overwrite && fs::symlink_metadata(&request.destination).is_ok() {
-        return Err("Destination file already exists; overwrite was not confirmed.".to_string());
-    }
-
+    pipeline::validate_destination(request)?;
     let entry = lookup_entry(&request.source)
         .ok_or_else(|| "Audio export is not supported for this file format.".to_string())?;
     crate::playback::initialize_gstreamer()?;
@@ -552,37 +532,17 @@ pub(super) fn export_audio_ranges(
         return Err(availability.reason);
     };
 
-    let temp_path = temporary_export_path(&request.destination)?;
-    let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
-
-    info!(
-        source = %request.source.display(),
-        destination = %request.destination.display(),
-        mode = ?request.mode,
-        start_ns = request.range.start_ns(),
-        end_ns = request.range.end_ns(),
-        "Starting audio trim export"
-    );
-
-    run_export_pipeline(
-        request,
-        ranges,
-        &temp_path,
-        stages,
-        output_caps,
-        cancel,
-        progress_bits,
-    )?;
-
-    publish_export(&temp_path, request, cancel)?;
-    temp_guard.disarm();
-    progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
-
-    info!(
-        destination = %request.destination.display(),
-        "Completed audio trim export"
-    );
-    Ok(request.destination.clone())
+    pipeline::write_export(request, cancel, progress_bits, |temp_path| {
+        run_export_pipeline(
+            request,
+            ranges,
+            temp_path,
+            stages,
+            output_caps,
+            cancel,
+            progress_bits,
+        )
+    })
 }
 
 fn run_export_pipeline(
@@ -599,11 +559,7 @@ fn run_export_pipeline(
     // Build source / parser front-end.
     let dynamic_source = match request.mode {
         TrimMode::AccurateCut => {
-            let uri = gtk::gio::File::for_path(&request.source).uri();
-            let uridecodebin = gst::ElementFactory::make("uridecodebin")
-                .property("uri", uri.as_str())
-                .build()
-                .map_err(|error| format!("Could not create uridecodebin: {error}"))?;
+            let uridecodebin = pipeline::decoder(&request.source)?;
             pipeline.add(&uridecodebin).map_err(|error| {
                 format!("Could not add uridecodebin to export pipeline: {error}")
             })?;
@@ -665,12 +621,7 @@ fn run_export_pipeline(
 
     // `async=false` lets the pipeline start without waiting on a blocked tail;
     // `sync=false` runs export as fast as CPU/IO allows.
-    let filesink = gst::ElementFactory::make("filesink")
-        .property("location", temp_path)
-        .property("sync", false)
-        .property("async", false)
-        .build()
-        .map_err(|error| format!("Could not create filesink: {error}"))?;
+    let filesink = pipeline::output_sink(temp_path)?;
     tail_elements.push(filesink);
 
     let tail_refs: Vec<&gst::Element> = tail_elements.iter().collect();
