@@ -115,6 +115,11 @@ src/atomic_output.rs                  shared temporary output, sync and no-overw
 src/main.rs                           tracing setup, calls minimal_media::app::run()
 src/lib.rs                            crate module declarations (playback/trim behind features)
 src/app.rs                            GTK application, compact header bar, Cairo icons, drag-and-drop, trash, shortcuts, AppController
+src/app/actions.rs                    Input and GTK action bindings
+src/app/editing.rs                    Editor and trim lifecycle, switch confirmation
+src/app/fullscreen.rs                 Fullscreen chrome and pointer lifecycle
+src/app/header.rs                     Header glyphs and button construction
+src/app/navigation.rs                 Folder opening, navigation and playback handoff
 src/app/icons.rs                      Shared editor, tracks and trim glyphs
 src/app/privacy.rs                    EXIF tag action and EXIF confirmation (image-edit)
 src/image/privacy/                    Bounded EXIF inspection, TIFF rewrite and lossless copy
@@ -131,6 +136,7 @@ src/image/edit_render/eraser.rs        Restore original pixels through round or 
 src/image/edit_render/output.rs       Writable formats and atomic GdkPixbuf encoding
 src/image/edit_view/mod.rs            ImageEditor widget, top bar, tool options, undo/redo/reset lifecycle
 src/image/edit_view/canvas.rs         Canvas pan/zoom/drag/crop/text/eyedropper controllers & viewport drawing
+src/image/edit_view/viewport.rs       Bounded high-quality editor background cache
 src/image/edit_view/color_picker.rs   2D HSV Saturation×Value + Hue + HEX Cairo color picker panel
 src/image/edit_view/selection.rs      Object hit testing, drag previews, handles and in-place repaint
 src/image/edit_view/save.rs           Save dialog, overwrite confirmation, clipboard copy, dirty-close prompt
@@ -145,6 +151,7 @@ src/trim/mod.rs                       trim module exports (`TrimPanel`, range mo
 src/trim/model.rs                     TrimRange, TrimMode, output/temp path helpers, extension guard, atomic commit
 src/trim/waveform.rs                  Streaming GStreamer appsink waveform extractor with bounded PeakReducer
 src/trim/export.rs                    Table-driven audio export engine (Fast Cut / Accurate Cut), shared range probe & export guards
+src/trim/pipeline.rs                  Common decoder, file sink, validation and atomic publication
 src/trim/video_export.rs              Table-driven video export engine (Accurate Cut for mp4/mkv/mov/avi, A/V & silent clips)
 src/trim/view.rs                      TrimPanel: Cairo waveform/video timeline, left/right-click handles, live scrubbing, preview, safe export UI
 data/style.css                        application-owned dark CSS
@@ -196,13 +203,20 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   rasterize via `Pixbuf::from_file_at_scale` up to preview bounds. Cache holds
   up to 3 preview surfaces within a 32 MiB pixel budget. Reserve space before
   prefetching during image navigation. Release the current image and previews
-  before playback. `invalidate_cache` drops overwritten/trashed paths.
+  before playback. The worker may briefly retain one foreground WebP pixbuf
+  up to 48 MiB for 1.2 seconds. Only reuse matching native dimensions, path,
+  generation and modification time. Never deliver a scaled preview to Edit.
+  Keep fit-view previews across editing and preserve zoomed native views.
+  `invalidate_cache` drops overwritten/trashed paths.
   `copy_to_clipboard` converts the Cairo `ARgb32` surface (applying any active
   viewer rotation) to an un-premultiplied `gdk::MemoryTexture`.
 - `edit_model.rs` / `edit_render.rs` / `edit_view/` (`image-edit` feature):
   - Revision-tracked non-destructive `EditDocument` (`Rotate90Cw`, `Crop`,
     `Rect`, `Ellipse`, `Arrow`, `Freehand`, `Text`, `Image`, `Erase`) over the untouched original
     `ImageSurface`. Push and redo apply one operation to the rendered surface.
+    Share the source until the first write. Never paint into that shared handle.
+    Cache at most 12 MiB of scaled background keyed by revision and transform.
+    Use full document pixels for export, sampling and clipboard.
     Undo rebuilds from the original. `Flip H`, `Flip V`, and `Resize` were
     intentionally omitted for a lean UI.
   - Text renders via `pangocairo` for full Unicode/font fallback and multi-line

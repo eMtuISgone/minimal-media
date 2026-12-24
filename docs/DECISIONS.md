@@ -484,3 +484,28 @@ the trim job timer when waveform extraction and export have finished.
 Guard modal operations through completion. Release the guard before handing
 off to another dialog, keep cancellation quiet and log GStreamer debug
 details separately from user-facing errors.
+
+## WebP handoff and editor display cost
+
+Keep one short-lived worker-local original when a foreground WebP had to be
+downsized. Limit eligibility to 48 MiB and 1.2 seconds. Recheck the generation,
+path and modification time. Expire it on the existing worker condition variable
+without a polling timer. An edit requested during preview must wait for native
+pixels. Keep a fit-view preview in the viewer so leaving the editor releases
+the large original. A later edit can therefore require another decode.
+
+Share an untouched editor surface until the first mutation. Read shared pixels
+without requiring exclusive Cairo access. For expensive minification cache one
+Good-filtered viewport of at most 12 MiB per editor, keyed by document revision,
+device scale, size and transform. Keep live overlays outside this cache.
+Interactive fallback filtering must not affect saved or copied pixels.
+
+## Shell and export responsibilities
+
+Keep action bindings, fullscreen lifecycle, edit sessions, header drawing and
+navigation in separate app modules. MediaLibrary owns next-index selection
+for navigation and prefetch. Audio and video share destination validation,
+decoder and sink construction and guarded file publication. Keep their stream
+discovery, encoder selection and sample checks specific to each pipeline.
+Review formats by container, codecs, metadata and packaged runtime before
+expanding the extension list. See docs/format-review.md.

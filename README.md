@@ -54,8 +54,9 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 
 - The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. With an untouched image, confirm to save a separate `_private` copy without recompressing it. After editing, the tag offers a PNG of the edited canvas. Cancel leaves the folder unchanged.
 - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
-- JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still use full resolution. The editor reuses decoded pixels when available and otherwise loads the original in the background.
+- JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still use full resolution. The editor reuses decoded pixels when available and otherwise loads the original in the background. A downsized WebP preview can keep one native buffer of up to 48 MiB for 1.2 seconds to speed up an immediate edit or zoom. After that, editing can require another decode.
 - The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
+- Opening the editor shares the original until the first change. At reduced zoom, a display-only background of up to 12 MiB avoids rescaling the entire canvas on every brush movement. Save and copy use the full rendered canvas. Closing a fit-view edit returns to the preview.
 - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
 - The check mark closes the editor. The disk saves a copy or asks before overwriting. Color, size and Tracks open inside the window and stay open when focus moves to another window or a screenshot tool. Press Esc or click outside the panel within the window to dismiss it.
 - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
@@ -276,9 +277,11 @@ identify people or places. XMP can contain GPS coordinates. Review these separat
 
 ## Supported formats
 
+The list describes recognized extensions. Decoding depends on installed image loaders and GStreamer plugins. Export uses separate format checks. See the [format and packaging review](docs/format-review.md) and [editor measurements](docs/editor-performance.md).
+
 Media detection is extension-based (ASCII case-insensitive):
 
-- **Images:** `jpg`, `jpeg`, `png`, `apng`, `webp`, `bmp`, `gif`, `svg`, `heic`, `heif`, `jxl`, `avif`, `tiff`
+- **Images:** `jpg`, `jpeg`, `png`, `webp`, `bmp`, `gif`, `svg`, `heic`, `heif`, `jxl`, `avif`, `tif`, `tiff`
 - **Audio:** `mp3`, `flac`, `wav`, `ogg`, `aac`
 - **Video:** `mp4`, `mkv`, `avi`, `mov`
 
