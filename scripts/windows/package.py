@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -65,8 +67,15 @@ def fonts(folder):
     folder.mkdir(parents=True)
     for name, digest in FONTS.items():
         url = "https://raw.githubusercontent.com/google/fonts/main/ofl/firasans/" + name
-        with urllib.request.urlopen(url, timeout=45) as response:
-            data = response.read()
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(url, timeout=45) as response:
+                    data = response.read()
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                    raise
+                time.sleep(2 ** (attempt + 1))
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Font download changed: {name}")
         (folder / name).write_bytes(data)
