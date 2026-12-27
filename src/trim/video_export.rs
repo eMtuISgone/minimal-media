@@ -64,7 +64,7 @@ const VIDEO_EXPORT_TABLE: &[VideoExportEntry] = &[
             video_stages: &[&["x264enc", "openh264enc", "vah264enc"], &["h264parse"]],
             audio_stages: &[&["opusenc", "vorbisenc", "lamemp3enc"]],
             muxers: &["matroskamux"],
-            note: "Exact frame cut (re-encodes H.264/Opus into MKV).",
+            note: "Exact frame cut (re-encodes into MKV using available codecs).",
         },
         fast_cut_reason: VIDEO_FAST_CUT_DISABLED_NOTE,
     },
@@ -86,7 +86,7 @@ const VIDEO_EXPORT_TABLE: &[VideoExportEntry] = &[
             video_stages: &[&["avenc_mpeg4", "x264enc", "openh264enc"]],
             audio_stages: &[&["lamemp3enc"]],
             muxers: &["avimux"],
-            note: "Exact frame cut (re-encodes MPEG-4/MP3 into AVI).",
+            note: "Exact frame cut (re-encodes into AVI using available codecs).",
         },
         fast_cut_reason: VIDEO_FAST_CUT_DISABLED_NOTE,
     },
@@ -173,7 +173,13 @@ pub fn export_video_sync(
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
 ) -> Result<PathBuf, String> {
-    export_video_ranges(request, cancel, progress_bits, &[])
+    export_video_ranges(
+        request,
+        cancel,
+        progress_bits,
+        &[],
+        pipeline::ExportFiles::capture(request)?,
+    )
 }
 
 pub(super) fn export_video_ranges(
@@ -181,6 +187,7 @@ pub(super) fn export_video_ranges(
     cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
+    files: pipeline::ExportFiles,
 ) -> Result<PathBuf, String> {
     pipeline::validate_destination(request)?;
     let entry = lookup_video_entry(&request.source)
@@ -196,7 +203,7 @@ pub(super) fn export_video_ranges(
         return Err(availability.reason);
     }
 
-    pipeline::write_export(request, cancel, progress_bits, |temp_path| {
+    pipeline::write_export(request, cancel, progress_bits, files, |temp_path| {
         run_video_accurate_pipeline(
             request,
             ranges,
@@ -462,6 +469,7 @@ fn attach_stream_branch(
     for stage in stages {
         let factory = resolve_factory(stage)
             .ok_or_else(|| format!("Missing GStreamer plugin element: {}.", stage.join(" or ")))?;
+        tracing::info!(factory, "Selected video export stage");
         elements.push(encoding_stage(factory)?);
     }
 
@@ -884,6 +892,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &AtomicU64::new(0),
                 &selection.ranges,
+                crate::trim::pipeline::ExportFiles::capture(&request).unwrap(),
             )
             .unwrap();
             let (ns, v, a, _) = inspect_streams(&destination).unwrap();

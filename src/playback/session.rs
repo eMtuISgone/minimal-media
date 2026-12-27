@@ -39,7 +39,8 @@ pub struct MediaTrack {
 
 #[derive(Debug, Clone, Copy)]
 struct PendingSubtitleRestore {
-    position: gst::ClockTime,
+    select_track: bool,
+    position: Option<gst::ClockTime>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,14 +75,16 @@ impl PlaybackSession {
     /// reaches a segment preview boundary, or fails, so the caller can bring
     /// its controls back to a coherent state.
     pub fn open(
-        path: &Path,
-        kind: MediaKind,
+        item: &crate::library::MediaItem,
+        sidecar_subtitle: Option<PathBuf>,
         picture: &gtk::Picture,
         status: &gtk::Label,
         (initial_volume, initial_muted): (f64, bool),
         on_timing_changed: impl Fn() + 'static,
         on_stopped: impl Fn(PlaybackStopReason) + 'static,
     ) -> Result<Self, String> {
+        let path = &item.path;
+        let kind = item.kind;
         initialize_gstreamer()?;
         if kind == MediaKind::Video {
             static LOG_DECODERS: std::sync::Once = std::sync::Once::new();
@@ -96,11 +99,6 @@ impl PlaybackSession {
             );
         }
 
-        let sidecar_subtitle = if kind == MediaKind::Video {
-            find_sidecar_subtitle(path)
-        } else {
-            None
-        };
         let sidecar_uri = sidecar_subtitle.as_deref().map(|sub_path| {
             info!(subtitle = %sub_path.display(), "Auto-loading sidecar subtitle");
             gtk::gio::File::for_path(sub_path).uri()
@@ -217,15 +215,17 @@ impl PlaybackSession {
                         on_timing_changed();
                         if let Some(restore) = pending_subtitle_for_bus.take() {
                             if let Some(pipeline) = weak_pipeline.upgrade() {
-                                set_text_flag(&pipeline, true);
-                                let count = pipeline.property::<i32>("n-text");
-                                if count > 0 {
-                                    pipeline.set_property("current-text", count - 1);
+                                if restore.select_track {
+                                    set_text_flag(&pipeline, true);
+                                    let count = pipeline.property::<i32>("n-text");
+                                    if count > 0 {
+                                        pipeline.set_property("current-text", count - 1);
+                                    }
                                 }
-                                if restore.position > gst::ClockTime::ZERO {
+                                if let Some(position) = restore.position {
                                     if let Err(error) = pipeline.seek_simple(
                                         gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                                        restore.position,
+                                        position,
                                     ) {
                                         warn!(
                                             %error,
@@ -352,13 +352,35 @@ impl PlaybackSession {
         self.pipeline.query_duration::<gst::ClockTime>()
     }
 
+    fn cancel_position_restore(&self) {
+        if let Some(mut restore) = self.pending_subtitle_restore.get() {
+            restore.position = None;
+            self.pending_subtitle_restore.set(Some(restore));
+        }
+    }
+
+    #[cfg(feature = "trim")]
+    pub(super) fn finish_preview(&self, playing: bool) -> Result<(), String> {
+        let pending = self.pending_segment_seek.take().is_some();
+        if self.segment_active.get() {
+            let pos = self
+                .position()
+                .ok_or("Cannot determine preview position.")?;
+            self.seek(pos)?;
+        }
+        if pending && playing {
+            self.resume()?;
+        }
+        Ok(())
+    }
+
     /// Seeks to the exact `position` with a flushing accurate seek.
     ///
     /// If a segment preview was previously active, clears the stop boundary
     /// so playback continues through the rest of the stream.
     pub fn seek(&self, position: gst::ClockTime) -> Result<(), String> {
         self.pending_segment_seek.set(None);
-        if self.segment_active.replace(false) {
+        if self.segment_active.get() {
             self.pipeline
                 .seek(
                     1.0,
@@ -369,11 +391,22 @@ impl PlaybackSession {
                     Option::<gst::ClockTime>::None,
                 )
                 .map_err(|error| format!("Could not seek playback: {error}"))?;
-        } else {
-            self.pipeline
-                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
-                .map_err(|error| format!("Could not seek playback: {error}"))?;
+        } else if let Err(error) = self
+            .pipeline
+            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
+        {
+            // A subtitle reload can still be prerolling. Retry only the latest
+            // user request (including a seek to zero) when the pipeline is ready.
+            if let Some(mut restore) = self.pending_subtitle_restore.get() {
+                restore.position = Some(position);
+                self.pending_subtitle_restore.set(Some(restore));
+                self.finished.set(false);
+                return Ok(());
+            }
+            return Err(format!("Could not seek playback: {error}"));
         }
+        self.segment_active.set(false);
+        self.cancel_position_restore();
         self.finished.set(false);
         Ok(())
     }
@@ -388,6 +421,7 @@ impl PlaybackSession {
         end: gst::ClockTime,
     ) -> Result<(), String> {
         validate_segment_bounds(start, end)?;
+        self.cancel_position_restore();
 
         let (_, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
         if matches!(current, gst::State::Null | gst::State::Ready) {
@@ -575,6 +609,10 @@ impl PlaybackSession {
         if !self.supports_track_controls() {
             return;
         }
+        if let Some(mut restore) = self.pending_subtitle_restore.get() {
+            restore.select_track = false;
+            self.pending_subtitle_restore.set(Some(restore));
+        }
         match index {
             Some(track_index) => {
                 set_text_flag(&self.pipeline, true);
@@ -593,7 +631,11 @@ impl PlaybackSession {
             return Err("Track selection requires playbin.".into());
         }
         let was_playing = self.is_playing();
-        let saved_position = self.position().unwrap_or(gst::ClockTime::ZERO);
+        let saved_position = self
+            .pending_subtitle_restore
+            .get()
+            .and_then(|restore| restore.position)
+            .or_else(|| self.position().filter(|pos| *pos > gst::ClockTime::ZERO));
         let sub_uri = gtk::gio::File::for_path(subtitle_path).uri();
 
         self.pending_segment_seek.set(None);
@@ -606,6 +648,7 @@ impl PlaybackSession {
         self.external_subtitle = Some(subtitle_path.to_path_buf());
         self.pending_subtitle_restore
             .set(Some(PendingSubtitleRestore {
+                select_track: true,
                 position: saved_position,
             }));
 
@@ -709,11 +752,19 @@ pub fn is_subtitle_file(path: &Path) -> bool {
 
 /// Looks for a sidecar subtitle in the same folder matching `media_path`'s
 /// stem (for example `video.srt` or `video.tr.srt`).
-pub fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
+#[cfg(test)]
+fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
+    scan_sidecar(media_path, &gtk::gio::Cancellable::new())
+}
+
+pub(super) fn scan_sidecar(media_path: &Path, cancel: &gtk::gio::Cancellable) -> Option<PathBuf> {
     let parent = media_path.parent()?;
     let stem = media_path.file_stem()?.to_str()?;
 
     for ext in SUBTITLE_EXTENSIONS {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let exact = parent.join(format!("{stem}.{ext}"));
         if exact.is_file() {
             return Some(exact);
@@ -725,6 +776,7 @@ pub fn find_sidecar_subtitle(media_path: &Path) -> Option<PathBuf> {
     // order without collecting or sorting the directory.
     std::fs::read_dir(parent)
         .ok()?
+        .take_while(|_| !cancel.is_cancelled())
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name();

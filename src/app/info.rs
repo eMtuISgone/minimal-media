@@ -235,6 +235,7 @@ impl AppController {
             }
             // A shortcut may arrive before the image or playback is ready.
             // Bound the wait and cancel it immediately when the panel closes.
+            let base = rows.len();
             for delay in [0, 200, 400, 800, 1200] {
                 if delay != 0 {
                     glib::timeout_future(Duration::from_millis(delay)).await;
@@ -244,13 +245,20 @@ impl AppController {
                 };
                 let details = controller.media_details(&item);
                 if !details.is_empty() {
-                    rows.extend(details);
+                    if rows[base..] != details {
+                        rows.truncate(base);
+                        rows.extend(details);
+                        update_rows(&label, &rows);
+                    }
+                    if item.kind == MediaKind::Image {
+                        return;
+                    }
+                } else if delay == 0 {
                     update_rows(&label, &rows);
-                    return;
                 }
-                if delay == 0 {
-                    update_rows(&label, &rows);
-                }
+            }
+            if rows.len() > base {
+                return;
             }
             rows.push(("Details", "Unavailable".into()));
             update_rows(&label, &rows);

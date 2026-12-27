@@ -1,8 +1,9 @@
 //! Format discovery, pixel preparation and atomic image encoding.
 
 use crate::atomic_output::TempFileGuard;
-use crate::image::edit_model::{commit_temporary_save, temporary_save_path};
+use crate::image::edit_model::temporary_save_path;
 use crate::image::pixels::PackedPixels;
+use crate::library::FileVersion;
 use gtk::cairo::ImageSurface;
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use std::ffi::OsStr;
@@ -124,10 +125,15 @@ pub fn save_surface_atomic(
     destination: &Path,
     allow_overwrite: bool,
 ) -> Result<(), String> {
+    let expected = if allow_overwrite {
+        FileVersion::destination(destination)?
+    } else {
+        None
+    };
     let format = resolve_writable_format(destination)?;
     let mut output = PackedPixels::new(surface.width(), surface.height(), format.supports_alpha)?;
     output.read_strip(surface, surface.height() as usize)?;
-    encode(output, format, destination, allow_overwrite)
+    encode(output, format, destination, expected)
 }
 
 /// Only plain pixels and format metadata cross the worker boundary.
@@ -135,9 +141,9 @@ pub(in crate::image) fn encode(
     output: PackedPixels,
     format: WritableImageFormat,
     destination: &Path,
-    allow_overwrite: bool,
+    expected: Option<FileVersion>,
 ) -> Result<(), String> {
-    if !allow_overwrite && fs::symlink_metadata(destination).is_ok() {
+    if expected.is_none() && fs::symlink_metadata(destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
     }
     let PackedPixels {
@@ -174,7 +180,7 @@ pub(in crate::image) fn encode(
         .savev(&temp_path, &format.format_name, options)
         .map_err(|error| format!("Could not save image as {}: {error}", format.format_name))?;
 
-    commit_temporary_save(&temp_path, destination, allow_overwrite)?;
+    crate::atomic_output::commit_if(&temp_path, destination, expected, || Ok(()))?;
     temp_guard.disarm();
     info!(
         destination = %destination.display(),

@@ -3,6 +3,7 @@ use super::export::{ExportControl, ExportRequest};
 use super::model::TrimRange;
 use super::model::{temporary_export_path, validate_export_extension};
 use crate::atomic_output::TempFileGuard;
+use crate::library::FileVersion;
 use gst::prelude::*;
 use gstreamer as gst;
 use gtk::gio::prelude::FileExt;
@@ -12,6 +13,24 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use tracing::{info, warn};
+
+#[derive(Clone, Copy)]
+pub(super) struct ExportFiles {
+    pub source: FileVersion,
+    pub destination: Option<FileVersion>,
+}
+impl ExportFiles {
+    pub fn capture(request: &ExportRequest) -> Result<Self, String> {
+        Ok(Self {
+            source: FileVersion::read(&request.source)?,
+            destination: if request.allow_overwrite {
+                FileVersion::destination(&request.destination)?
+            } else {
+                None
+            },
+        })
+    }
+}
 
 pub(super) fn validate_destination(request: &ExportRequest) -> Result<(), String> {
     validate_export_extension(&request.source, &request.destination)?;
@@ -43,8 +62,10 @@ pub(super) fn write_export(
     request: &ExportRequest,
     cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
+    files: ExportFiles,
     encode: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    files.source.check(&request.source)?;
     let temp_path = temporary_export_path(&request.destination)?;
     let mut temp_guard = TempFileGuard::reserve(&temp_path)?;
 
@@ -58,7 +79,7 @@ pub(super) fn write_export(
     );
 
     encode(&temp_path)?;
-    publish_export(&temp_path, request, cancel)?;
+    publish_export(&temp_path, request, cancel, files)?;
     temp_guard.disarm();
     progress_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
 
@@ -73,8 +94,10 @@ fn publish_export(
     temp: &Path,
     request: &ExportRequest,
     control: &dyn ExportControl,
+    files: ExportFiles,
 ) -> Result<(), String> {
-    crate::atomic_output::commit_if(temp, &request.destination, request.allow_overwrite, || {
+    crate::atomic_output::commit_if(temp, &request.destination, files.destination, || {
+        files.source.check(&request.source)?;
         if control.begin_publish() {
             Ok(())
         } else {

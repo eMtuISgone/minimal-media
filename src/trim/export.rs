@@ -374,41 +374,43 @@ pub struct ExportJob {
 impl ExportJob {
     /// Starts an asynchronous audio export on a single short-lived worker thread.
     pub fn start(request: ExportRequest) -> Result<Self, String> {
-        Self::start_with_worker("mm-audio-export", request, |r, c, p| {
-            export_audio_ranges(r, c, p, &[])
-        })
+        Self::start_selection(request, vec![], false, None)
     }
 
-    /// Starts an asynchronous video export on a single short-lived worker thread.
     pub fn start_video(request: ExportRequest) -> Result<Self, String> {
-        Self::start_with_worker("mm-video-export", request, |r, c, p| {
-            super::video_export::export_video_ranges(r, c, p, &[])
-        })
+        Self::start_selection(request, vec![], true, None)
     }
 
     pub(super) fn start_selection(
         request: ExportRequest,
-        ranges: Vec<TrimRange>,
+        mut ranges: Vec<TrimRange>,
         video: bool,
+        approved: Option<pipeline::ExportFiles>,
     ) -> Result<Self, String> {
+        let files = match approved {
+            Some(files) => files,
+            None => pipeline::ExportFiles::capture(&request)?,
+        };
         if ranges.len() == 1 {
-            return if video {
-                Self::start_video(request)
-            } else {
-                Self::start(request)
-            };
+            ranges.clear();
         }
-        if ranges.is_empty() || request.mode != TrimMode::AccurateCut {
+        if !ranges.is_empty() && request.mode != TrimMode::AccurateCut {
             return Err("Multiple ranges require Accurate Cut.".into());
         }
         Self::start_with_worker(
-            "mm-join-export",
+            if video {
+                "mm-video-export"
+            } else {
+                "mm-audio-export"
+            },
             request,
             move |request, cancel, progress| {
                 if video {
-                    super::video_export::export_video_ranges(request, cancel, progress, &ranges)
+                    super::video_export::export_video_ranges(
+                        request, cancel, progress, &ranges, files,
+                    )
                 } else {
-                    export_audio_ranges(request, cancel, progress, &ranges)
+                    export_audio_ranges(request, cancel, progress, &ranges, files)
                 }
             },
         )
@@ -482,7 +484,13 @@ pub fn export_audio_sync(
     cancel: &AtomicBool,
     progress_bits: &AtomicU64,
 ) -> Result<PathBuf, String> {
-    export_audio_ranges(request, cancel, progress_bits, &[])
+    export_audio_ranges(
+        request,
+        cancel,
+        progress_bits,
+        &[],
+        pipeline::ExportFiles::capture(request)?,
+    )
 }
 
 pub(super) fn export_audio_ranges(
@@ -490,6 +498,7 @@ pub(super) fn export_audio_ranges(
     cancel: &dyn ExportControl,
     progress_bits: &AtomicU64,
     ranges: &[super::model::TrimRange],
+    files: pipeline::ExportFiles,
 ) -> Result<PathBuf, String> {
     pipeline::validate_destination(request)?;
     let entry = lookup_entry(&request.source)
@@ -514,7 +523,10 @@ pub(super) fn export_audio_ranges(
         return Err(availability.reason);
     };
 
-    pipeline::write_export(request, cancel, progress_bits, |temp_path| {
+    pipeline::write_export(request, cancel, progress_bits, files, |temp_path| {
+        if entry.extensions.contains(&"ogg") {
+            check_ogg_streams(&request.source, cancel)?;
+        }
         run_export_pipeline(
             request,
             ranges,
@@ -525,6 +537,53 @@ pub(super) fn export_audio_ranges(
             progress_bits,
         )
     })
+}
+
+// Decoders can omit unknown streams. Check physical Ogg pages before either
+// remuxing or decoding, including chained streams beyond the first EOS.
+// Skip packet data; cover art in audio tags is not a separate logical stream.
+fn check_ogg_streams(path: &Path, cancel: &dyn ExportControl) -> Result<(), String> {
+    use std::io::{BufReader, Read};
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut remaining = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut input = BufReader::with_capacity(65536, file);
+    let mut serial = None;
+    let mut ended = false;
+    let invalid = "Cannot verify Ogg streams. The file may be incomplete.";
+    while remaining > 0 {
+        if cancel.cancelled() {
+            return Err("Export cancelled.".into());
+        }
+        let mut header = [0u8; 27];
+        input.read_exact(&mut header).map_err(|_| invalid)?;
+        if &header[..5] != b"OggS\x00" {
+            return Err(invalid.into());
+        }
+        let bos = header[5] & 2 != 0;
+        let id = [header[14], header[15], header[16], header[17]];
+        if serial.is_none() && !bos {
+            return Err(invalid.into());
+        }
+        if serial.is_some_and(|s| s != id || bos || ended) {
+            return Err("Cannot trim multiple Ogg streams without losing tracks. Choose a single audio stream file.".into());
+        }
+        serial = Some(id);
+        ended = header[5] & 4 != 0;
+        let mut table = [0u8; 255];
+        let laces = &mut table[..usize::from(header[26])];
+        input.read_exact(laces).map_err(|_| invalid)?;
+        let bytes: u64 = laces.iter().map(|&n| u64::from(n)).sum();
+        remaining = remaining
+            .checked_sub(27 + laces.len() as u64 + bytes)
+            .ok_or(invalid)?;
+        input
+            .seek_relative(bytes as i64)
+            .map_err(|e| e.to_string())?;
+    }
+    if !ended {
+        return Err(invalid.into());
+    }
+    Ok(())
 }
 
 fn run_export_pipeline(
@@ -1226,6 +1285,7 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicU64::new(0),
             &selection.ranges,
+            crate::trim::pipeline::ExportFiles::capture(&request).unwrap(),
         )
         .unwrap();
         let bytes = fs::read(destination).unwrap();
@@ -1472,5 +1532,27 @@ mod tests {
                 "expected ~500ms trimmed FLAC duration, got {dur_ns} ns"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ogg_tests {
+    use super::*;
+    #[test]
+    fn reject_extra_or_chained_streams_before_join() {
+        let path = crate::atomic_output::temporary_path(&std::env::temp_dir().join("ogg"))
+            .unwrap()
+            .with_extension("ogg");
+        let _guard = crate::atomic_output::TempFileGuard::reserve(&path).unwrap();
+        let mut page = [0u8; 27];
+        page[..4].copy_from_slice(b"OggS");
+        page[5] = 6;
+        std::fs::write(&path, page).unwrap();
+        let cancel = AtomicBool::new(false);
+        check_ogg_streams(&path, &cancel).unwrap();
+        std::fs::write(&path, [page, page].concat()).unwrap();
+        assert!(check_ogg_streams(&path, &cancel).is_err());
+        std::fs::write(&path, &page[..23]).unwrap();
+        assert!(check_ogg_streams(&path, &cancel).is_err());
     }
 }

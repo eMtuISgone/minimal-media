@@ -4,6 +4,7 @@
 
 mod decode;
 
+use crate::library::FileVersion;
 use decode::decode_image;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -39,6 +40,7 @@ struct DecodeRequest {
 }
 
 struct RawImage {
+    version: FileVersion,
     path: PathBuf,
     width: i32,
     height: i32,
@@ -57,7 +59,8 @@ struct DecodeResponse {
     result: Result<RawImage, String>,
 }
 
-struct CachedImage {
+pub(crate) struct CachedImage {
+    version: FileVersion,
     path: PathBuf,
     surface: ImageSurface,
     original_width: i32,
@@ -150,7 +153,7 @@ impl Default for ViewState {
 }
 
 #[cfg(feature = "image-edit")]
-type EditReady = Box<dyn FnOnce(ImageSurface)>;
+type EditReady = Box<dyn FnOnce(ImageSurface, FileVersion)>;
 
 struct ImageViewerInner {
     overlay: Overlay,
@@ -280,17 +283,38 @@ impl ImageViewer {
             ..ViewState::default()
         };
 
-        if let Some(cached) = requested {
-            *self.inner.current_image.borrow_mut() = Some(cached);
-            self.inner.status.set_visible(false);
-            self.inner.area.queue_draw();
-            return;
-        }
-
         self.inner.status.set_text("Loading image…");
         self.inner.status.set_visible(true);
         self.inner.area.queue_draw();
+        if let Some(cached) = requested {
+            let weak = Rc::downgrade(&self.inner);
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let version = cached.version;
+                let candidate = path.clone();
+                let valid = matches!(
+                    gtk::gio::spawn_blocking(move || version.check(&candidate)).await,
+                    Ok(Ok(()))
+                );
+                let Some(inner) = weak.upgrade() else { return };
+                if generation != inner.generation.get()
+                    || inner.full_res_requested_for.borrow().is_some()
+                {
+                    return;
+                }
+                if valid {
+                    inner.current_image.replace(Some(cached));
+                    inner.status.set_visible(false);
+                    inner.area.queue_draw();
+                } else {
+                    Self { inner }.request_preview(path, generation);
+                }
+            });
+            return;
+        }
+        self.request_preview(path, generation);
+    }
 
+    fn request_preview(&self, path: PathBuf, generation: u64) {
         self.inner.enqueue_decode(DecodeRequest {
             path,
             max_size: Some((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)),
@@ -320,7 +344,11 @@ impl ImageViewer {
 
     /// Reuse only native raster pixels. The viewer rasterizes SVG at preview size.
     #[cfg(feature = "image-edit")]
-    pub(crate) fn prepare_edit(&self, path: PathBuf, ready: impl FnOnce(ImageSurface) + 'static) {
+    pub(crate) fn prepare_edit(
+        &self,
+        path: PathBuf,
+        ready: impl FnOnce(ImageSurface, FileVersion) + 'static,
+    ) {
         let inner = &self.inner;
         if inner.current_path.borrow().as_ref() != Some(&path)
             || inner.edit_ready.borrow().is_some()
@@ -336,13 +364,37 @@ impl ImageViewer {
             .borrow()
             .as_ref()
             .filter(|i| !svg && i.is_full_res && i.path == path)
-            .map(|i| i.surface.clone());
-        if let Some(surface) = full {
+            .map(|i| (i.surface.clone(), i.version));
+        if let Some((surface, version)) = full {
             inner.generation.set(inner.generation.get().wrapping_add(1));
             inner.clear_pending_decodes();
-            ready(surface);
+            let generation = inner.generation.get();
+            let weak = Rc::downgrade(inner);
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let check_path = path.clone();
+                let valid = matches!(
+                    gtk::gio::spawn_blocking(move || version.check(&check_path)).await,
+                    Ok(Ok(()))
+                );
+                let Some(inner) = weak.upgrade() else { return };
+                if inner.generation.get() != generation {
+                    return;
+                }
+                if valid {
+                    ready(surface, version);
+                } else {
+                    inner.current_image.take();
+                    Self { inner }.request_editor_decode(path, Box::new(ready));
+                }
+            });
             return;
         }
+        self.request_editor_decode(path, Box::new(ready));
+    }
+
+    #[cfg(feature = "image-edit")]
+    fn request_editor_decode(&self, path: PathBuf, ready: EditReady) {
+        let inner = &self.inner;
         inner.status.set_text("Opening editor…");
         inner.status.set_visible(true);
         // A zoom request already in flight can supply the very same pixels.
@@ -371,7 +423,66 @@ impl ImageViewer {
                 return;
             }
         }
-        inner.edit_ready.replace(Some(Box::new(ready)));
+        inner.edit_ready.replace(Some(ready));
+    }
+
+    /// Validate an explicit open before asking to discard an editor session.
+    pub(crate) async fn prepare_open(path: PathBuf) -> Result<CachedImage, String> {
+        let raw = gtk::gio::spawn_blocking(move || {
+            decode_image(
+                &DecodeRequest {
+                    path,
+                    max_size: Some((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)),
+                    generation: 0,
+                    is_prefetch: true,
+                },
+                || false,
+                &mut None,
+            )
+        })
+        .await
+        .map_err(|_| "Image worker failed.")??
+        .ok_or("Open cancelled.")?;
+        Ok(CachedImage {
+            version: raw.version,
+            path: raw.path,
+            surface: ImageSurface::create_for_data(
+                raw.pixels,
+                Format::ARgb32,
+                raw.width,
+                raw.height,
+                raw.stride,
+            )
+            .map_err(|e| e.to_string())?,
+            original_width: raw.original_width,
+            original_height: raw.original_height,
+            is_full_res: raw.is_full_res,
+        })
+    }
+
+    pub(crate) fn stage_open(&self, image: CachedImage) -> Result<(), String> {
+        image.version.check(&image.path)?;
+        self.inner.insert_into_cache(image);
+        Ok(())
+    }
+
+    #[cfg(feature = "image-edit")]
+    pub(crate) fn finish_edit(&self) {
+        // An immediate Edit can cancel the initial preview before it arrives.
+        let oversized = self
+            .inner
+            .current_image
+            .borrow()
+            .as_ref()
+            .filter(|image| {
+                image.is_full_res
+                    && (image.surface.width() > PREVIEW_MAX_WIDTH
+                        || image.surface.height() > PREVIEW_MAX_HEIGHT)
+            })
+            .map(|image| image.path.clone());
+        if let Some(path) = oversized.filter(|_| self.inner.view.borrow().zoom == 0.0) {
+            self.load(path);
+        }
     }
 
     pub fn fit(&self) {
@@ -759,7 +870,11 @@ impl ImageViewerInner {
                 #[cfg(feature = "image-edit")]
                 let edit = ready.map(|callback| (callback, surface.clone()));
                 #[cfg(feature = "image-edit")]
-                if self.current_image.borrow().is_some()
+                if self
+                    .current_image
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|img| img.version == raw.version)
                     && (self.view.borrow().zoom < FULL_RESOLUTION_ZOOM_THRESHOLD
                         || raw
                             .path
@@ -770,11 +885,12 @@ impl ImageViewerInner {
                     // owns the large original, so closing releases it.
                     if let Some((callback, original)) = edit {
                         self.status.set_visible(false);
-                        callback(original);
+                        callback(original, raw.version);
                         return;
                     }
                 }
                 let cached = CachedImage {
+                    version: raw.version,
                     path: raw.path.clone(),
                     surface,
                     original_width: raw.original_width,
@@ -801,7 +917,7 @@ impl ImageViewerInner {
                     self.area.queue_draw();
                     #[cfg(feature = "image-edit")]
                     if let Some((callback, original)) = edit {
-                        callback(original);
+                        callback(original, raw.version);
                     }
                 } else {
                     self.insert_into_cache(cached);
@@ -1072,8 +1188,74 @@ mod tests {
     use crate::image::pixels::{premultiply_channel, to_cairo_pixels};
     use std::path::PathBuf;
 
+    #[cfg(feature = "image-edit")]
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn stale_cache_and_early_edit() {
+        use super::ImageViewer;
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        use std::{
+            cell::Cell,
+            fs,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        gtk::init().unwrap();
+        let context = gtk::glib::MainContext::default();
+        let wait = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(10), "viewer timeout");
+                context.block_on(gtk::glib::timeout_future(Duration::from_millis(15)));
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("mm-viewer-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("image.png");
+        let other = dir.join("other.png");
+        let make = |p: &PathBuf, w, h| {
+            let pix = Pixbuf::new(Colorspace::Rgb, false, 8, w, h).unwrap();
+            pix.fill(0xff0000ff);
+            pix.savev(p, "png", &[]).unwrap();
+        };
+        let viewer = ImageViewer::new();
+        let size = || {
+            viewer
+                .inner
+                .current_image
+                .borrow()
+                .as_ref()
+                .map(|i| (i.surface.width(), i.surface.height()))
+        };
+        for (p, w, h) in [(&path, 160, 96), (&other, 78, 45), (&path, 41, 29)] {
+            make(p, w, h);
+            viewer.load(p.clone());
+            wait(&|| size() == Some((w, h)));
+        }
+        fs::write(&other, b"invalid PNG").unwrap();
+        assert!(context
+            .block_on(ImageViewer::prepare_open(other.clone()))
+            .is_err());
+        assert_eq!(size(), Some((41, 29)));
+
+        make(&other, 3200, 1800);
+        viewer.load(other.clone());
+        let ready = Rc::new(Cell::new(None));
+        let result = ready.clone();
+        viewer.prepare_edit(other, move |surface, _| {
+            result.set(Some((surface.width(), surface.height())))
+        });
+        wait(&|| ready.get().is_some());
+        assert_eq!(ready.get(), Some((3200, 1800)));
+        viewer.finish_edit();
+        wait(&|| size() == Some((2560, 1440)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn preview(name: &str, width: i32) -> super::CachedImage {
         super::CachedImage {
+            version: crate::library::FileVersion::read(std::path::Path::new("Cargo.toml")).unwrap(),
             path: name.into(),
             surface: super::ImageSurface::create(super::Format::ARgb32, width, 1).expect("surface"),
             original_width: width,

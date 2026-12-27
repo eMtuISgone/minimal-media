@@ -1,5 +1,6 @@
 //! Shared sibling-file staging for image saves and media exports.
 
+use crate::library::FileVersion;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -75,7 +76,12 @@ impl Drop for TempFileGuard {
 }
 
 pub(crate) fn commit(temp: &Path, destination: &Path, overwrite: bool) -> Result<(), String> {
-    commit_if(temp, destination, overwrite, || Ok(()))
+    let expected = if overwrite {
+        FileVersion::destination(destination)?
+    } else {
+        None
+    };
+    commit_if(temp, destination, expected, || Ok(()))
 }
 
 /// Decide cancellation only after the potentially long data sync. Once the
@@ -83,7 +89,7 @@ pub(crate) fn commit(temp: &Path, destination: &Path, overwrite: bool) -> Result
 pub(crate) fn commit_if(
     temp: &Path,
     destination: &Path,
-    overwrite: bool,
+    expected: Option<FileVersion>,
     begin_publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let output = fs::OpenOptions::new()
@@ -96,7 +102,7 @@ pub(crate) fn commit_if(
     output
         .sync_all()
         .map_err(|error| format!("Could not sync temporary output: {error}"))?;
-    let existing = if overwrite {
+    let existing = if expected.is_some() {
         match fs::symlink_metadata(destination) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(
@@ -122,6 +128,13 @@ pub(crate) fn commit_if(
             .map_err(|error| format!("Could not preserve file permissions: {error}"))?;
     }
     drop(output);
+    // Compare as late as possible. A concurrent rename after this check is
+    // still possible on filesystems without conditional replacement.
+    if expected.is_some() && FileVersion::destination(destination)? != expected {
+        return Err(
+            "Destination changed since confirmation. Choose a new name or confirm again.".into(),
+        );
+    }
     if existing.is_some() {
         fs::rename(temp, destination)
     } else {
@@ -220,9 +233,31 @@ mod tests {
         let _temp = TempFileGuard::reserve(&temp).unwrap();
         assert!(commit(&temp, &target, true).is_err());
         fs::write(&temp, b"replacement").unwrap();
-        let result = commit_if(&temp, &target, true, || Err("cancel".into()));
+        let result = commit_if(
+            &temp,
+            &target,
+            FileVersion::destination(&target).unwrap(),
+            || Err("cancel".into()),
+        );
         assert_eq!(result.unwrap_err(), "cancel");
         assert_eq!(fs::read(target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn stale_overwrite_preserves_the_newer_file() {
+        let path = temporary_path(&std::env::temp_dir().join("target")).unwrap();
+        let _guard = TempFileGuard::reserve(&path).unwrap();
+        fs::write(&path, b"approved").unwrap();
+        let approved = FileVersion::destination(&path).unwrap();
+        let tmp = temporary_path(&path).unwrap();
+        let _temp = TempFileGuard::reserve(&tmp).unwrap();
+        fs::write(&tmp, b"new").unwrap();
+        fs::write(&path, b"concurrent save").unwrap();
+        assert!(commit_if(&tmp, &path, approved, || Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent save");
+        fs::remove_file(&path).unwrap();
+        assert!(commit_if(&tmp, &path, approved, || Ok(())).is_err());
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

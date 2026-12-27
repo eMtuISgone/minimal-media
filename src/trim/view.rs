@@ -2,7 +2,9 @@
 //! left/right-click start/end handles, live playback scrubbing, segment
 //! preview, mode selection, and safe export.
 
+use crate::library::FileVersion;
 use std::cell::{Cell, RefCell};
+#[cfg(windows)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -262,6 +264,9 @@ impl TrimPanel {
         self.inner.dialog.active()
     }
 
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.inner.active_handle.get().is_some()
+    }
     pub fn is_exporting(&self) -> bool {
         self.inner.export_job.borrow().is_some()
     }
@@ -415,6 +420,18 @@ impl TrimPanelInner {
                 inner.end_handle_drag(offset_x);
             }
         });
+        let weak = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.cancel_drag();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.waveform_area.connect_unmap(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.cancel_drag();
+            }
+        });
         self.waveform_area.add_controller(drag);
     }
 
@@ -422,9 +439,13 @@ impl TrimPanelInner {
         if !self.open.get() {
             return;
         }
-        if self.selection.borrow().current().is_none() {
-            if let Some(duration_ns) = self.player.duration_ns() {
-                self.selection.borrow_mut().reset(Some(duration_ns));
+        if let Some(duration) = self.player.duration_ns() {
+            let old = self.selection.borrow().current().map(|r| r.duration_ns());
+            if old != Some(duration) {
+                if self.selection.borrow_mut().update_duration(duration) {
+                    self.status_label
+                        .set_text("Duration changed. Check the adjusted ranges before exporting.");
+                }
                 self.refresh_range_labels_and_controls();
             }
         }
@@ -525,6 +546,7 @@ impl TrimPanelInner {
                     parent.close();
                 }
             } else {
+                inner.player.finish_preview();
                 inner.close();
             }
         });
@@ -584,7 +606,7 @@ impl TrimPanelInner {
         *self.capabilities.borrow_mut() = None;
         self.player.clear_preview_queue();
         self.selection.borrow_mut().reset(None);
-        self.active_handle.set(None);
+        self.cancel_drag();
         self.last_scrub_seek.set(None);
         self.progress_bar.set_visible(false);
         self.cancel_export_button.set_visible(false);
@@ -621,13 +643,15 @@ impl TrimPanelInner {
     }
 
     fn preview_selection(self: &Rc<Self>) {
-        self.player.preview_ranges(
-            self.selection
-                .borrow()
-                .ranges
-                .iter()
-                .map(|r| (r.start_ns(), r.end_ns())),
-        );
+        // Playback may synchronously report a corrected duration and update the selection.
+        let ranges: Vec<_> = self
+            .selection
+            .borrow()
+            .ranges
+            .iter()
+            .map(|r| (r.start_ns(), r.end_ns()))
+            .collect();
+        self.player.preview_ranges(ranges.into_iter());
         self.ensure_playhead_timer();
     }
 
@@ -698,6 +722,12 @@ impl TrimPanelInner {
         }
     }
 
+    fn cancel_drag(&self) {
+        if self.active_handle.take().is_some() {
+            self.player.interaction_changed();
+        }
+    }
+
     fn begin_handle_drag(&self, button: u32, start_x: f64) {
         if self.selection.borrow().current().is_none() || self.export_job.borrow().is_some() {
             return;
@@ -705,7 +735,7 @@ impl TrimPanelInner {
         let Some(handle) = handle_for_mouse_button(button) else {
             return;
         };
-        self.active_handle.set(None);
+        self.cancel_drag();
         let mut selection = self.selection.borrow_mut();
         let fraction = x_to_fraction(start_x, f64::from(self.waveform_area.width().max(1)));
         if let Some(i) = selection
@@ -723,6 +753,7 @@ impl TrimPanelInner {
         }
         drop(selection);
         self.active_handle.set(Some(handle));
+        self.player.interaction_changed();
         self.drag_start_x.set(start_x);
         self.player.pause_if_playing();
         if let Some(pos_ns) = self.apply_handle_x(handle, start_x) {
@@ -743,6 +774,7 @@ impl TrimPanelInner {
         let Some(handle) = self.active_handle.take() else {
             return;
         };
+        self.player.interaction_changed();
         if let Some(pos_ns) = self.apply_handle_x(handle, self.drag_start_x.get() + offset_x) {
             self.maybe_scrub_preview(pos_ns, true);
         }
@@ -846,7 +878,14 @@ impl TrimPanelInner {
             return;
         }
 
-        let overwrite = fs::symlink_metadata(&destination).is_ok();
+        let expected = match FileVersion::destination(&destination) {
+            Ok(version) => version,
+            Err(e) => {
+                self.status_label.set_text(&e);
+                return;
+            }
+        };
+        let overwrite = expected.is_some();
         let video = self.source_kind.get() == MediaKind::Video;
         if overwrite || (video && self.player.has_subtitles()) {
             let Some(guard) = self.dialog.begin() else {
@@ -891,17 +930,27 @@ impl TrimPanelInner {
                     drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.start_export(destination, overwrite);
+                            inner.start_export(destination, expected);
                         }
                     }
                 },
             );
         } else {
-            self.start_export(destination, false);
+            self.start_export(destination, None);
         }
     }
 
-    fn start_export(self: &Rc<Self>, destination: PathBuf, allow_overwrite: bool) {
+    fn start_export(self: &Rc<Self>, destination: PathBuf, expected: Option<FileVersion>) {
+        let allow_overwrite = expected.is_some();
+        let Some(version) = self.player.source_version() else {
+            self.status_label
+                .set_text("Cannot verify the source. Reopen the file.");
+            return;
+        };
+        let files = super::pipeline::ExportFiles {
+            source: version,
+            destination: expected,
+        };
         let Some(source) = self.source_path.borrow().clone() else {
             return;
         };
@@ -936,7 +985,8 @@ impl TrimPanelInner {
             self.reopen_source.set(true);
             self.player.stop();
         }
-        let job_result = ExportJob::start_selection(request, ranges, kind == MediaKind::Video);
+        let job_result =
+            ExportJob::start_selection(request, ranges, kind == MediaKind::Video, Some(files));
         match job_result {
             Ok(job) => {
                 *self.export_job.borrow_mut() = Some(job);

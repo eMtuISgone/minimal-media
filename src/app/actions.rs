@@ -190,6 +190,12 @@ impl AppController {
         #[cfg(feature = "playback")]
         {
             let weak = Rc::downgrade(self);
+            self.player.on_interaction(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.schedule_fullscreen_hide();
+                }
+            });
+            let weak = Rc::downgrade(self);
             self.player.on_tracks_toggled(move || {
                 if let Some(controller) = weak.upgrade() {
                     controller.schedule_fullscreen_hide();
@@ -440,6 +446,9 @@ impl AppController {
                     Some('+') | Some('=') => controller.viewer.zoom_in(),
                     Some('-') => controller.viewer.zoom_out(),
                     Some('0') => controller.viewer.fit(),
+                    Some('r' | 'R') if controller.toolbar.rotate.is_visible() => {
+                        controller.viewer.rotate_clockwise()
+                    }
                     _ => return gtk::glib::Propagation::Proceed,
                 },
             }

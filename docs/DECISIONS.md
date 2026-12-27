@@ -527,3 +527,23 @@ checks. Keep library refresh and the extension list unchanged.
 The clean Linux runner could play H.264 but could not open a WebP image.
 Bundle the GdkPixbuf WebP loader with the AppImage and require a real decode
 on both portable runners. Keep the Linux tarball on system loaders.
+
+## 1.5.0 file changes and editing
+
+Check file metadata before reusing pixels and before committing overwrites.
+This avoids hashing full images on every navigation. Metadata can miss a change,
+and another writer can still race the final rename. New destinations retain
+no-replace semantics. Require an explicit crop decision before save or copy.
+Validate the incoming image preview before discarding an edit.
+
+The Linux installer records per-prefix checksums. A legacy executable needs
+manual verification because the short mm command may belong to another tool.
+
+## 1.5.0 playback and exports
+
+Inspect Ogg page headers in the export worker. Decoders may silently skip tracks,
+so reject extra logical streams and chained inputs before remux, transcode or join.
+Leave playback unchanged. Resolve sidecar subtitles on the GIO worker pool and
+ignore stale results. Later user seeks and track choices override deferred
+subtitle restoration independently. Closing trim clears the preview boundary.
+Keep edited ranges in absolute time if the reported duration changes.

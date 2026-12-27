@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    branches: [main, windows, perf/1.3.0, fix/1.4.0]
+    branches: [main, windows, perf/1.3.0]
     paths:
       - '.github/workflows/release.yml'
       - '.github/workflows/ci.yml'
@@ -226,11 +226,13 @@ jobs:
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
             ## What's new in ${{ github.ref_name }}
-            - Large WebP images can open faster in the editor by reusing recently decoded pixels. The editor shares the original until the first edit. See [editor measurements](https://github.com/eMtuISgone/minimal-media/blob/${{ github.ref_name }}/docs/editor-performance.md).
-            - A failed file open preserves the active image edit. Private copies use the edited canvas when changes are present.
-            - Trim exports handle multiple audio tracks and report stream errors more reliably. Cancelled or failed saves protect the existing destination.
-            - Linux desktop launches open each selected file separately. The AppImage now bundles a WebP loader.
-            - Both portable packages are tested for H.264 playback, image decoding, PNG pixel preservation and audio and video export on clean runners.
+            - The viewer checks for changes on disk before reusing images. Opening a broken image keeps the current edit intact. Apply or cancel a pending crop before saving or copying.
+            - Image saves and trim exports recheck existing destinations before replacing them.
+            - Fast Cut, Accurate Cut and joins reject Ogg files with multiple or chained streams to avoid dropping tracks. Single-stream Ogg audio remains supported.
+            - Closing Trim clears the preview stop point. Corrected durations update the timeline. Fullscreen controls stay visible during drags.
+            - Subtitle discovery runs off the UI thread. Later seeks and subtitle choices take priority. The Info panel picks up late codec details.
+            - Press R in the image viewer to rotate clockwise. Use Alt+Left or Alt+Right to switch files during playback.
+            - **Linux installer upgrade** — Back up and move verified pre-1.5.0 files first or use a separate prefix. The installer now checks ownership records before updating or removing files.
 
             **SHA256SUMS.txt** contains checksums for all three packages.
           files: |

@@ -74,6 +74,10 @@ struct PlayerViewInner {
     scrub_target_secs: Cell<Option<f64>>,
     chrome_allowed: Cell<bool>,
     subtitle_request: RefCell<Option<gio::Cancellable>>,
+    pending_open: RefCell<Option<gio::Cancellable>>,
+    on_interaction: RefCell<Option<PlaybackChangeCallback>>,
+    #[cfg(feature = "trim")]
+    source_version: Cell<Option<crate::library::FileVersion>>,
     known_duration: Cell<Option<gst::ClockTime>>,
     seek_scale_duration: Cell<Option<gst::ClockTime>>,
     last_known_position: Cell<Option<gst::ClockTime>>,
@@ -227,6 +231,10 @@ impl PlayerView {
             scrub_target_secs: Cell::new(None),
             chrome_allowed: Cell::new(true),
             subtitle_request: RefCell::new(None),
+            pending_open: RefCell::new(None),
+            on_interaction: RefCell::new(None),
+            #[cfg(feature = "trim")]
+            source_version: Cell::new(None),
             known_duration: Cell::new(None),
             seek_scale_duration: Cell::new(None),
             last_known_position: Cell::new(None),
@@ -299,6 +307,12 @@ impl PlayerView {
             gtk::glib::Propagation::Proceed
         });
         inner.seek_scale.add_controller(scrub_controller);
+        let weak = Rc::downgrade(&inner);
+        inner.seek_scale.connect_unmap(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.end_scrub();
+            }
+        });
 
         let weak = Rc::downgrade(&inner);
         inner
@@ -382,12 +396,36 @@ impl PlayerView {
 
     pub fn set_chrome_visible(&self, visible: bool) {
         self.inner.chrome_allowed.set(visible);
-        self.inner.controls.set_visible(visible && self.is_active());
+        self.inner.controls.set_visible(
+            visible && (self.is_active() || self.inner.pending_open.borrow().is_some()),
+        );
     }
 
     pub fn show_image(&self) {
         self.inner.stack.set_visible_child_name("image");
         self.inner.controls.set_visible(false);
+    }
+
+    pub(crate) fn on_interaction(&self, callback: impl Fn() + 'static) {
+        self.inner.on_interaction.replace(Some(Box::new(callback)));
+    }
+    pub(crate) fn is_scrubbing(&self) -> bool {
+        self.inner.is_scrubbing.get()
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn interaction_changed(&self) {
+        self.inner.interaction_changed();
+    }
+
+    #[cfg(feature = "trim")]
+    pub(crate) fn finish_preview(&self) {
+        self.clear_preview_queue();
+        if let Some(session) = self.inner.session.borrow().as_ref() {
+            if let Err(error) = session.finish_preview(self.inner.desired_playing.get()) {
+                self.inner.status.set_text(&error);
+            }
+        }
     }
 
     pub fn open(&self, item: &MediaItem) {
@@ -450,6 +488,10 @@ impl PlayerView {
             .is_some_and(|session| !session.subtitle_tracks().is_empty())
     }
 
+    #[cfg(feature = "trim")]
+    pub(crate) fn source_version(&self) -> Option<crate::library::FileVersion> {
+        self.inner.source_version.get()
+    }
     pub fn duration_ns(&self) -> Option<u64> {
         self.inner
             .session
@@ -490,6 +532,12 @@ impl PlayerView {
 }
 
 impl PlayerViewInner {
+    fn interaction_changed(&self) {
+        if let Some(callback) = self.on_interaction.borrow().as_ref() {
+            callback();
+        }
+    }
+
     fn notify_playback_change(&self) {
         if let Some(callback) = self.on_playback_change.borrow().as_ref() {
             callback();
@@ -498,6 +546,9 @@ impl PlayerViewInner {
 
     fn open(self: &Rc<Self>, item: &MediaItem) {
         self.stop();
+        #[cfg(feature = "trim")]
+        self.source_version
+            .set(crate::library::FileVersion::read(&item.path).ok());
         self.stack.set_visible_child_name("playback");
         self.controls.set_visible(self.chrome_allowed.get());
         self.play_pause_button.set_label("Pause");
@@ -523,17 +574,44 @@ impl PlayerViewInner {
             MediaKind::Image => "",
         });
 
+        if is_audio {
+            self.start_session(item, None);
+            return;
+        }
+        self.play_pause_button.set_sensitive(false);
+        let item = item.clone();
+        let path = item.path.clone();
+        let cancel = gio::Cancellable::new();
+        self.pending_open.replace(Some(cancel.clone()));
+        let worker = cancel.clone();
+        let weak = Rc::downgrade(self);
+        gtk::glib::MainContext::default().spawn_local(async move {
+            let sidecar = gio::spawn_blocking(move || super::session::scan_sidecar(&path, &worker))
+                .await
+                .ok()
+                .flatten();
+            let Some(inner) = weak.upgrade() else { return };
+            if cancel.is_cancelled() {
+                return;
+            }
+            inner.pending_open.take();
+            inner.start_session(&item, sidecar);
+        });
+    }
+
+    fn start_session(self: &Rc<Self>, item: &MediaItem, sidecar: Option<PathBuf>) {
+        self.play_pause_button.set_sensitive(true);
         let weak = Rc::downgrade(self);
         let timing = weak.clone();
         match PlaybackSession::open(
-            &item.path,
-            item.kind,
+            item,
+            sidecar,
             &self.picture,
             &self.status,
             (ui_volume_to_linear(self.volume.get()), self.muted.get()),
             move || {
                 if let Some(inner) = timing.upgrade() {
-                    if !inner.is_scrubbing.get() && inner.known_duration.get().is_none() {
+                    if !inner.is_scrubbing.get() {
                         inner.sync_progress();
                     }
                 }
@@ -576,6 +654,7 @@ impl PlayerViewInner {
             return;
         }
 
+        self.interaction_changed();
         let was_playing = self.desired_playing.get();
         self.resume_after_scrub.set(was_playing);
         self.scrub_target_secs.set(None);
@@ -609,6 +688,7 @@ impl PlayerViewInner {
             return;
         }
 
+        self.interaction_changed();
         let should_resume = self.resume_after_scrub.replace(false);
         let pending_target = self.scrub_target_secs.take();
 
@@ -713,6 +793,9 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        if let Some(pending) = self.pending_open.take() {
+            pending.cancel();
+        }
         self.cancel_subtitle_request();
         self.tracks_button.set_active(false);
         self.clear_tracks();
@@ -1027,9 +1110,9 @@ impl PlayerViewInner {
             (session.position(), session.duration())
         };
 
-        let first_duration = queried_duration
+        let duration_changed = queried_duration
             .filter(|&d| d > gst::ClockTime::ZERO)
-            .is_some_and(|duration| self.known_duration.replace(Some(duration)).is_none());
+            .is_some_and(|duration| self.known_duration.replace(Some(duration)) != Some(duration));
         if let Some(position) = queried_position {
             self.last_known_position.set(Some(position));
         }
@@ -1037,7 +1120,7 @@ impl PlayerViewInner {
         let effective_duration = self.known_duration.get();
         let effective_position = queried_position.or_else(|| self.last_known_position.get());
         self.apply_progress(effective_position, effective_duration);
-        if first_duration {
+        if duration_changed {
             self.notify_playback_change();
         }
     }

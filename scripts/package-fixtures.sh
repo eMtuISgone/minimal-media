@@ -44,3 +44,10 @@ fi
 if gst-inspect-1.0 av1enc >/dev/null; then
     video av1.mkv av1enc cpu-used=8 ! av1parse ! matroskamux
 fi
+# Separate logical streams, not two channels in one audio stream.
+gst-launch-1.0 -q oggmux name=m ! filesink location=fixtures/two.ogg \
+    audiotestsrc wave=silence num-buffers=90 ! vorbisenc ! queue ! m. \
+    audiotestsrc wave=silence num-buffers=90 ! vorbisenc ! queue ! m.
+gst-launch-1.0 -q oggmux name=m ! filesink location=fixtures/av.ogg \
+    audiotestsrc wave=silence num-buffers=90 ! vorbisenc ! queue ! m. \
+    videotestsrc num-buffers=50 ! video/x-raw,width=160,height=96 ! theoraenc ! queue ! m.

@@ -8,7 +8,7 @@ export PREFIX="$tmp/Test Folder" PATH="$tmp/bin:$PATH"
 id=app.minimalmedia.viewer
 desktop="$PREFIX/share/applications/$id.desktop"
 icon="$PREFIX/share/icons/hicolor/scalable/apps/$id.svg"
-mkdir -p "$tmp"/{bin,scripts,target/release} "$(dirname "$desktop")" "$(dirname "$icon")"
+mkdir -p "$PREFIX/bin" "$tmp"/{bin,scripts,target/release} "$(dirname "$desktop")" "$(dirname "$icon")"
 cp -r data "$tmp/"
 cp scripts/install.sh "$tmp/scripts/"
 cd "$tmp"
@@ -21,6 +21,10 @@ cat > bin/xdg-mime <<'MIME'
 printf '%s\n' "$@" > "$HOME/mime"
 MIME
 chmod +x bin/xdg-mime
+echo foreign > "$PREFIX/bin/mm"
+if bash scripts/install.sh --no-build --no-mime || bash scripts/install.sh --uninstall; then exit 1; fi
+grep -Fx foreign "$PREFIX/bin/mm"
+mv "$PREFIX/bin/mm" unrelated
 echo keep > original
 ln -s "$tmp/original" "$desktop"
 ln -s "$tmp/missing" "$icon"
@@ -40,5 +44,10 @@ diff <(printf '1 %s\n' "$first" "$second" | sort) <(sort opened)
 bash scripts/install.sh --no-build
 grep -Fx image/png mime
 if grep -Fx image/apng mime; then exit 1; fi
+cp "$PREFIX/bin/mm" ours
+cp unrelated "$PREFIX/bin/mm"
+if bash scripts/install.sh --uninstall; then exit 1; fi
+cmp unrelated "$PREFIX/bin/mm"
+cp ours "$PREFIX/bin/mm"
 bash scripts/install.sh --uninstall
 [[ ! -e "$desktop" && ! -e "$icon" && ! -e "$PREFIX/bin/mm" ]]

@@ -72,8 +72,39 @@ DESKTOP_DST="$APP_DIR/$APP_ID.desktop"
 ICON_DST="$ICON_DIR/$APP_ID.svg"
 BIN_DST="$BIN_DIR/$BIN_NAME"
 
+# The short "mm" name can belong to an unrelated tool. Only update or
+# remove unchanged files from this prefix. Never execute a candidate binary.
+manifest="$APP_DIR/.$APP_ID.sha256"
+paths=("$BIN_DST" "$DESKTOP_DST" "$ICON_DST")
+digest() {
+    sha256sum < "$1" | cut -d' ' -f1
+}
+if [[ -L "$manifest" ]]; then
+    echo "Refusing symbolic link: $manifest" >&2
+    exit 1
+fi
+owned=()
+if [[ -f "$manifest" ]]; then
+    mapfile -t owned < "$manifest"
+elif [[ "$ACTION" == uninstall ]]; then
+    echo "No installation record at $manifest. No files removed." >&2
+    exit 1
+fi
+for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    [[ -e "$path" || -L "$path" ]] || continue
+    # Repair legacy desktop/icon links without following their targets.
+    if [[ "$ACTION" == install && "$i" != 0 && -L "$path" && ! -f "$manifest" ]]; then
+        continue
+    fi
+    if [[ -L "$path" || ! -f "$path" || -z "${owned[i]:-}" ]] || [[ $(digest "$path") != "${owned[i]}" ]]; then
+        echo "Unrecognized or modified file: $path. Back it up and move it before continuing." >&2
+        exit 1
+    fi
+done
+
 if [[ "$ACTION" == "uninstall" ]]; then
-    rm -f "$BIN_DST" "$DESKTOP_DST" "$ICON_DST"
+    rm -f -- "${paths[@]}" "$manifest"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
     echo "Removed Minimal Media from $PREFIX"
@@ -84,7 +115,7 @@ cd "$ROOT_DIR"
 
 if [[ "$BUILD" -eq 1 ]]; then
     echo "Building release binary (cargo build --release)..."
-    cargo build --release
+    cargo build --locked --release --bin "$BIN_NAME" --target-dir "$ROOT_DIR/target"
 fi
 
 if [[ ! -f "target/release/$BIN_NAME" ]]; then
@@ -116,6 +147,12 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "data/$APP_ID.desktop" > "$desktop_tmp"
 chmod 644 "$desktop_tmp"
 mv -fT "$desktop_tmp" "$DESKTOP_DST"
+trap - EXIT
+
+record=$(mktemp "$APP_DIR/.$APP_ID.hash.XXXXXX")
+trap 'rm -f "$record"' EXIT
+for path in "${paths[@]}"; do digest "$path"; done > "$record"
+mv -fT "$record" "$manifest"
 trap - EXIT
 
 if command -v update-desktop-database >/dev/null 2>&1; then

@@ -136,6 +136,7 @@ pub(super) struct ImageEditorInner {
     pub(super) draw_tool: Cell<Option<DrawTool>>,
     pub(super) previous_draw_tool: Cell<Option<DrawTool>>,
     pub(super) color: Cell<EditColor>,
+    source_version: Cell<Option<crate::library::FileVersion>>,
     pub(super) source_path: RefCell<Option<PathBuf>>,
     original_surface: RefCell<Option<ImageSurface>>,
     background: RefCell<Option<(viewport::Viewport, ImageSurface)>>,
@@ -420,6 +421,7 @@ impl ImageEditor {
             draw_tool: Cell::new(None),
             previous_draw_tool: Cell::new(None),
             color: Cell::new(EditColor::RED),
+            source_version: Cell::new(None),
             source_path: RefCell::new(None),
             original_surface: RefCell::new(None),
             background: RefCell::new(None),
@@ -517,6 +519,10 @@ impl ImageEditor {
 
     pub(crate) fn open_surface(&self, path: PathBuf, surface: ImageSurface) -> Result<(), String> {
         self.inner.open(path, surface)
+    }
+
+    pub(crate) fn set_source_version(&self, version: crate::library::FileVersion) {
+        self.inner.source_version.set(Some(version));
     }
 
     pub fn close_and_clear(&self) {
@@ -762,6 +768,8 @@ impl ImageEditorInner {
         let rendered = original.clone();
 
         self.background.take();
+        self.source_version
+            .set(crate::library::FileVersion::read(&path).ok());
         *self.source_path.borrow_mut() = Some(path.clone());
         *self.original_surface.borrow_mut() = Some(original);
         *self.rendered_surface.borrow_mut() = Some(rendered);
@@ -794,6 +802,7 @@ impl ImageEditorInner {
 
     pub(super) fn clear_state(&self) {
         self.background.take();
+        self.source_version.set(None);
         *self.source_path.borrow_mut() = None;
         *self.original_surface.borrow_mut() = None;
         *self.rendered_surface.borrow_mut() = None;
@@ -1130,6 +1139,32 @@ impl ImageEditorInner {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private display and GTK main thread"]
+    fn pending_crop_blocks_copy_and_save() {
+        gtk::init().unwrap();
+        let editor = ImageEditor::new();
+        editor
+            .open_surface(
+                PathBuf::from("crop.png"),
+                ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 48).unwrap(),
+            )
+            .unwrap();
+        let inner = &editor.inner;
+        inner.pending_crop.set(Some(CropRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        }));
+        editor.copy_to_clipboard();
+        assert!(inner.status_label.text().contains("Apply Crop"));
+        inner.status_label.set_text("");
+        editor.open_save_dialog();
+        assert!(inner.status_label.text().contains("Apply Crop"));
+        assert!(inner.pending_crop.get().is_some());
+    }
 
     #[test]
     #[ignore = "requires a private display and GTK main thread"]

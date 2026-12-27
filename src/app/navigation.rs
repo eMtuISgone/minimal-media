@@ -114,9 +114,34 @@ impl AppController {
                 Ok(Ok(mut library)) => {
                     library.set_looping(true);
                     if let Some(item) = library.current().cloned() {
+                        let prepared = if item.kind == MediaKind::Image
+                            && controller.is_image_editor_open()
+                        {
+                            let result = ImageViewer::prepare_open(item.path.clone()).await;
+                            if pending.is_cancelled() {
+                                return;
+                            }
+                            match result {
+                                Ok(image) => Some(image),
+                                Err(error) => {
+                                    controller
+                                        .open_failed(&format!("Could not decode image.\n{error}"));
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         // Ask only after validation. Edits may have changed during the scan.
                         controller.confirm_before_media_switch(move |controller| {
                             if !pending.is_cancelled() {
+                                controller.viewer.invalidate_cache(&item.path);
+                                if let Some(image) = prepared {
+                                    if let Err(error) = controller.viewer.stage_open(image) {
+                                        controller.open_failed(&error);
+                                        return;
+                                    }
+                                }
                                 controller.cancel_open();
                                 controller.close_info();
                                 *controller.library.borrow_mut() = Some(library);

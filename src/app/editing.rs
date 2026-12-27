@@ -66,11 +66,13 @@ impl AppController {
             .map(|item| item.path.clone());
         if let Some(path) = image_path {
             let weak = Rc::downgrade(self);
-            self.viewer.prepare_edit(path.clone(), move |surface| {
-                if let Some(controller) = weak.upgrade() {
-                    controller.open_editor_surface(path, surface);
-                }
-            });
+            self.viewer
+                .prepare_edit(path.clone(), move |surface, version| {
+                    if let Some(controller) = weak.upgrade() {
+                        controller.open_editor_surface(path, surface);
+                        controller.image_editor.set_source_version(version);
+                    }
+                });
         }
     }
 
@@ -94,6 +96,7 @@ impl AppController {
 
     #[cfg(feature = "image-edit")]
     pub(super) fn finish_close_image_editor(&self) {
+        self.viewer.finish_edit();
         self.image_stack.set_visible_child_name("view");
         let show = !self.is_fullscreen() || self.chrome_visible.get();
         self.header_bar.set_visible(show);

@@ -110,6 +110,25 @@ impl Selection {
         self.active = 0;
     }
 
+    /// Return true if an existing cut had to be clipped or removed.
+    pub fn update_duration(&mut self, duration: u64) -> bool {
+        if self.ranges.is_empty() || (self.ranges.len() == 1 && self.ranges[0].is_full_duration()) {
+            self.reset(Some(duration));
+            return false;
+        }
+        let clipped = self.ranges.iter().any(|r| r.end_ns > duration);
+        self.ranges.retain_mut(|r| {
+            r.duration_ns = duration;
+            r.end_ns = r.end_ns.min(duration);
+            r.start_ns < r.end_ns
+        });
+        if self.ranges.is_empty() {
+            self.reset(Some(duration));
+        }
+        self.active = self.active.min(self.ranges.len().saturating_sub(1));
+        clipped
+    }
+
     pub fn current(&self) -> Option<TrimRange> {
         self.ranges.get(self.active).copied()
     }
@@ -205,6 +224,21 @@ impl Selection {
 mod selection_tests {
     use super::*;
     const S: u64 = 1_000_000_000;
+    #[test]
+    fn duration_changes_keep_absolute_cuts() {
+        let mut s = Selection::default();
+        s.reset(Some(6 * S));
+        s.update_duration(8 * S);
+        assert_eq!(s.total(), 8 * S);
+        s.set_boundary(true, S);
+        s.set_boundary(false, 5 * S);
+        assert!(!s.update_duration(10 * S));
+        assert_eq!(s.total(), 4 * S);
+        assert!(s.update_duration(3 * S));
+        assert_eq!(s.total(), 2 * S);
+        assert_eq!(s.current().unwrap().start_ns(), S);
+    }
+
     #[test]
     fn selections_clamp_to_neighbors_and_invert_exactly() {
         let mut s = Selection::default();

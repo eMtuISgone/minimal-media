@@ -3,14 +3,14 @@
   <h1>Minimal Media</h1>
   <p>Browse a folder, annotate images and trim audio or video in one lightweight desktop app.</p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/MinimalMedia-v1.4.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/MinimalMedia-v1.5.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
     &nbsp;
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/MinimalMedia-v1.4.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/MinimalMedia-v1.5.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
   </p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.4.0">v1.4.0</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/minimal-media-v1.4.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.4.0/SHA256SUMS.txt">SHA-256</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.5.0">v1.5.0</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/minimal-media-v1.5.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/SHA256SUMS.txt">SHA-256</a> ·
     <a href="https://github.com/eMtuISgone/minimal-media/releases/latest">Latest release</a>
   </p>
 </div>
@@ -28,7 +28,7 @@
 | Package | Getting started |
 | --- | --- |
 | **Windows ZIP** (experimental) | Extract the entire archive and open **Minimal Media.exe**. Keep all subfolders together. The portable build is unsigned. Use a local NTFS folder for exports. |
-| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.4.0-x86_64.AppImage` in the download folder, then open the file. |
+| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.5.0-x86_64.AppImage` in the download folder, then open the file. |
 | **Linux tar.gz** | Extract the archive and run `./target/release/mm`. This smaller package uses system fonts, GTK4 and [GStreamer plugins](#linux-prerequisites). |
 
 The ZIP and AppImage include Fira Sans. Drop a supported media file onto the window to browse its folder.
@@ -55,13 +55,13 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 - The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. With an untouched image, confirm to save a separate `_private` copy without recompressing it. After editing, the tag offers a PNG of the edited canvas. Cancel leaves the folder unchanged.
 - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
 - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still use full resolution. The editor reuses decoded pixels when available and otherwise loads the original in the background. A downsized WebP preview can keep one native buffer of up to 48 MiB for 1.2 seconds to speed up an immediate edit or zoom. After that, editing can require another decode.
-- The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
+- Cached images are checked against file metadata before reuse. If you open another image while editing, Minimal Media decodes its preview before asking you to discard changes. The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
 - Opening the editor shares the original until the first change. At reduced zoom, a display-only background of up to 12 MiB avoids rescaling the entire canvas on every brush movement. Save and copy use the full rendered canvas. Closing a fit-view edit returns to the preview.
 - Cropping, rotation, and redoing an added operation reuse the current rendering to avoid replaying previous edits.
 - The check mark closes the editor. The disk saves a copy or asks before overwriting. Color, size and Tracks open inside the window and stay open when focus moves to another window or a screenshot tool. Press Esc or click outside the panel within the window to dismiss it.
 - Built-in editor with crop, freehand brush, shapes, arrows, text annotations, undo/redo, and safe saving (`original_edited.ext`).
 - Select any tool directly in the top bar. Click the active tool again to pan. Select a pen or shape for stroke width (1–48 px, initially 10 px). Click the size to drag a slider, pick a preset or type a number and press Enter. Scroll over the size for 1 px steps. Changes apply to new annotations.
-- Select **Crop**, drag a rectangle and choose **Apply Crop** or **Cancel**. Both return to panning.
+- Select **Crop**, drag a rectangle and choose **Apply Crop** or **Cancel**. Both return to panning. While the crop is pending, apply or cancel it before saving or copying.
 - Choose **Text** and click the image to place an empty frame, or type immediately for centered text. Click another spot to accept the current text and start the next one. Empty frames are never saved. Drag it to move, drag a corner to resize, or set the size directly (10–160 px). Adjust the color in the toolbar. Click the font name to search and press Enter to choose the first result. Use Shift+Enter for a new line. Enter and Apply accept the current text and keep the tool open. Switching tools or saving also accepts nonempty text. Each accepted change is one undo step. Esc or Cancel discards the draft. Click existing text in Text mode or double-click it in pan mode to edit it.
 - **Freehand** offers a round pen, a highlighter (40% opacity) and a dashed pen. All three create editable strokes and start at 10 px. A circular outline follows the pointer and shows the brush diameter at the current zoom. Shapes keep a separate width.
 - Select **Blur** or **Pixelate** under **Freehand**. Choose a width (1–512 px) and strength (1–100%), then click or drag. Higher strengths soften a wider area or create larger blocks. Each mode remembers its strength during the session. Each stroke stays in place and can be undone. Blur and pixelation can leave sensitive details recognizable.
@@ -92,7 +92,9 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 - **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
 - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
 - **Fast Cut** is available for supported single-range audio exports. Video uses **Accurate Cut** and is always re-encoded.
-- Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites.
+- Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites. If an existing destination changes after confirmation, a final metadata check can stop the save. Reopen a changed original or save under a new name.
+- Trimming and joining Ogg files requires a single logical audio stream. Multiple or chained streams are rejected to prevent silent track loss.
+- Closing the trim panel clears the preview stop point. If playback reports a corrected duration, check any ranges that extended beyond the new end.
 
 </details>
 
@@ -208,6 +210,10 @@ cd minimal-media
 make install
 ```
 
+### Updating a Linux installation
+
+The installer records checksums for the binary, desktop entry and icon. Updates and removal stop if they encounter an unrecognized or modified regular file. For installations made before 1.5.0, verify and move the old files to a backup location first, or choose a separate prefix. Check which program owns `bin/mm` before moving it.
+
 ### Additional Install Options
 
 - **Install without setting default MIME handlers:**
@@ -254,9 +260,9 @@ identify people or places. XMP can contain GPS coordinates. Review these separat
 ## Controls and shortcuts
 
 - **Navigation & Window:**
-  - `Left` / `Right`: Previous / next media item in the folder
+  - Use `Alt+Left` / `Alt+Right` or `Page Up` / `Page Down` to switch files. In the image viewer, `Left` / `Right` also switch files. During playback they seek back or forward 10 seconds.
   - `Mouse 4` / `Mouse 5` (Back / Forward side buttons) navigate to the previous / next file, including in fullscreen.
-  - In fullscreen, controls and the pointer hide after three seconds of inactivity. Move the pointer to show them. Closing Info, Tracks or the image editor restarts the delay.
+  - In fullscreen, controls and the pointer hide after three seconds of inactivity. They remain visible while you drag the playhead or a trim handle. Move the pointer to show them. Closing Info, Tracks or the image editor restarts the delay.
   - `I` or the small circled `i` in the header toggles a media information panel below the button. It stays open when another app or a screenshot tool takes focus. Click elsewhere in the window, press `Esc` or switch files to close it.
   - Drag across rows to select labels and values together. With the panel open, `Ctrl+A` selects all details and `Ctrl+C` copies the selection, or all details if nothing is selected. The copy icon always copies all details as plain text.
   - File details include size, extension and MIME type. Images show dimensions (rendered size for SVG). Audio and video show available playback details such as duration, codecs, bitrate, resolution, frame rate, sample rate and channels.
@@ -267,7 +273,7 @@ identify people or places. XMP can contain GPS coordinates. Review these separat
   - Middle-click the image to center it and fit it to the window in the viewer or editor. Rotation and edits are preserved.
   - `Delete` in the editor removes the selected object. Use `Ctrl+Z` to restore it and `Ctrl+Y` to redo.
   - `Ctrl+V` in the editor pastes an image as a selected object. Text fields keep normal text editing shortcuts.
-  - `R`: Rotate clockwise
+  - `R` rotates clockwise in the image viewer.
   - `Ctrl+C`: Copy current view to clipboard
   - `Ctrl+S`: Save edited image
 - **Audio & Video:**

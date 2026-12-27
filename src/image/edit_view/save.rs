@@ -1,7 +1,7 @@
 //! Safe save dialog, overwrite confirmation, clipboard copy, and dirty-close
 //! confirmation workflows for [`ImageEditorInner`].
 
-use std::fs;
+use crate::library::FileVersion;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -31,12 +31,24 @@ impl ImageEditorInner {
             .ok_or("No rendered image to export.")?;
         let pixels = snapshot_pixels(&surface, format.supports_alpha).await?;
         drop(surface);
-        gio::spawn_blocking(move || encode(pixels, format, &path, false))
+        gio::spawn_blocking(move || encode(pixels, format, &path, None))
             .await
             .map_err(|_| "Private image export failed.")?
     }
 
+    fn waiting_for_crop(&self) -> bool {
+        if self.pending_crop.get().is_some() {
+            self.status_label
+                .set_text("Apply Crop or Cancel before saving or copying.");
+            return true;
+        }
+        false
+    }
+
     pub(super) fn copy_to_clipboard(&self) {
+        if self.waiting_for_crop() {
+            return;
+        }
         self.finish_text(true);
         let result = {
             let mut surface_ref = self.rendered_surface.borrow_mut();
@@ -76,7 +88,7 @@ impl ImageEditorInner {
             return;
         };
         self.finish_text(true);
-        if self.saving.get() || self.waiting_for_insert() {
+        if self.waiting_for_crop() || self.saving.get() || self.waiting_for_insert() {
             return;
         }
         let Some(source) = self.source_path.borrow().clone() else {
@@ -136,7 +148,21 @@ impl ImageEditorInner {
             }
         };
 
-        if fs::symlink_metadata(&destination).is_ok() {
+        let expected = match FileVersion::destination(&destination) {
+            Ok(version) => version,
+            Err(error) => {
+                self.status_label.set_text(&error);
+                return;
+            }
+        };
+        if self.source_path.borrow().as_ref() == Some(&destination)
+            && self.source_version.get() != expected
+        {
+            self.status_label
+                .set_text("The original changed on disk. Save to a new file.");
+            return;
+        }
+        if expected.is_some() {
             let Some(guard) = self.dialog.begin() else {
                 return;
             };
@@ -167,13 +193,13 @@ impl ImageEditorInner {
                     drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.perform_save(destination, format, true, close_window);
+                            inner.perform_save(destination, format, expected, close_window);
                         }
                     }
                 },
             );
         } else {
-            self.perform_save(destination, format, false, close_window);
+            self.perform_save(destination, format, None, close_window);
         }
     }
 
@@ -181,10 +207,10 @@ impl ImageEditorInner {
         self: &Rc<Self>,
         destination: PathBuf,
         format: WritableImageFormat,
-        allow_overwrite: bool,
+        expected: Option<FileVersion>,
         close_window: bool,
     ) {
-        if self.saving.get() || self.waiting_for_insert() {
+        if self.waiting_for_crop() || self.saving.get() || self.waiting_for_insert() {
             return;
         }
         let revision = self
@@ -211,7 +237,7 @@ impl ImageEditorInner {
             inner.root.set_sensitive(true);
             let result = match snapshot {
                 Ok(pixels) => gio::spawn_blocking(move || {
-                    encode(pixels, format, &destination, allow_overwrite)?;
+                    encode(pixels, format, &destination, expected)?;
                     Ok(crate::library::canonical_media_path(&destination).unwrap_or(destination))
                 })
                 .await
@@ -241,6 +267,10 @@ impl ImageEditorInner {
     fn finish_save(&self, revision: u64, save_result: Result<PathBuf, String>) {
         match save_result {
             Ok(destination) => {
+                if self.source_path.borrow().as_ref() == Some(&destination) {
+                    self.source_version
+                        .set(FileVersion::read(&destination).ok());
+                }
                 if let Some(doc) = self.document.borrow_mut().as_mut() {
                     doc.mark_revision_saved(revision);
                 }

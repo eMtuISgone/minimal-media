@@ -83,7 +83,7 @@ Notes:
 - `.github/workflows/ci.yml` runs this verification chain on push and pull
   request (with `cargo fmt --check` informational). Windows CI checks the
   GTK4 video sink, builds mm.exe and runs tests under MSYS2 UCRT64.
-  Pushes to windows and fix/1.4.0 also produce a portable test ZIP using scripts/windows/
+  Pushes to windows and main also produce a portable test ZIP using scripts/windows/
   and verify it on a separate runner. Keep bundled fonts private to the app.
   Keep the Windows ICO (16–256 px) in sync with the desktop SVG in data/icons.
   Embed it in both portable executables.
@@ -412,3 +412,12 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
   `playbin3`), `MINIMAL_MEDIA_FORCE_SW_DECODERS=1`,
   `MINIMAL_MEDIA_KEEP_DEFAULT_FLAGS=1`, `MINIMAL_MEDIA_VIDEO_CAPS=1`
   (log negotiated video memory and formats on caps changes without mapping frames).
+
+## Regression checks for 1.5.0
+
+- Validate file versions on cache reuse and before replacing a confirmed destination.
+  Preserve editor state if an explicitly opened image fails preview decoding.
+  Test pending crops, immediate edit and preview recovery on a private display.
+- Keep the single-stream Ogg guard common to both cut modes and joins. Test
+  multiple audio streams and audio plus video on both portable runners.
+- Keep the installer tests isolated. Never adopt an unrelated mm executable.

@@ -81,6 +81,14 @@ impl AppController {
     }
 
     fn can_hide_chrome(&self) -> bool {
+        #[cfg(feature = "playback")]
+        if self.player.is_scrubbing() {
+            return false;
+        }
+        #[cfg(feature = "trim")]
+        if self.trim_panel.is_dragging() {
+            return false;
+        }
         self.is_fullscreen()
             && self.chrome_visible.get()
             && !self.is_image_editor_open()

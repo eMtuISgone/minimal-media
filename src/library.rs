@@ -920,3 +920,57 @@ mod tests {
         );
     }
 }
+
+/// Cheap snapshot for individual open files, never for an entire directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
+}
+
+impl FileVersion {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let meta =
+            fs::metadata(path).map_err(|e| format!("Cannot check {}: {e}", path.display()))?;
+        Self::from_metadata(&meta)
+    }
+
+    fn from_metadata(meta: &fs::Metadata) -> Result<Self, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().map_err(|e| e.to_string())?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            created: meta.creation_time(),
+        })
+    }
+
+    pub(crate) fn check(self, path: &Path) -> Result<(), String> {
+        if Self::read(path)? != self {
+            return Err(format!(
+                "{} changed on disk. Reopen it or choose another destination.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "trim", feature = "image-edit"))]
+    pub(crate) fn destination(path: &Path) -> Result<Option<Self>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Self::from_metadata(&meta).map(Some),
+            Ok(_) => Err("Choose a regular file or a new name.".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Could not check destination: {e}")),
+        }
+    }
+}

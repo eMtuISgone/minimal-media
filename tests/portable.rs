@@ -34,6 +34,34 @@ fn packaged_codecs() {
     let mut range = TrimRange::new(2_000_000_000).unwrap();
     range.set_start_ns(250_000_000);
     range.set_end_ns(1_250_000_000);
+    for name in ["two.ogg", "av.ogg"] {
+        for mode in [TrimMode::FastCut, TrimMode::AccurateCut] {
+            let source = dir.join(name);
+            let original = std::fs::read(&source).unwrap();
+            let destination = dir.join(format!("protected-{mode:?}-{name}"));
+            let mut request = ExportRequest {
+                source,
+                destination,
+                range,
+                mode,
+                allow_overwrite: false,
+            };
+            let reject = |r: &ExportRequest| {
+                let error = export_audio_sync(r, &cancel, &progress).unwrap_err();
+                assert!(error.contains("multiple Ogg streams"), "{error}");
+            };
+            reject(&request);
+            assert!(!request.destination.exists());
+            request.allow_overwrite = true;
+            std::fs::write(&request.destination, b"keep").unwrap();
+            reject(&request);
+            assert_eq!(std::fs::read(&request.destination).unwrap(), b"keep");
+            request.destination = request.source.clone();
+            reject(&request);
+            assert_eq!(std::fs::read(&request.source).unwrap(), original);
+            println!("{mode:?} {name}: preserved source and destination");
+        }
+    }
     for ext in ["wav", "flac", "mp3", "ogg", "aac"] {
         let request = ExportRequest {
             source: dir.join(format!("input.{ext}")),

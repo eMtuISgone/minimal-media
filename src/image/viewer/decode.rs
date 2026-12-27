@@ -1,5 +1,6 @@
 //! Decode previews and full-size images on the viewer worker.
 
+use crate::library::FileVersion;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -74,7 +75,7 @@ fn fit_preview(image: Pixbuf, bounds: Option<(i32, i32)>) -> Result<Pixbuf, Stri
 pub(super) struct Native {
     pub generation: u64,
     pub expires: std::time::Instant,
-    modified: std::time::SystemTime,
+    version: FileVersion,
     path: std::path::PathBuf,
     image: Pixbuf,
 }
@@ -85,7 +86,7 @@ impl Native {
             && self.path == request.path
             && request.max_size.is_none()
             && self.expires > std::time::Instant::now()
-            && self.path.metadata().and_then(|m| m.modified()).ok() == Some(self.modified)
+            && self.version.check(&self.path).is_ok()
     }
 }
 
@@ -94,6 +95,7 @@ pub(super) fn decode_image(
     cancelled: impl Fn() -> bool,
     native: &mut Option<Native>,
 ) -> Result<Option<RawImage>, String> {
+    let version = FileVersion::read(&request.path)?;
     let svg = request
         .path
         .extension()
@@ -120,11 +122,6 @@ pub(super) fn decode_image(
                     .path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
-            let modified = if candidate {
-                request.path.metadata().and_then(|m| m.modified()).ok()
-            } else {
-                None
-            };
             let (image, w, h) = load_raster(request)?;
             if cancelled() {
                 return Ok(None);
@@ -134,9 +131,9 @@ pub(super) fn decode_image(
                 && (oriented.width(), oriented.height()) == (w, h)
                 && oriented.byte_length() <= 48 * 1024 * 1024;
             let preview = fit_preview(oriented.clone(), request.max_size)?;
-            if let Some(modified) = modified.filter(|_| keep && !cancelled()) {
+            if candidate && keep && !cancelled() {
                 *native = Some(Native {
-                    modified,
+                    version,
                     generation: request.generation,
                     path: request.path.clone(),
                     image: oriented,
@@ -150,7 +147,9 @@ pub(super) fn decode_image(
     }
     let (width, height) = (target.width(), target.height());
     let (pixels, stride) = pixbuf_to_cairo(&target)?;
+    version.check(&request.path)?;
     Ok(Some(RawImage {
+        version,
         path: request.path.clone(),
         width,
         height,
@@ -177,7 +176,7 @@ mod tests {
             is_prefetch: false,
         };
         let mut native = Native {
-            modified: path.metadata().unwrap().modified().unwrap(),
+            version: FileVersion::read(&path).unwrap(),
             path,
             generation: 1,
             expires: std::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -193,10 +192,10 @@ mod tests {
         request.path = std::path::PathBuf::from("Cargo.lock");
         assert!(!native.matches(&request));
         request.path = native.path.clone();
-        let last_modified = native.modified;
-        native.modified = std::time::SystemTime::UNIX_EPOCH;
+        let original = native.version;
+        native.version = FileVersion::read(Path::new("Cargo.lock")).unwrap();
         assert!(!native.matches(&request));
-        native.modified = last_modified;
+        native.version = original;
         native.expires = std::time::Instant::now();
         assert!(!native.matches(&request));
     }
