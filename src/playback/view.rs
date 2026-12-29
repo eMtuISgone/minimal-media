@@ -76,7 +76,6 @@ struct PlayerViewInner {
     subtitle_request: RefCell<Option<gio::Cancellable>>,
     pending_open: RefCell<Option<gio::Cancellable>>,
     on_interaction: RefCell<Option<PlaybackChangeCallback>>,
-    #[cfg(feature = "trim")]
     source_version: Cell<Option<crate::library::FileVersion>>,
     known_duration: Cell<Option<gst::ClockTime>>,
     seek_scale_duration: Cell<Option<gst::ClockTime>>,
@@ -233,7 +232,6 @@ impl PlayerView {
             subtitle_request: RefCell::new(None),
             pending_open: RefCell::new(None),
             on_interaction: RefCell::new(None),
-            #[cfg(feature = "trim")]
             source_version: Cell::new(None),
             known_duration: Cell::new(None),
             seek_scale_duration: Cell::new(None),
@@ -429,7 +427,16 @@ impl PlayerView {
     }
 
     pub fn open(&self, item: &MediaItem) {
-        self.inner.open(item);
+        self.inner.open(item, true, None);
+    }
+
+    pub(crate) fn opening(&self) -> bool {
+        self.inner.pending_open.borrow().is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reopen(&self, item: &MediaItem, playing: bool, position: Option<u64>) {
+        self.inner.open(item, playing, position);
     }
 
     pub fn toggle_play_pause(&self) {
@@ -488,7 +495,6 @@ impl PlayerView {
             .is_some_and(|session| !session.subtitle_tracks().is_empty())
     }
 
-    #[cfg(feature = "trim")]
     pub(crate) fn source_version(&self) -> Option<crate::library::FileVersion> {
         self.inner.source_version.get()
     }
@@ -544,14 +550,14 @@ impl PlayerViewInner {
         }
     }
 
-    fn open(self: &Rc<Self>, item: &MediaItem) {
+    fn open(self: &Rc<Self>, item: &MediaItem, playing: bool, position: Option<u64>) {
         self.stop();
-        #[cfg(feature = "trim")]
         self.source_version
             .set(crate::library::FileVersion::read(&item.path).ok());
         self.stack.set_visible_child_name("playback");
         self.controls.set_visible(self.chrome_allowed.get());
-        self.play_pause_button.set_label("Pause");
+        self.play_pause_button
+            .set_label(if playing { "Pause" } else { "Play" });
         self.play_pause_button.set_sensitive(true);
         self.reset_seek_bar();
 
@@ -575,7 +581,7 @@ impl PlayerViewInner {
         });
 
         if is_audio {
-            self.start_session(item, None);
+            self.start_session(item, None, playing, position);
             return;
         }
         self.play_pause_button.set_sensitive(false);
@@ -595,11 +601,17 @@ impl PlayerViewInner {
                 return;
             }
             inner.pending_open.take();
-            inner.start_session(&item, sidecar);
+            inner.start_session(&item, sidecar, playing, position);
         });
     }
 
-    fn start_session(self: &Rc<Self>, item: &MediaItem, sidecar: Option<PathBuf>) {
+    fn start_session(
+        self: &Rc<Self>,
+        item: &MediaItem,
+        sidecar: Option<PathBuf>,
+        playing: bool,
+        position: Option<u64>,
+    ) {
         self.play_pause_button.set_sensitive(true);
         let weak = Rc::downgrade(self);
         let timing = weak.clone();
@@ -608,7 +620,12 @@ impl PlayerViewInner {
             sidecar,
             &self.picture,
             &self.status,
-            (ui_volume_to_linear(self.volume.get()), self.muted.get()),
+            super::session::PlaybackStart {
+                volume: ui_volume_to_linear(self.volume.get()),
+                muted: self.muted.get(),
+                playing,
+                position_ns: position,
+            },
             move || {
                 if let Some(inner) = timing.upgrade() {
                     if !inner.is_scrubbing.get() {
@@ -627,9 +644,11 @@ impl PlayerViewInner {
                     item.kind == MediaKind::Video && session.supports_track_controls(),
                 );
                 *self.session.borrow_mut() = Some(session);
-                self.desired_playing.set(true);
+                self.desired_playing.set(playing);
                 self.sync_progress();
-                self.start_progress_timer();
+                if playing {
+                    self.start_progress_timer();
+                }
                 self.notify_playback_change();
             }
             Err(error) => {
@@ -793,6 +812,7 @@ impl PlayerViewInner {
     }
 
     fn stop(&self) {
+        self.source_version.set(None);
         if let Some(pending) = self.pending_open.take() {
             pending.cancel();
         }

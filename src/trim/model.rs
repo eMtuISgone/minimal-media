@@ -97,36 +97,50 @@ impl TrimRange {
     }
 }
 
-/// Chronological, non-overlapping kept intervals. Empty only before discovery.
+/// Chronological kept intervals. A shorter duration can hide every range.
 #[derive(Default)]
 pub(super) struct Selection {
     pub ranges: Vec<TrimRange>,
     pub active: usize,
+    pub duration: Option<u64>,
+    // Keep absolute boundaries through transient duration corrections.
+    unclipped: Option<Vec<TrimRange>>,
 }
 
 impl Selection {
     pub fn reset(&mut self, duration: Option<u64>) {
-        self.ranges = duration.and_then(TrimRange::new).into_iter().collect();
+        self.duration = duration.filter(|&d| d > 0);
+        self.ranges = self.duration.and_then(TrimRange::new).into_iter().collect();
+        self.unclipped = None;
         self.active = 0;
     }
 
-    /// Return true if an existing cut had to be clipped or removed.
+    /// Return true if the user should review the adjusted selection.
     pub fn update_duration(&mut self, duration: u64) -> bool {
-        if self.ranges.is_empty() || (self.ranges.len() == 1 && self.ranges[0].is_full_duration()) {
+        if self.duration.is_none()
+            || (self.unclipped.is_none()
+                && self.ranges.len() == 1
+                && self.ranges[0].is_full_duration())
+        {
             self.reset(Some(duration));
             return false;
         }
-        let clipped = self.ranges.iter().any(|r| r.end_ns > duration);
+        self.duration = Some(duration);
+        let restored = self.unclipped.take();
+        let changed = restored.is_some();
+        if let Some(original) = restored {
+            self.ranges = original;
+        }
+        if self.ranges.iter().any(|r| r.end_ns > duration) {
+            self.unclipped = Some(self.ranges.clone());
+        }
         self.ranges.retain_mut(|r| {
             r.duration_ns = duration;
             r.end_ns = r.end_ns.min(duration);
             r.start_ns < r.end_ns
         });
-        if self.ranges.is_empty() {
-            self.reset(Some(duration));
-        }
         self.active = self.active.min(self.ranges.len().saturating_sub(1));
-        clipped
+        changed || self.unclipped.is_some()
     }
 
     pub fn current(&self) -> Option<TrimRange> {
@@ -183,12 +197,14 @@ impl Selection {
                 }
             }
             self.active = self.ranges.partition_point(|r| r.end_ns <= gap.start_ns);
+            self.unclipped = None;
             self.ranges.insert(self.active, gap);
         }
     }
 
     pub fn remove(&mut self) {
         if self.ranges.len() > 1 {
+            self.unclipped = None;
             self.ranges.remove(self.active);
             self.active = self.active.min(self.ranges.len() - 1);
         }
@@ -198,6 +214,7 @@ impl Selection {
         // Preserve exact complements, even a short remainder at a file edge.
         let gaps: Vec<_> = self.gaps().collect();
         if !gaps.is_empty() {
+            self.unclipped = None;
             self.ranges = gaps;
             self.active = 0;
         }
@@ -209,6 +226,7 @@ impl Selection {
         let span = MIN_SELECTION_NS.min(r.selected_duration_ns());
         let left = if i == 0 { 0 } else { self.ranges[i - 1].end_ns };
         let right = self.ranges.get(i + 1).map_or(r.duration_ns, |n| n.start_ns);
+        self.unclipped = None;
         let current = &mut self.ranges[i];
         if start {
             current.start_ns = position.clamp(left, r.end_ns - span);
@@ -237,6 +255,29 @@ mod selection_tests {
         assert!(s.update_duration(3 * S));
         assert_eq!(s.total(), 2 * S);
         assert_eq!(s.current().unwrap().start_ns(), S);
+    }
+
+    #[test]
+    fn duration_corrections_never_select_unrequested_media() {
+        let mut s = Selection::default();
+        s.reset(Some(100 * S));
+        s.set_boundary(true, 90 * S);
+        s.set_boundary(false, 95 * S);
+        assert!(s.update_duration(80 * S));
+        assert!(s.bounds().is_none());
+        assert!(s.update_duration(81 * S));
+        assert!(s.bounds().is_none());
+        s.update_duration(100 * S);
+        assert_eq!(s.total(), 5 * S);
+        s.reset(Some(100 * S));
+        s.set_boundary(false, 75 * S);
+        s.update_duration(70 * S);
+        s.update_duration(100 * S);
+        assert_eq!(s.total(), 75 * S);
+        s.update_duration(70 * S);
+        s.set_boundary(false, 50 * S);
+        s.update_duration(100 * S);
+        assert_eq!(s.total(), 50 * S);
     }
 
     #[test]

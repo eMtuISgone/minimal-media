@@ -28,6 +28,27 @@ pub(crate) fn canonical_media_path(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+// Resolve parent directory aliases only after rejecting a symlink at the leaf.
+#[cfg(any(feature = "image-edit", feature = "trim"))]
+pub(crate) fn checked_destination(path: &Path) -> Result<(PathBuf, Option<FileVersion>), String> {
+    let version = FileVersion::destination(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved = if version.is_some() {
+        canonical_media_path(path)
+    } else {
+        let name = path.file_name().ok_or("Choose a file name.")?;
+        canonical_media_path(parent).map(|dir| dir.join(name))
+    }
+    .map_err(|e| e.to_string())?;
+    if FileVersion::destination(&resolved)? != version {
+        return Err("Destination changed. Choose the file again.".into());
+    }
+    Ok((resolved, version))
+}
+
 /// The media category inferred from a file's extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -255,15 +276,7 @@ impl MediaLibrary {
     }
 
     pub fn can_go_previous(&self) -> bool {
-        let Some(index) = self.current_index else {
-            return false;
-        };
-
-        if self.looping {
-            self.items.len() > 1
-        } else {
-            index > 0
-        }
+        self.peek_previous().is_some()
     }
 
     pub fn can_go_next(&self) -> bool {
@@ -273,6 +286,15 @@ impl MediaLibrary {
     /// Selects and returns the previous item. Returns `None` at the first
     /// item unless looping is enabled.
     pub fn previous_item(&mut self) -> Option<&MediaItem> {
+        self.current_index = Some(self.previous_index()?);
+        self.current()
+    }
+
+    pub(crate) fn peek_previous(&self) -> Option<&MediaItem> {
+        self.items.get(self.previous_index()?)
+    }
+
+    fn previous_index(&self) -> Option<usize> {
         let index = self.current_index?;
         let previous_index = if index > 0 {
             index - 1
@@ -282,8 +304,7 @@ impl MediaLibrary {
             return None;
         };
 
-        self.current_index = Some(previous_index);
-        self.current()
+        Some(previous_index)
     }
 
     fn next_index(&self) -> Option<usize> {
@@ -436,7 +457,7 @@ impl FileVersion {
         Self::from_metadata(&meta)
     }
 
-    fn from_metadata(meta: &fs::Metadata) -> Result<Self, String> {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Result<Self, String> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
@@ -461,7 +482,6 @@ impl FileVersion {
         Ok(())
     }
 
-    #[cfg(any(feature = "trim", feature = "image-edit"))]
     pub(crate) fn destination(path: &Path) -> Result<Option<Self>, String> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => Self::from_metadata(&meta).map(Some),
@@ -812,6 +832,24 @@ mod tests {
         assert!(!library.can_go_next());
         assert!(library.previous_item().is_none());
         assert!(library.next_item().is_none());
+    }
+
+    #[cfg(all(unix, any(feature = "image-edit", feature = "trim")))]
+    #[test]
+    fn destination_resolves_parent_but_rejects_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDirectory::new();
+        let real = dir.add_file("photo.png", b"old");
+        let opened = super::FileVersion::read(&real).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(dir.path(), &alias).unwrap();
+        fs::write(&real, b"replacement").unwrap();
+        let (resolved, version) = super::checked_destination(&alias.join("photo.png")).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&real).unwrap());
+        assert_ne!(version, Some(opened));
+        let leaf = dir.path().join("link.png");
+        symlink(&real, &leaf).unwrap();
+        assert!(super::checked_destination(&leaf).is_err());
     }
 
     #[cfg(unix)]

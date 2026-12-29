@@ -25,6 +25,7 @@ use super::export::{
 };
 use super::model::{
     default_output_path, format_timestamp_tenths, validate_export_extension, Selection, TrimMode,
+    TrimRange,
 };
 use super::video_export::probe_video_export_capabilities;
 use super::waveform::{WaveformData, WaveformJob, DEFAULT_WAVEFORM_BUCKETS};
@@ -79,7 +80,7 @@ struct TrimPanelInner {
     dialog: crate::app::DialogState,
     after_export: RefCell<Option<Box<dyn FnOnce()>>>,
     #[cfg(windows)]
-    reopen_source: Cell<bool>,
+    reopen_source: Cell<Option<(bool, Option<u64>)>>,
     job_poll_source: RefCell<Option<SourceId>>,
     playhead_poll_source: RefCell<Option<SourceId>>,
     active_handle: Cell<Option<DragHandle>>,
@@ -236,7 +237,7 @@ impl TrimPanel {
             dialog: Default::default(),
             after_export: RefCell::new(None),
             #[cfg(windows)]
-            reopen_source: Cell::new(false),
+            reopen_source: Cell::new(None),
             job_poll_source: RefCell::new(None),
             playhead_poll_source: RefCell::new(None),
             active_handle: Cell::new(None),
@@ -440,7 +441,7 @@ impl TrimPanelInner {
             return;
         }
         if let Some(duration) = self.player.duration_ns() {
-            let old = self.selection.borrow().current().map(|r| r.duration_ns());
+            let old = self.selection.borrow().duration;
             if old != Some(duration) {
                 if self.selection.borrow_mut().update_duration(duration) {
                     self.status_label
@@ -598,7 +599,7 @@ impl TrimPanelInner {
     fn close(&self) {
         self.after_export.take();
         #[cfg(windows)]
-        self.reopen_source.set(false);
+        self.reopen_source.set(None);
         self.stop_jobs_and_timers();
         self.open.set(false);
         *self.source_path.borrow_mut() = None;
@@ -636,7 +637,7 @@ impl TrimPanelInner {
 
     fn reset_range(&self) {
         self.player.pause_if_playing();
-        let duration = self.selection.borrow().current().map(|r| r.duration_ns());
+        let duration = self.selection.borrow().duration;
         self.selection.borrow_mut().reset(duration);
         self.refresh_range_labels_and_controls();
         self.waveform_area.queue_draw();
@@ -714,9 +715,14 @@ impl TrimPanelInner {
                     MediaKind::Video => "Waiting for video duration…",
                     MediaKind::Audio | MediaKind::Image => "Waiting for audio duration…",
                 };
-                self.range_label.set_text(waiting_text);
+                let lost = selection.duration.is_some();
+                self.range_label.set_text(if lost {
+                    "Selection outside media. Reset to select the whole file."
+                } else {
+                    waiting_text
+                });
                 self.preview_button.set_sensitive(false);
-                self.reset_button.set_sensitive(false);
+                self.reset_button.set_sensitive(!exporting && lost);
                 self.export_button.set_sensitive(false);
             }
         }
@@ -822,6 +828,8 @@ impl TrimPanelInner {
             return;
         }
 
+        // Timing notifications may change the selection while either dialog is open.
+        let approved = self.selection.borrow().ranges.clone();
         let default_path = default_output_path(&source);
         let default_name = default_path
             .file_name()
@@ -855,7 +863,7 @@ impl TrimPanelInner {
                 };
                 match result {
                     Ok(file) => match file.path() {
-                        Some(destination) => inner.confirm_and_start_export(destination),
+                        Some(destination) => inner.confirm_and_start_export(destination, approved),
                         None => inner
                             .status_label
                             .set_text("Only local destination files are supported."),
@@ -869,7 +877,7 @@ impl TrimPanelInner {
         );
     }
 
-    fn confirm_and_start_export(self: &Rc<Self>, destination: PathBuf) {
+    fn confirm_and_start_export(self: &Rc<Self>, destination: PathBuf, approved: Vec<TrimRange>) {
         let Some(source) = self.source_path.borrow().clone() else {
             return;
         };
@@ -878,7 +886,7 @@ impl TrimPanelInner {
             return;
         }
 
-        let expected = match FileVersion::destination(&destination) {
+        let (destination, expected) = match crate::library::checked_destination(&destination) {
             Ok(version) => version,
             Err(e) => {
                 self.status_label.set_text(&e);
@@ -930,17 +938,27 @@ impl TrimPanelInner {
                     drop(guard);
                     if matches!(choice, Ok(1)) {
                         if let Some(inner) = weak.upgrade() {
-                            inner.start_export(destination, expected);
+                            inner.start_export(destination, expected, approved);
                         }
                     }
                 },
             );
         } else {
-            self.start_export(destination, None);
+            self.start_export(destination, None, approved);
         }
     }
 
-    fn start_export(self: &Rc<Self>, destination: PathBuf, expected: Option<FileVersion>) {
+    fn start_export(
+        self: &Rc<Self>,
+        destination: PathBuf,
+        expected: Option<FileVersion>,
+        approved: Vec<TrimRange>,
+    ) {
+        if self.selection.borrow().ranges != approved {
+            self.status_label
+                .set_text("Duration changed. Review the selection and export again.");
+            return;
+        }
         let allow_overwrite = expected.is_some();
         let Some(version) = self.player.source_version() else {
             self.status_label
@@ -958,7 +976,7 @@ impl TrimPanelInner {
         let Some(range) = selection.bounds() else {
             return;
         };
-        let ranges = selection.ranges.clone();
+        let ranges = approved;
         drop(selection);
         #[cfg(windows)]
         let replacing_source = allow_overwrite
@@ -982,7 +1000,8 @@ impl TrimPanelInner {
         #[cfg(windows)]
         if replacing_source {
             // A paused filesrc may still deny rename on Windows.
-            self.reopen_source.set(true);
+            self.reopen_source
+                .set(Some((self.player.is_playing(), self.player.position_ns())));
             self.player.stop();
         }
         let job_result =
@@ -1013,13 +1032,16 @@ impl TrimPanelInner {
 
     #[cfg(windows)]
     fn restore_player(&self) {
-        if self.reopen_source.replace(false) {
+        if let Some((playing, position)) = self.reopen_source.take() {
             if let Some(path) = self.source_path.borrow().clone() {
-                self.player.open(&crate::library::MediaItem {
-                    path,
-                    kind: self.source_kind.get(),
-                });
-                self.player.pause_if_playing();
+                self.player.reopen(
+                    &crate::library::MediaItem {
+                        path,
+                        kind: self.source_kind.get(),
+                    },
+                    playing,
+                    position,
+                );
             }
         }
     }
@@ -1068,7 +1090,7 @@ impl TrimPanelInner {
             *self.waveform_job.borrow_mut() = None;
             match outcome {
                 Ok(data) => {
-                    if self.selection.borrow().current().is_none()
+                    if self.selection.borrow().duration.is_none()
                         && data.total_samples > 0
                         && data.sample_rate > 0
                     {
@@ -1116,7 +1138,7 @@ impl TrimPanelInner {
             if outcome.is_err() {
                 self.restore_player();
             } else {
-                self.reopen_source.set(false);
+                self.reopen_source.set(None);
             }
             let after_export = self.after_export.take();
             match outcome {

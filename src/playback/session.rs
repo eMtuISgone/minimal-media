@@ -37,6 +37,13 @@ pub struct MediaTrack {
     pub active: bool,
 }
 
+pub(super) struct PlaybackStart {
+    pub volume: f64,
+    pub muted: bool,
+    pub playing: bool,
+    pub position_ns: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingSubtitleRestore {
     select_track: bool,
@@ -79,7 +86,7 @@ impl PlaybackSession {
         sidecar_subtitle: Option<PathBuf>,
         picture: &gtk::Picture,
         status: &gtk::Label,
-        (initial_volume, initial_muted): (f64, bool),
+        start: PlaybackStart,
         on_timing_changed: impl Fn() + 'static,
         on_stopped: impl Fn(PlaybackStopReason) + 'static,
     ) -> Result<Self, String> {
@@ -107,8 +114,8 @@ impl PlaybackSession {
         let uri = gtk::gio::File::for_path(path).uri();
         let mut builder = gst::ElementFactory::make(playbin_name.as_str())
             .property("uri", uri.as_str())
-            .property("volume", initial_volume.clamp(0.0, 1.0))
-            .property("mute", initial_muted);
+            .property("volume", start.volume.clamp(0.0, 1.0))
+            .property("mute", start.muted);
 
         if let Some(sub_uri) = sidecar_uri.as_deref() {
             builder = builder.property("suburi", sub_uri);
@@ -161,7 +168,14 @@ impl PlaybackSession {
         let finished_for_bus = Rc::clone(&finished);
         let segment_active = Rc::new(Cell::new(false));
         let segment_active_for_bus = Rc::clone(&segment_active);
-        let pending_subtitle_restore = Rc::new(Cell::new(None::<PendingSubtitleRestore>));
+        // Reopening a file and loading subtitles both complete on AsyncDone.
+        // Reuse the same cancellation rules for later seeks and track changes.
+        let pending_subtitle_restore = Rc::new(Cell::new(start.position_ns.map(|ns| {
+            PendingSubtitleRestore {
+                select_track: false,
+                position: Some(gst::ClockTime::from_nseconds(ns)),
+            }
+        })));
         let pending_subtitle_for_bus = Rc::clone(&pending_subtitle_restore);
         let pending_segment_seek = Rc::new(Cell::new(None::<PendingSegmentSeek>));
         let pending_segment_for_bus = Rc::clone(&pending_segment_seek);
@@ -229,7 +243,7 @@ impl PlaybackSession {
                                     ) {
                                         warn!(
                                             %error,
-                                            "Could not restore playback position after loading subtitle"
+                                            "Could not restore playback position"
                                         );
                                     }
                                 }
@@ -288,7 +302,12 @@ impl PlaybackSession {
             "Starting GStreamer playback"
         );
 
-        if let Err(error) = pipeline.set_state(gst::State::Playing) {
+        let state = if start.playing {
+            gst::State::Playing
+        } else {
+            gst::State::Paused
+        };
+        if let Err(error) = pipeline.set_state(state) {
             // Never drop a pipeline that may be PAUSED/PLAYING: tear it down
             // explicitly so decoders and sinks are released.
             if let Err(state_error) = pipeline.set_state(gst::State::Null) {
