@@ -102,6 +102,24 @@ fn packaged_codecs() {
         );
         println!("{ext}: decoded, trimmed and decoded again");
     }
+    // ID3 demux can expose a pad before parsebin has sent its MP3 caps.
+    let mut mp3_range = TrimRange::new(1_000_000_000).unwrap();
+    mp3_range.set_start_ns(100_000_000);
+    mp3_range.set_end_ns(800_000_000);
+    let mp3 = ExportRequest {
+        source: dir.join("cut.mp3"),
+        destination: dir.join("recut.mp3"),
+        range: mp3_range,
+        mode: TrimMode::FastCut,
+        allow_overwrite: false,
+    };
+    let recut = export_audio_sync(&mp3, &cancel, &progress).unwrap();
+    assert!(
+        extract_waveform_sync(&recut, 32, None, &cancel)
+            .unwrap()
+            .total_samples
+            > 0
+    );
     for name in ["h264.mp4", "vp9.mkv", "hevc.mkv", "av1.mkv"] {
         let source = dir.join(name);
         if !source.is_file() && matches!(name, "hevc.mkv" | "av1.mkv") {

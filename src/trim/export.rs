@@ -871,11 +871,18 @@ fn run_export_pipeline(
         }
 
         let blocked_flag = Arc::clone(&pad_blocked_for_cb);
-        let probe_id =
-            src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, _info| {
-                blocked_flag.store(true, Ordering::Release);
-                gst::PadProbeReturn::Ok
-            });
+        let probe_id = src_pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_pad, info| {
+            // Wait for a data buffer, not stream-start. Sticky caps and
+            // the initial segment must be available before we seek.
+            if info
+                .event()
+                .is_some_and(|event| event.type_() != gst::EventType::Eos)
+            {
+                return gst::PadProbeReturn::Pass;
+            }
+            blocked_flag.store(true, Ordering::Release);
+            gst::PadProbeReturn::Ok
+        });
 
         if let (Some(probe_id), Ok(mut slot)) = (probe_id, pending_for_cb.lock()) {
             *slot = Some(PendingStreamPad {
@@ -955,8 +962,12 @@ fn run_export_pipeline(
                             "Export pipeline element has no compatible sink pad.".to_string()
                         })?;
 
+                    if request.mode == TrimMode::FastCut && !request.range.is_full_duration() {
+                        prepare_vorbis_cut(&pad, request.range)?;
+                    }
+                    // Drop preroll upstream, before the muxer can receive data without a segment.
                     install_trim_range_probe(
-                        &sink_pad,
+                        &pad,
                         request.range,
                         !request.range.is_full_duration(),
                         !ranges.is_empty(),
@@ -975,9 +986,6 @@ fn run_export_pipeline(
                         apply_tags_to_tail(&tail_elements, &collected_tags);
                     }
 
-                    if request.mode == TrimMode::FastCut && !request.range.is_full_duration() {
-                        prepare_vorbis_cut(&pad, request.range)?;
-                    }
                     pad.remove_probe(probe_id);
 
                     if !request.range.is_full_duration() {
