@@ -69,16 +69,23 @@ impl AppController {
             self.viewer
                 .prepare_edit(path.clone(), move |surface, version| {
                     if let Some(controller) = weak.upgrade() {
-                        controller.open_editor_surface(path, surface);
-                        controller.image_editor.set_source_version(version);
+                        controller.open_editor_surface(path, surface, version);
                     }
                 });
         }
     }
 
     #[cfg(feature = "image-edit")]
-    pub(super) fn open_editor_surface(&self, path: PathBuf, surface: gtk::cairo::ImageSurface) {
-        match self.image_editor.open_surface(path.clone(), surface) {
+    pub(super) fn open_editor_surface(
+        &self,
+        path: PathBuf,
+        surface: gtk::cairo::ImageSurface,
+        version: crate::library::FileVersion,
+    ) {
+        match self
+            .image_editor
+            .open_verified(path.clone(), surface, version)
+        {
             Ok(()) => {
                 self.image_editor
                     .set_fullscreen_active(self.is_fullscreen());

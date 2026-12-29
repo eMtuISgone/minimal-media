@@ -438,6 +438,12 @@ impl AppController {
                 }
             }
 
+            #[cfg(feature = "playback")]
+            if (controller.player.opening() || controller.pending_playback.borrow().is_some())
+                && matches!(key, gdk::Key::Left | gdk::Key::Right)
+            {
+                return gtk::glib::Propagation::Stop;
+            }
             match key {
                 gdk::Key::Left | gdk::Key::Page_Up => controller.navigate_previous(),
                 gdk::Key::Right | gdk::Key::Page_Down => controller.navigate_next(),
@@ -446,7 +452,7 @@ impl AppController {
                     Some('+') | Some('=') => controller.viewer.zoom_in(),
                     Some('-') => controller.viewer.zoom_out(),
                     Some('0') => controller.viewer.fit(),
-                    Some('r' | 'R') if controller.toolbar.rotate.is_visible() => {
+                    Some('r' | 'R') if controller.toolbar.rotate.get_visible() => {
                         controller.viewer.rotate_clockwise()
                     }
                     _ => return gtk::glib::Propagation::Proceed,

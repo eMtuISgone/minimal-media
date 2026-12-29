@@ -3,10 +3,10 @@ mod container;
 mod tiff;
 
 use crate::atomic_output::{commit, temporary_path, TempFileGuard};
+use crate::library::FileVersion;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 pub(crate) fn supported(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
@@ -20,13 +20,13 @@ pub(crate) struct Review {
     pub destination: PathBuf,
     pub removed: Vec<&'static str>,
     input: File,
-    stamp: (u64, SystemTime),
+    stamp: FileVersion,
+    length: u64,
     block: container::Block,
 }
 
-fn stamp(file: &File) -> io::Result<(u64, SystemTime)> {
-    let meta = file.metadata()?;
-    Ok((meta.len(), meta.modified()?))
+fn stamp(file: &File) -> io::Result<FileVersion> {
+    FileVersion::from_metadata(&file.metadata()?).map_err(io::Error::other)
 }
 
 pub(crate) fn destination(path: &Path) -> Result<PathBuf, String> {
@@ -49,12 +49,16 @@ pub(crate) fn destination(path: &Path) -> Result<PathBuf, String> {
     Err("No available copy name in this folder.".into())
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<Option<Review>, String> {
+pub(crate) fn inspect(path: &Path, expected: FileVersion) -> Result<Option<Review>, String> {
     if !supported(path) {
         return Err("Only JPEG, PNG and WebP are supported.".into());
     }
     let mut input = File::open(path).map_err(|e| e.to_string())?;
-    let stamp = stamp(&input).map_err(|e| e.to_string())?;
+    let meta = input.metadata().map_err(|e| e.to_string())?;
+    let stamp = FileVersion::from_metadata(&meta)?;
+    if stamp != expected {
+        return Err("The original changed on disk. Reopen it before cleaning EXIF.".into());
+    }
     let Some(mut block) =
         container::locate(&mut BufReader::new(&mut input)).map_err(|e| e.to_string())?
     else {
@@ -67,6 +71,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Review>, String> {
     Ok(Some(Review {
         input,
         stamp,
+        length: meta.len(),
         block,
         removed,
         destination: destination(path)?,
@@ -105,7 +110,7 @@ impl Review {
         self.input
             .seek(SeekFrom::Start(output.stream_position()?))?;
         io::copy(&mut self.input, &mut output)?;
-        if output.stream_position()? != self.stamp.0 || stamp(&self.input)? != self.stamp {
+        if output.stream_position()? != self.length || stamp(&self.input)? != self.stamp {
             return Err(changed());
         }
         output.rewind()?;

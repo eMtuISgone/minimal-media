@@ -223,6 +223,15 @@ impl ImageViewer {
         self.inner.overlay.clone()
     }
 
+    pub(crate) fn source_version(&self, path: &Path) -> Option<FileVersion> {
+        self.inner
+            .current_image
+            .borrow()
+            .as_ref()
+            .filter(|i| i.path == path)
+            .map(|i| i.version)
+    }
+
     /// Original oriented dimensions, even when displaying a reduced preview.
     pub(crate) fn dimensions(&self, path: &Path) -> Option<(i32, i32)> {
         let current = self.inner.current_image.borrow();
@@ -427,7 +436,10 @@ impl ImageViewer {
     }
 
     /// Validate an explicit open before asking to discard an editor session.
-    pub(crate) async fn prepare_open(path: PathBuf) -> Result<CachedImage, String> {
+    pub(crate) async fn prepare_open(
+        path: PathBuf,
+        cancel: gtk::gio::Cancellable,
+    ) -> Result<CachedImage, String> {
         let raw = gtk::gio::spawn_blocking(move || {
             decode_image(
                 &DecodeRequest {
@@ -436,7 +448,7 @@ impl ImageViewer {
                     generation: 0,
                     is_prefetch: true,
                 },
-                || false,
+                || cancel.is_cancelled(),
                 &mut None,
             )
         })
@@ -1235,7 +1247,10 @@ mod tests {
         }
         fs::write(&other, b"invalid PNG").unwrap();
         assert!(context
-            .block_on(ImageViewer::prepare_open(other.clone()))
+            .block_on(ImageViewer::prepare_open(
+                other.clone(),
+                gtk::gio::Cancellable::new()
+            ))
             .is_err());
         assert_eq!(size(), Some((41, 29)));
 

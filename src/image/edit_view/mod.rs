@@ -514,15 +514,28 @@ impl ImageEditor {
     }
 
     pub fn open(&self, path: PathBuf) -> Result<(), String> {
-        self.inner.open(path.clone(), load_original_surface(&path)?)
+        let version = crate::library::FileVersion::read(&path)?;
+        let image = load_original_surface(&path)?;
+        version.check(&path)?;
+        self.inner.open(path, image, Some(version))
     }
 
-    pub(crate) fn open_surface(&self, path: PathBuf, surface: ImageSurface) -> Result<(), String> {
-        self.inner.open(path, surface)
+    #[cfg(test)]
+    fn open_surface(&self, path: PathBuf, surface: ImageSurface) -> Result<(), String> {
+        self.inner.open(path, surface, None)
     }
 
-    pub(crate) fn set_source_version(&self, version: crate::library::FileVersion) {
-        self.inner.source_version.set(Some(version));
+    pub(crate) fn open_verified(
+        &self,
+        path: PathBuf,
+        surface: ImageSurface,
+        version: crate::library::FileVersion,
+    ) -> Result<(), String> {
+        self.inner.open(path, surface, Some(version))
+    }
+
+    pub(crate) fn source_version(&self) -> Option<crate::library::FileVersion> {
+        self.inner.source_version.get()
     }
 
     pub fn close_and_clear(&self) {
@@ -760,7 +773,12 @@ impl ImageEditorInner {
         self.draw_tool.set(selected);
     }
 
-    fn open(&self, path: PathBuf, original: ImageSurface) -> Result<(), String> {
+    fn open(
+        &self,
+        path: PathBuf,
+        original: ImageSurface,
+        version: Option<crate::library::FileVersion>,
+    ) -> Result<(), String> {
         let width = original.width();
         let height = original.height();
         let doc = EditDocument::new(width, height);
@@ -768,8 +786,7 @@ impl ImageEditorInner {
         let rendered = original.clone();
 
         self.background.take();
-        self.source_version
-            .set(crate::library::FileVersion::read(&path).ok());
+        self.source_version.set(version);
         *self.source_path.borrow_mut() = Some(path.clone());
         *self.original_surface.borrow_mut() = Some(original);
         *self.rendered_surface.borrow_mut() = Some(rendered);

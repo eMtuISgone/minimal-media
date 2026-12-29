@@ -38,7 +38,7 @@ use tracing::{info, warn};
 #[cfg(feature = "image-edit")]
 use crate::image::ImageEditor;
 use crate::image::ImageViewer;
-use crate::library::{MediaItem, MediaKind, MediaLibrary};
+use crate::library::{FileVersion, MediaItem, MediaKind, MediaLibrary};
 
 #[cfg(feature = "playback")]
 use crate::playback::PlayerView;
@@ -292,6 +292,8 @@ struct AppController {
     image_editor: ImageEditor,
     library: RefCell<Option<MediaLibrary>>,
     pending_open: RefCell<Option<gio::Cancellable>>,
+    preparing_preview: Cell<bool>,
+    queued_open: RefCell<Option<PathBuf>>,
     last_step: Cell<Option<Instant>>,
     pending_playback: RefCell<Option<SourceId>>,
     previous_button: Button,
@@ -431,6 +433,8 @@ impl AppController {
             image_editor,
             library: RefCell::new(None),
             pending_open: RefCell::new(None),
+            preparing_preview: Cell::new(false),
+            queued_open: RefCell::new(None),
             last_step: Cell::new(None),
             pending_playback: RefCell::new(None),
             previous_button,
@@ -515,7 +519,22 @@ impl AppController {
             return;
         };
 
+        let version = match item.kind {
+            MediaKind::Image => self.viewer.source_version(&item.path),
+            #[cfg(feature = "playback")]
+            _ => self.player.source_version(),
+            #[cfg(not(feature = "playback"))]
+            _ => None,
+        };
         let path = item.path;
+        let Some(expected) = FileVersion::destination(&path)
+            .ok()
+            .flatten()
+            .filter(|current| version.is_none_or(|shown| shown == *current))
+        else {
+            self.trash_changed_notice();
+            return;
+        };
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -543,14 +562,25 @@ impl AppController {
                 drop(guard);
                 if matches!(choice, Ok(1)) {
                     if let Some(controller) = weak.upgrade() {
-                        controller.trash_media_file(path);
+                        controller.trash_media_file(path, expected);
                     }
                 }
             },
         );
     }
 
-    fn trash_media_file(&self, path: PathBuf) {
+    fn trash_changed_notice(&self) {
+        gtk::AlertDialog::builder()
+            .message("Could not verify the file")
+            .detail(
+                "The file changed or is no longer available. Reopen it before moving it to trash.",
+            )
+            .modal(true)
+            .build()
+            .show(Some(&self.window));
+    }
+
+    fn trash_media_file(&self, path: PathBuf, expected: FileVersion) {
         // A second open request may have arrived while the prompt was visible.
         let current = self
             .library
@@ -568,6 +598,11 @@ impl AppController {
         if self.trim_panel.is_exporting() {
             return;
         }
+        let changed = FileVersion::destination(&item.path).ok().flatten() != Some(expected);
+        if changed {
+            self.trash_changed_notice();
+            return;
+        }
         #[cfg(all(windows, feature = "playback"))]
         let resume = self.player.is_active().then(|| {
             let state = (self.player.is_playing(), self.player.position_ns());
@@ -578,13 +613,7 @@ impl AppController {
         if let Err(error) = gio::File::for_path(&item.path).trash(None::<&gio::Cancellable>) {
             #[cfg(all(windows, feature = "playback"))]
             if let Some((playing, position)) = resume {
-                self.player.open(&item);
-                if !playing {
-                    self.player.pause_if_playing();
-                }
-                if let Some(position) = position {
-                    self.player.seek_to_ns(position);
-                }
+                self.player.reopen(&item, playing, position);
             }
             warn!(path = %path.display(), %error, "Could not move file to trash");
             let alert = gtk::AlertDialog::builder()
@@ -826,7 +855,11 @@ mod fullscreen_tests {
         let path = library.current().unwrap().path.clone();
         controller.library.replace(Some(library));
         let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 3, 4).unwrap();
-        controller.open_editor_surface(path.clone(), surface);
+        controller.open_editor_surface(
+            path.clone(),
+            surface,
+            crate::library::FileVersion::read(&path).unwrap(),
+        );
         controller.open_file(&gio::File::for_uri("https://example.invalid/photo.png"));
         assert!(controller.is_image_editor_open());
         assert_eq!(
@@ -840,7 +873,30 @@ mod fullscreen_tests {
                 .path,
             path
         );
+        // A corrupt neighbor reached via a side button must not advance the library.
+        let folder = std::env::temp_dir().join(format!("mm-neighbor-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let good = folder.join("A.png");
+        std::fs::copy(&path, &good).unwrap();
+        std::fs::write(folder.join("B.png"), b"broken").unwrap();
+        let library = MediaLibrary::from_file(&good).unwrap();
+        let current = library.current().unwrap().clone();
+        controller.library.replace(Some(library));
+        controller.image_editor.open(current.path.clone()).unwrap();
+        controller.navigate_next();
+        let context = gtk::glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.pending_open.borrow().is_some() && Instant::now() < deadline {
+            context.block_on(gtk::glib::timeout_future(Duration::from_millis(10)));
+        }
+        assert!(controller.pending_open.borrow().is_none());
+        assert!(controller.is_image_editor_open());
+        assert_eq!(
+            controller.library.borrow().as_ref().unwrap().current(),
+            Some(&current)
+        );
         controller.window.destroy();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[cfg(all(feature = "image-edit", feature = "playback"))]

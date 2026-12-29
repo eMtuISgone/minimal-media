@@ -31,7 +31,7 @@ impl ImageEditorInner {
             .ok_or("No rendered image to export.")?;
         let pixels = snapshot_pixels(&surface, format.supports_alpha).await?;
         drop(surface);
-        gio::spawn_blocking(move || encode(pixels, format, &path, None))
+        gio::spawn_blocking(move || encode(pixels, format, &path, None).map(|_| ()))
             .await
             .map_err(|_| "Private image export failed.")?
     }
@@ -148,7 +148,7 @@ impl ImageEditorInner {
             }
         };
 
-        let expected = match FileVersion::destination(&destination) {
+        let (destination, expected) = match crate::library::checked_destination(&destination) {
             Ok(version) => version,
             Err(error) => {
                 self.status_label.set_text(&error);
@@ -156,7 +156,7 @@ impl ImageEditorInner {
             }
         };
         if self.source_path.borrow().as_ref() == Some(&destination)
-            && self.source_version.get() != expected
+            && (self.source_version.get().is_none() || self.source_version.get() != expected)
         {
             self.status_label
                 .set_text("The original changed on disk. Save to a new file.");
@@ -237,8 +237,8 @@ impl ImageEditorInner {
             inner.root.set_sensitive(true);
             let result = match snapshot {
                 Ok(pixels) => gio::spawn_blocking(move || {
-                    encode(pixels, format, &destination, expected)?;
-                    Ok(crate::library::canonical_media_path(&destination).unwrap_or(destination))
+                    let written = encode(pixels, format, &destination, expected)?;
+                    Ok((destination, written))
                 })
                 .await
                 .unwrap_or_else(|_| Err("Image save worker failed.".into())),
@@ -264,12 +264,15 @@ impl ImageEditorInner {
         });
     }
 
-    fn finish_save(&self, revision: u64, save_result: Result<PathBuf, String>) {
+    fn finish_save(
+        &self,
+        revision: u64,
+        save_result: Result<(PathBuf, Option<FileVersion>), String>,
+    ) {
         match save_result {
-            Ok(destination) => {
+            Ok((destination, written)) => {
                 if self.source_path.borrow().as_ref() == Some(&destination) {
-                    self.source_version
-                        .set(FileVersion::read(&destination).ok());
+                    self.source_version.set(written);
                 }
                 if let Some(doc) = self.document.borrow_mut().as_mut() {
                     doc.mark_revision_saved(revision);

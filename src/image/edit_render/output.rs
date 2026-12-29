@@ -133,7 +133,7 @@ pub fn save_surface_atomic(
     let format = resolve_writable_format(destination)?;
     let mut output = PackedPixels::new(surface.width(), surface.height(), format.supports_alpha)?;
     output.read_strip(surface, surface.height() as usize)?;
-    encode(output, format, destination, expected)
+    encode(output, format, destination, expected).map(|_| ())
 }
 
 /// Only plain pixels and format metadata cross the worker boundary.
@@ -142,7 +142,7 @@ pub(in crate::image) fn encode(
     format: WritableImageFormat,
     destination: &Path,
     expected: Option<FileVersion>,
-) -> Result<(), String> {
+) -> Result<Option<FileVersion>, String> {
     if expected.is_none() && fs::symlink_metadata(destination).is_ok() {
         return Err("Destination file already exists; overwrite was not confirmed.".to_string());
     }
@@ -180,6 +180,9 @@ pub(in crate::image) fn encode(
         .savev(&temp_path, &format.format_name, options)
         .map_err(|error| format!("Could not save image as {}: {error}", format.format_name))?;
 
+    // Keep a handle to the file we wrote. A later GTK callback must never
+    // adopt a different writer's replacement as the editor's source.
+    let written = fs::File::open(&temp_path).map_err(|e| e.to_string())?;
     crate::atomic_output::commit_if(&temp_path, destination, expected, || Ok(()))?;
     temp_guard.disarm();
     info!(
@@ -189,7 +192,10 @@ pub(in crate::image) fn encode(
         height,
         "Saved edited image"
     );
-    Ok(())
+    Ok(written
+        .metadata()
+        .ok()
+        .and_then(|meta| FileVersion::from_metadata(&meta).ok()))
 }
 
 #[cfg(test)]

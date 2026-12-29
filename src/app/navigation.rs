@@ -44,6 +44,7 @@ impl AppController {
     pub(super) fn cancel_open(&self) {
         self.cancel_pending_playback();
         self.last_step.set(None);
+        self.queued_open.take();
         if let Some(pending) = self.pending_open.take() {
             pending.cancel();
         }
@@ -51,6 +52,7 @@ impl AppController {
 
     fn open_failed(&self, message: &str) {
         self.pending_open.take();
+        self.queued_open.take();
         if self.library.borrow().is_some() {
             gtk::AlertDialog::builder()
                 .message(message)
@@ -91,6 +93,12 @@ impl AppController {
         if let Some(pending) = self.pending_open.take() {
             pending.cancel();
         }
+        // A single raster decode can briefly need the entire original.
+        // Keep only the latest path while a cancelled decode winds down.
+        if self.preparing_preview.get() {
+            self.queued_open.replace(Some(path));
+            return;
+        }
         if self.library.borrow().is_none() {
             self.viewer.show_message("Opening media…");
         }
@@ -117,7 +125,19 @@ impl AppController {
                         let prepared = if item.kind == MediaKind::Image
                             && controller.is_image_editor_open()
                         {
-                            let result = ImageViewer::prepare_open(item.path.clone()).await;
+                            controller.preparing_preview.set(true);
+                            drop(controller);
+                            let result =
+                                ImageViewer::prepare_open(item.path.clone(), pending.clone()).await;
+                            let Some(controller) = weak.upgrade() else {
+                                return;
+                            };
+                            controller.preparing_preview.set(false);
+                            let queued = controller.queued_open.take();
+                            if let Some(path) = queued {
+                                controller.open_path(path);
+                                return;
+                            }
                             if pending.is_cancelled() {
                                 return;
                             }
@@ -131,6 +151,9 @@ impl AppController {
                             }
                         } else {
                             None
+                        };
+                        let Some(controller) = weak.upgrade() else {
+                            return;
                         };
                         // Ask only after validation. Edits may have changed during the scan.
                         controller.confirm_before_media_switch(move |controller| {
@@ -215,6 +238,7 @@ impl AppController {
     }
 
     fn show_navigation_target(self: &Rc<Self>, item: MediaItem) {
+        self.queued_open.take();
         if let Some(pending) = self.pending_open.take() {
             pending.cancel();
         }
@@ -250,13 +274,39 @@ impl AppController {
         self.update_navigation_buttons();
     }
 
+    // Side buttons still work while the editor hides the navigation toolbar.
+    // Validate the target before moving the selection or discarding edits.
+    fn open_editor_neighbor(self: &Rc<Self>, next: bool) -> bool {
+        if !self.is_image_editor_open() {
+            return false;
+        }
+        let target = self
+            .library
+            .borrow()
+            .as_ref()
+            .and_then(|lib| {
+                if next {
+                    lib.peek_next()
+                } else {
+                    lib.peek_previous()
+                }
+            })
+            .filter(|item| item.kind == MediaKind::Image)
+            .map(|item| item.path.clone());
+        if let Some(path) = target {
+            self.open_path(path);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn navigate_previous(self: &Rc<Self>) {
         let can_previous = self
             .library
             .borrow()
             .as_ref()
             .is_some_and(MediaLibrary::can_go_previous);
-        if !can_previous {
+        if !can_previous || self.open_editor_neighbor(false) {
             return;
         }
         self.confirm_before_media_switch(|controller| controller.navigate_previous_now());
@@ -280,7 +330,7 @@ impl AppController {
             .borrow()
             .as_ref()
             .is_some_and(MediaLibrary::can_go_next);
-        if !can_next {
+        if !can_next || self.open_editor_neighbor(true) {
             return;
         }
         self.confirm_before_media_switch(|controller| controller.navigate_next_now());

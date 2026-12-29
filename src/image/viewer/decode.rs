@@ -95,6 +95,9 @@ pub(super) fn decode_image(
     cancelled: impl Fn() -> bool,
     native: &mut Option<Native>,
 ) -> Result<Option<RawImage>, String> {
+    if cancelled() {
+        return Ok(None);
+    }
     let version = FileVersion::read(&request.path)?;
     let svg = request
         .path

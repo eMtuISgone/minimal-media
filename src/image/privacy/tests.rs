@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Cursor;
+use std::time::SystemTime;
 
 // Little-endian IFD with orientation, author and a nested EXIF directory
 // containing a camera serial number and ISO. Include unreferenced old text.
@@ -114,16 +115,22 @@ fn review_and_save_never_overwrite_and_reject_changes() {
     ));
     fs::create_dir(&folder).unwrap();
     let source = folder.join("photo.JPG");
+    fs::write(&source, b"previous image").unwrap();
+    let old = FileVersion::read(&source).unwrap();
     fs::write(&source, jpeg()).unwrap();
-    let plan = inspect(&source).unwrap().unwrap();
+    assert!(inspect(&source, old).is_err());
+    let version = FileVersion::read(&source).unwrap();
+    let plan = inspect(&source, version).unwrap().unwrap();
     let first = plan.destination.clone();
     assert!(!first.exists());
     fs::write(&first, b"another file").unwrap();
     assert!(plan.save().is_err());
     assert_eq!(fs::read(&first).unwrap(), b"another file");
-    let second = inspect(&source).unwrap().unwrap().save().unwrap();
+    let second = inspect(&source, version).unwrap().unwrap().save().unwrap();
     assert_ne!(second, first);
-    assert!(inspect(&second).unwrap().is_none());
+    assert!(inspect(&second, FileVersion::read(&second).unwrap())
+        .unwrap()
+        .is_none());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -133,7 +140,7 @@ fn review_and_save_never_overwrite_and_reject_changes() {
         );
     }
     assert_eq!(fs::read(&source).unwrap(), jpeg());
-    let plan = inspect(&source).unwrap().unwrap();
+    let plan = inspect(&source, version).unwrap().unwrap();
     fs::write(&source, b"changed").unwrap();
     assert!(plan.save().is_err());
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);

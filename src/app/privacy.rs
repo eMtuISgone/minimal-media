@@ -92,7 +92,11 @@ impl AppController {
 
     async fn clean_copy(&self, source: PathBuf) -> Result<(), String> {
         let path = source.clone();
-        let review = gio::spawn_blocking(move || privacy::inspect(&path))
+        let version = self
+            .image_editor
+            .source_version()
+            .ok_or("Cannot verify the source. Reopen the image.")?;
+        let review = gio::spawn_blocking(move || privacy::inspect(&path, version))
             .await
             .map_err(|_| "EXIF inspection failed.")?;
         if self.privacy_source().as_ref() != Some(&source) {
