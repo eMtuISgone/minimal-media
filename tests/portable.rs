@@ -59,9 +59,31 @@ fn packaged_codecs() {
             request.destination = request.source.clone();
             reject(&request);
             assert_eq!(std::fs::read(&request.source).unwrap(), original);
+            let renamed = dir.join(format!("{mode:?}-{name}.mp3"));
+            std::fs::write(&renamed, &original).unwrap();
+            request.source = renamed.clone();
+            request.destination = renamed.clone();
+            let error = export_audio_sync(&request, &cancel, &progress).unwrap_err();
+            assert!(error.contains("Cannot verify .mp3"), "{error}");
+            assert_eq!(std::fs::read(renamed).unwrap(), original);
             println!("{mode:?} {name}: preserved source and destination");
         }
     }
+    let mut short = range;
+    short.set_end_ns(350_000_000);
+    let vorbis = ExportRequest {
+        source: dir.join("input.ogg"),
+        destination: dir.join("short.ogg"),
+        range: short,
+        mode: TrimMode::FastCut,
+        allow_overwrite: false,
+    };
+    let cut = export_audio_sync(&vorbis, &cancel, &progress).unwrap();
+    let samples = extract_waveform_sync(&cut, 32, None, &cancel)
+        .unwrap()
+        .total_samples;
+    // 100 ms at 4 kHz, allowing one 1024-sample Vorbis block at 48 kHz.
+    assert!((310..=490).contains(&samples), "Vorbis Fast Cut: {samples}");
     for ext in ["wav", "flac", "mp3", "ogg", "aac"] {
         let request = ExportRequest {
             source: dir.join(format!("input.{ext}")),

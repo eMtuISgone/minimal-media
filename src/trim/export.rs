@@ -332,7 +332,9 @@ impl MediaSamples {
                 }
                 let sample = |buffer: &gst::BufferRef| {
                     buffer.size() > 0
-                        && !buffer.flags().contains(gst::BufferFlags::GAP)
+                        && !buffer
+                            .flags()
+                            .intersects(gst::BufferFlags::GAP | gst::BufferFlags::DECODE_ONLY)
                         && (!buffer.flags().contains(gst::BufferFlags::HEADER)
                             || (buffer.pts().is_some()
                                 && buffer.duration().is_some_and(|d| d > gst::ClockTime::ZERO)))
@@ -526,6 +528,8 @@ pub(super) fn export_audio_ranges(
     pipeline::write_export(request, cancel, progress_bits, files, |temp_path| {
         if entry.extensions.contains(&"ogg") {
             check_ogg_streams(&request.source, cancel)?;
+        } else {
+            verify_audio_input(&request.source, entry.extensions[0])?;
         }
         run_export_pipeline(
             request,
@@ -537,6 +541,57 @@ pub(super) fn export_audio_ranges(
             progress_bits,
         )
     })
+}
+
+// Check before decoding. After uridecodebin, an incorrectly named container
+// can look like ordinary PCM and the first audio pad can hide other tracks.
+fn verify_audio_input(path: &Path, extension: &str) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    // Skip leading ID3v2 metadata without reading large cover art into RAM.
+    let mut header = [0; 10];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let offset = if header.starts_with(b"ID3") {
+        if header[6..].iter().any(|b| b & 0x80 != 0) {
+            return Err("Invalid ID3 header.".into());
+        }
+        let size = header[6..]
+            .iter()
+            .fold(0u64, |n, &b| (n << 7) | u64::from(b));
+        let footer = header[3] == 4 && header[5] & 0x10 != 0;
+        10 + size + if footer { 10 } else { 0 }
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(65536);
+    file.take(65536)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let (_, caps) = gst::SliceTypeFind::type_find(&bytes);
+    let matches = caps
+        .as_ref()
+        .and_then(|c| c.structure(0))
+        .is_some_and(|s| match extension {
+            "wav" => matches!(s.name().as_str(), "audio/x-wav" | "audio/x-rf64"),
+            "flac" => s.name() == "audio/x-flac",
+            "mp3" => is_mp3(s),
+            "aac" => s.name() == "audio/mpeg" && matches!(s.get::<i32>("mpegversion"), Ok(2 | 4)),
+            _ => false,
+        });
+    if !matches {
+        return Err(format!(
+            "Cannot verify .{extension} audio. Check the file format and extension."
+        ));
+    }
+    Ok(())
+}
+
+fn is_mp3(s: &gst::StructureRef) -> bool {
+    s.name() == "audio/mpeg"
+        && s.get::<i32>("mpegversion") == Ok(1)
+        && s.get::<i32>("layer") == Ok(3)
 }
 
 // Decoders can omit unknown streams. Check physical Ogg pages before either
@@ -583,6 +638,111 @@ fn check_ogg_streams(path: &Path, cancel: &dyn ExportControl) -> Result<(), Stri
     if !ended {
         return Err(invalid.into());
     }
+    Ok(())
+}
+
+// A flushing seek can skip in-band Vorbis headers. Without the setup
+// packet oggmux miscounts long blocks. Vorbis also needs one preceding
+// packet to decode the first kept block. Hold only that compressed packet.
+fn prepare_vorbis_cut(pad: &gst::Pad, range: TrimRange) -> Result<(), String> {
+    let Some(caps) = pad.current_caps() else {
+        return Ok(());
+    };
+    let Some(s) = caps.structure(0).filter(|s| s.name() == "audio/x-vorbis") else {
+        return Ok(());
+    };
+    let unsupported = "Cannot verify Vorbis packets. Use Accurate Cut.";
+    let headers = s
+        .get::<gst::Array>("streamheader")
+        .map_err(|_| unsupported)?;
+    let headers = headers
+        .iter()
+        .map(|v| v.get::<gst::Buffer>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unsupported)?;
+    if headers.len() != 3 {
+        return Err(unsupported.into());
+    }
+    let start = gst::ClockTime::from_nseconds(range.start_ns());
+    let end = gst::ClockTime::from_nseconds(range.end_ns());
+    let ready = AtomicBool::new(false);
+    let primed = AtomicBool::new(false);
+    let previous = Mutex::new(None::<gst::Buffer>);
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_FLUSH,
+        move |pad, info| {
+            use gst::PadProbeReturn as Probe;
+            if let Some(event) = info.event() {
+                ready.store(
+                    event.type_() == gst::EventType::FlushStop,
+                    Ordering::Release,
+                );
+                return Probe::Ok;
+            }
+            if !ready.load(Ordering::Acquire) {
+                return Probe::Ok;
+            }
+            let Some(buf) = info.buffer_mut() else {
+                return Probe::Ok;
+            };
+            if buf.flags().contains(gst::BufferFlags::HEADER) {
+                return Probe::Drop;
+            }
+            let Some(pts) = buf.pts() else {
+                return Probe::Drop;
+            };
+            // Snap both edges to the nearest packet boundary.
+            let middle = buf.duration().map_or(pts, |d| pts.saturating_add(d / 2));
+            if middle >= end {
+                return Probe::Drop;
+            }
+            if primed.load(Ordering::Relaxed) {
+                return Probe::Ok;
+            }
+            let Ok(mut last) = previous.lock() else {
+                return Probe::Drop;
+            };
+            if middle < start || buf.duration() == Some(gst::ClockTime::ZERO) {
+                *last = Some(buf.clone());
+                return Probe::Drop;
+            }
+            let Some(sink) = pad.peer() else {
+                return Probe::Drop;
+            };
+            let mut send = || -> Result<(), gst::FlowError> {
+                for header in &headers {
+                    let mut h = header.clone();
+                    h.make_mut().set_flags(gst::BufferFlags::HEADER);
+                    sink.chain(h)?;
+                }
+                if let Some(mut prior) = last.take() {
+                    let b = prior.make_mut();
+                    b.set_pts(start);
+                    b.set_duration(None);
+                    b.set_flags(gst::BufferFlags::DECODE_ONLY);
+                    sink.chain(prior)?;
+                }
+                Ok(())
+            };
+            if send().is_err() {
+                if let Some(parent) = pad.parent_element() {
+                    gst::element_error!(
+                        parent,
+                        gst::StreamError::Failed,
+                        ("Could not prime Vorbis cut.")
+                    );
+                }
+                return Probe::Drop;
+            }
+            // oggmux drops a packet whose timestamp precedes the segment.
+            if pts < start {
+                buf.make_mut().set_pts(start);
+            }
+            primed.store(true, Ordering::Relaxed);
+            Probe::Ok
+        },
+    )
+    .ok_or(unsupported)?;
     Ok(())
 }
 
@@ -776,6 +936,18 @@ fn run_export_pipeline(
                     if pipeline::reached_eos(&bus, &mut collected_tags, gst::ClockTime::ZERO)? {
                         break;
                     }
+                    // ID3 muxers accept arbitrary data. Require parsed Layer III frames.
+                    if request.mode == TrimMode::FastCut
+                        && request
+                            .source
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+                        && !pad
+                            .current_caps()
+                            .is_some_and(|caps| caps.structure(0).is_some_and(is_mp3))
+                    {
+                        return Err("Fast Cut requires MP3 frames.".into());
+                    }
                     let sink_pad = tail_entry
                         .static_pad("sink")
                         .or_else(|| tail_entry.compatible_pad(&pad, None))
@@ -803,6 +975,9 @@ fn run_export_pipeline(
                         apply_tags_to_tail(&tail_elements, &collected_tags);
                     }
 
+                    if request.mode == TrimMode::FastCut && !request.range.is_full_duration() {
+                        prepare_vorbis_cut(&pad, request.range)?;
+                    }
                     pad.remove_probe(probe_id);
 
                     if !request.range.is_full_duration() {
