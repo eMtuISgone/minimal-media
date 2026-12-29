@@ -79,8 +79,8 @@ paths=("$BIN_DST" "$DESKTOP_DST" "$ICON_DST")
 digest() {
     sha256sum < "$1" | cut -d' ' -f1
 }
-if [[ -L "$manifest" ]]; then
-    echo "Refusing symbolic link: $manifest" >&2
+if [[ -L "$manifest" || ( -e "$manifest" && ! -f "$manifest" ) ]]; then
+    echo "Refusing invalid installation record: $manifest" >&2
     exit 1
 fi
 owned=()
@@ -90,18 +90,19 @@ elif [[ "$ACTION" == uninstall ]]; then
     echo "No installation record at $manifest. No files removed." >&2
     exit 1
 fi
-for i in "${!paths[@]}"; do
-    path=${paths[i]}
-    [[ -e "$path" || -L "$path" ]] || continue
+check_target() {
+    local i=$1 path=${paths[$1]}
+    [[ -e "$path" || -L "$path" ]] || return 0
     # Repair legacy desktop/icon links without following their targets.
     if [[ "$ACTION" == install && "$i" != 0 && -L "$path" && ! -f "$manifest" ]]; then
-        continue
+        return 0
     fi
     if [[ -L "$path" || ! -f "$path" || -z "${owned[i]:-}" ]] || [[ $(digest "$path") != "${owned[i]}" ]]; then
         echo "Unrecognized or modified file: $path. Back it up and move it before continuing." >&2
         exit 1
     fi
-done
+}
+for i in "${!paths[@]}"; do check_target "$i"; done
 
 if [[ "$ACTION" == "uninstall" ]]; then
     rm -f -- "${paths[@]}" "$manifest"
@@ -124,10 +125,34 @@ if [[ ! -f "target/release/$BIN_NAME" ]]; then
 fi
 
 echo "Installing to $PREFIX..."
-install -DTm755 "target/release/$BIN_NAME" "$BIN_DST"
-install -DTm644 "data/icons/$APP_ID.svg" "$ICON_DST"
-
-mkdir -p "$APP_DIR"
+# Stage all files before changing any target. The build may have taken
+# minutes, so never rely on the earlier ownership check when publishing.
+mkdir -p "$BIN_DIR" "$ICON_DIR" "$APP_DIR"
+staged=()
+backups=()
+published=()
+cleanup() {
+    local i target
+    for i in "${published[@]}"; do
+        target=${paths[i]}
+        # Do not roll back over another program's later replacement.
+        if [[ ! -L "$target" && "$target" -ef "${staged[i]}" ]]; then
+            if [[ -n "${backups[i]:-}" ]]; then
+                mv -fT -- "${backups[i]}" "$target"
+            else
+                rm -f -- "$target"
+            fi
+        fi
+    done
+    rm -f -- "${staged[@]}" "${backups[@]}" "${record:-}"
+}
+trap cleanup EXIT
+for path in "${paths[@]}"; do
+    staged+=("$(mktemp "${path%/*}/.$APP_ID.XXXXXX")")
+done
+install -Tm755 "target/release/$BIN_NAME" "${staged[0]}"
+install -Tm644 "data/icons/$APP_ID.svg" "${staged[2]}"
+desktop_tmp=${staged[1]}
 # Escape the quoted Exec argument first, then desktop-entry string escapes.
 # Never interpolate a path into a sed expression.
 exec_path=${BIN_DST//\\/\\\\}
@@ -136,8 +161,6 @@ exec_path=${exec_path//\$/\\\$}
 exec_path=${exec_path//\`/\\\`}
 exec_path=${exec_path//%/%%}
 exec_path=${exec_path//\\/\\\\}
-desktop_tmp=$(mktemp "$APP_DIR/.$APP_ID.XXXXXX")
-trap 'rm -f "$desktop_tmp"' EXIT
 while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == 'Exec=mm %f' ]]; then
         printf 'Exec="%s" %%f\n' "$exec_path"
@@ -146,13 +169,29 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     fi
 done < "data/$APP_ID.desktop" > "$desktop_tmp"
 chmod 644 "$desktop_tmp"
-mv -fT "$desktop_tmp" "$DESKTOP_DST"
-trap - EXIT
-
 record=$(mktemp "$APP_DIR/.$APP_ID.hash.XXXXXX")
-trap 'rm -f "$record"' EXIT
-for path in "${paths[@]}"; do digest "$path"; done > "$record"
-mv -fT "$record" "$manifest"
+for path in "${staged[@]}"; do digest "$path"; done > "$record"
+for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    if [[ -e "$path" || -L "$path" ]]; then
+        check_target "$i"
+        ln -PT -- "$path" "${staged[i]}.old"
+        backups[i]="${staged[i]}.old"
+        # Keep the staged inode as a rollback marker.
+        ln -T -- "${staged[i]}" "${staged[i]}.new"
+        if ! mv -fT -- "${staged[i]}.new" "$path"; then
+            rm -f -- "${staged[i]}.new"
+            exit 1
+        fi
+    else
+        # Atomic no-replace, even if another installer creates mm now.
+        ln -T -- "${staged[i]}" "$path"
+    fi
+    published+=("$i")
+done
+mv -fT -- "$record" "$manifest"
+published=()
+cleanup
 trap - EXIT
 
 if command -v update-desktop-database >/dev/null 2>&1; then

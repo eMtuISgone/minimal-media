@@ -25,6 +25,19 @@ echo foreign > "$PREFIX/bin/mm"
 if bash scripts/install.sh --no-build --no-mime || bash scripts/install.sh --uninstall; then exit 1; fi
 grep -Fx foreign "$PREFIX/bin/mm"
 mv "$PREFIX/bin/mm" unrelated
+cat > bin/cargo <<'BUILD'
+#!/bin/sh
+echo foreign > "${CONFLICT:-$PREFIX/bin/mm}"
+BUILD
+chmod +x bin/cargo
+if bash scripts/install.sh --no-mime; then exit 1; fi
+cmp unrelated "$PREFIX/bin/mm"
+mv "$PREFIX/bin/mm" during-build
+# A late conflict must also roll back an already published binary.
+if CONFLICT="$icon" bash scripts/install.sh --no-mime; then exit 1; fi
+[[ ! -e "$PREFIX/bin/mm" && ! -e "$desktop" ]]
+cmp unrelated "$icon"
+mv "$icon" unrelated-icon
 echo keep > original
 ln -s "$tmp/original" "$desktop"
 ln -s "$tmp/missing" "$icon"
