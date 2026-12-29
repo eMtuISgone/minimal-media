@@ -226,12 +226,13 @@ jobs:
             - **Linux x86_64 (lightweight)** — The tar.gz uses system GTK4, GStreamer plugins and fonts. See the README for dependencies.
 
             ## What's new in ${{ github.ref_name }}
-            - The viewer checks for changes on disk before reusing images. Opening a broken image keeps the current edit intact. Apply or cancel a pending crop before saving or copying.
-            - Image saves and trim exports recheck existing destinations before replacing them.
-            - Fast Cut, Accurate Cut and joins reject Ogg files with multiple or chained streams to avoid dropping tracks. Single-stream Ogg audio remains supported.
-            - Closing Trim clears the preview stop point. Corrected durations update the timeline. Fullscreen controls stay visible during drags.
-            - Subtitle discovery runs off the UI thread. Later seeks and subtitle choices take priority. The Info panel picks up late codec details.
-            - Press R in the image viewer to rotate clockwise. Use Alt+Left or Alt+Right to switch files during playback.
+            - Audio export checks the source format before cutting or joining. Misnamed files can no longer send Vorbis data to the MP3 tag writer.
+            - Ogg Vorbis Fast Cut keeps decoder headers and the packet needed to start playback. Cuts follow packet boundaries. Use Accurate Cut for precise timing.
+            - Trim keeps your selected times through duration corrections. If no ranges remain, review the timeline and choose Reset to select the whole file.
+            - EXIF cleanup and Move to Trash check the source version. Saving through a linked folder now checks the original for changes.
+            - Side-button navigation protects edits when the next image is broken. Repeated opens keep only the latest pending preview. R works with fullscreen controls hidden.
+            - Arrow keys no longer switch files during video startup. Windows playback recovery retains pause and position requests while opening.
+            - The Linux installer rechecks target files after building and rolls back partial updates on installation errors.
             - **Linux installer upgrade** — Back up and move verified pre-1.5.0 files first or use a separate prefix. The installer now checks ownership records before updating or removing files.
 
             **SHA256SUMS.txt** contains checksums for all three packages.

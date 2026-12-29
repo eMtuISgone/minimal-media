@@ -547,3 +547,27 @@ Leave playback unchanged. Resolve sidecar subtitles on the GIO worker pool and
 ignore stale results. Later user seeks and track choices override deferred
 subtitle restoration independently. Closing trim clears the preview boundary.
 Keep edited ranges in absolute time if the reported duration changes.
+
+## 1.5.1 media safety and timing
+
+Verify the audio format in the export worker before decoding or remuxing.
+Use GStreamer typefinding on a bounded prefix after ID3v2 and keep the
+physical page check for Ogg. Vorbis Fast Cut supplies the setup headers
+and one overlap packet after seeking. Use nearest packet boundaries and
+never switch to a lossy encoder without an explicit mode change.
+
+Preserve the absolute trim ranges through temporary duration reductions.
+Keep an empty selection until the duration recovers or the user resets.
+Compare the ranges again after the file and overwrite dialogs.
+
+Resolve destination aliases after rejecting leaf symlinks. Keep the written
+image handle through publication and check the open EXIF input against the
+editor version. Recheck the trash target on confirmation. Metadata and
+path-based filesystem calls still have the limitations recorded in 1.5.0.
+Validate side-button image opens before discarding edits. Coalesce requests
+during preview validation and cancel obsolete pixel conversion.
+
+Carry Windows recovery state through subtitle discovery and restore the
+position after preroll. Keep navigation shortcuts distinct from pending seeks.
+Stage installer files beside their targets and check ownership after building.
+Use no-replace links for new files and roll back only our own staged inodes.

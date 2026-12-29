@@ -421,3 +421,13 @@ Dependencies: Edition 2021, `rust-version = "1.92"`, `gtk4 = "=0.11.5"`
 - Keep the single-stream Ogg guard common to both cut modes and joins. Test
   multiple audio streams and audio plus video on both portable runners.
 - Keep the installer tests isolated. Never adopt an unrelated mm executable.
+
+## Regression checks for 1.5.1
+
+- Exercise misnamed Ogg input and count decoded samples after a short Vorbis
+  Fast Cut on both portable runners. Keep audio typefinding out of navigation.
+- Cover transient duration changes, completely clipped selections and a
+  changed selection while an export dialog is open.
+- Compare the editor version with the open EXIF input. Keep the final symlink
+  guard when resolving destination aliases. Check corrupt neighbors before
+  discarding edits. Test installer conflicts during the build in a private prefix.

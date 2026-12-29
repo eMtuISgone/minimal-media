@@ -3,14 +3,14 @@
   <h1>Minimal Media</h1>
   <p>Browse a folder, annotate images and trim audio or video in one lightweight desktop app.</p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/MinimalMedia-v1.5.0-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.1/MinimalMedia-v1.5.1-Windows-x64.zip"><img src="data/icons/download-windows.svg" alt="Download Windows x64 portable ZIP" width="220" height="60"></a>
     &nbsp;
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/MinimalMedia-v1.5.0-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.1/MinimalMedia-v1.5.1-x86_64.AppImage"><img src="data/icons/download-linux.svg" alt="Download Linux x86-64 AppImage" width="220" height="60"></a>
   </p>
   <p>
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.5.0">v1.5.0</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/minimal-media-v1.5.0-linux-x86_64.tar.gz">Linux tar.gz</a> ·
-    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.0/SHA256SUMS.txt">SHA-256</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/tag/v1.5.1">v1.5.1</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.1/minimal-media-v1.5.1-linux-x86_64.tar.gz">Linux tar.gz</a> ·
+    <a href="https://github.com/eMtuISgone/minimal-media/releases/download/v1.5.1/SHA256SUMS.txt">SHA-256</a> ·
     <a href="https://github.com/eMtuISgone/minimal-media/releases/latest">Latest release</a>
   </p>
 </div>
@@ -28,7 +28,7 @@
 | Package | Getting started |
 | --- | --- |
 | **Windows ZIP** (experimental) | Extract the entire archive and open **Minimal Media.exe**. Keep all subfolders together. The portable build is unsigned. Use a local NTFS folder for exports. |
-| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.5.0-x86_64.AppImage` in the download folder, then open the file. |
+| **Linux AppImage** | Run `chmod +x MinimalMedia-v1.5.1-x86_64.AppImage` in the download folder, then open the file. |
 | **Linux tar.gz** | Extract the archive and run `./target/release/mm`. This smaller package uses system fonts, GTK4 and [GStreamer plugins](#linux-prerequisites). |
 
 The ZIP and AppImage include Fira Sans. Drop a supported media file onto the window to browse its folder.
@@ -52,7 +52,7 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 <details>
 <summary><strong>Edit images and remove private EXIF data</strong></summary>
 
-- The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. With an untouched image, confirm to save a separate `_private` copy without recompressing it. After editing, the tag offers a PNG of the edited canvas. Cancel leaves the folder unchanged.
+- The **EXIF** tag in the right-hand toolbar reviews private EXIF fields in JPEG, PNG and WebP. If the original has changed on disk, reopen it before cleaning EXIF. With an untouched image, confirm to save a separate `_private` copy without recompressing it. After editing, the tag offers a PNG of the edited canvas. Cancel leaves the folder unchanged.
 - Background decoding with EXIF orientation support, smooth cursor-centered zoom (up to `16x`), pan, rotation, and `Ctrl+C` clipboard copy.
 - JPEG previews from 12 megapixels up request a smaller decode to reduce peak memory. Zooming in and editing still use full resolution. The editor reuses decoded pixels when available and otherwise loads the original in the background. A downsized WebP preview can keep one native buffer of up to 48 MiB for 1.2 seconds to speed up an immediate edit or zoom. After that, editing can require another decode.
 - Cached images are checked against file metadata before reuse. If you open another image while editing, Minimal Media decodes its preview before asking you to discard changes. The preview cache keeps up to three images within a 32 MiB pixel budget. The displayed image and decoder buffers are separate. Starting audio or video releases the image cache, so returning to a photo can require reloading it.
@@ -91,10 +91,11 @@ Open a file to browse its folder in natural order. Minimal Media scans the folde
 - Left-click or drag to set the active start, right-click or drag for the end. Shorten the initial full range, then use **+** to add a kept range in an available gap. Click inside another kept range on the timeline to select it. **−** removes the active range. **Reset** restores the whole file.
 - **Invert Selection** (two stacked intervals) swaps the kept regions and gaps. To remove a mistake, mark just the mistake and invert. The total shows the combined duration. Preview skips the gaps and export joins the kept regions in chronological order into one file.
 - Multiple regions use **Accurate Cut**. The exporter decodes from the first start to the last end, including gaps, and encodes only the kept material. Long gaps can increase processing time.
-- **Fast Cut** is available for supported single-range audio exports. Video uses **Accurate Cut** and is always re-encoded.
+- **Fast Cut** is available for supported single-range audio exports. Cuts follow packet boundaries. For precise timing, especially in short Vorbis clips, use **Accurate Cut**. Video uses **Accurate Cut** and is always re-encoded.
 - Image saves and media exports sync a temporary file before publication and protect new destinations against concurrent overwrites. If an existing destination changes after confirmation, a final metadata check can stop the save. Reopen a changed original or save under a new name.
+- Audio export checks the file contents before cutting. If the format cannot be verified, check the extension and keep the original.
 - Trimming and joining Ogg files requires a single logical audio stream. Multiple or chained streams are rejected to prevent silent track loss.
-- Closing the trim panel clears the preview stop point. If playback reports a corrected duration, check any ranges that extended beyond the new end.
+- Closing the trim panel clears the preview stop point. If playback reports a corrected duration, review the adjusted ranges. If all ranges are outside the media, use **Reset** to select the full file. If the duration changes during an export dialog, review the selection and export again.
 
 </details>
 
@@ -212,7 +213,7 @@ make install
 
 ### Updating a Linux installation
 
-The installer records checksums for the binary, desktop entry and icon. Updates and removal stop if they encounter an unrecognized or modified regular file. For installations made before 1.5.0, verify and move the old files to a backup location first, or choose a separate prefix. Check which program owns `bin/mm` before moving it.
+The installer stages the binary, desktop entry and icon, checks ownership again after building and records checksums. Use a prefix on a filesystem that supports hard links. Updates and removal stop if they encounter an unrecognized or modified regular file. For installations made before 1.5.0, verify and move the old files to a backup location first, or choose a separate prefix. Check which program owns `bin/mm` before moving it.
 
 ### Additional Install Options
 
